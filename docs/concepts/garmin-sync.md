@@ -1,550 +1,1347 @@
-# Garmin-Primary Bidirectional Sync & Platform-Agnostic Warehouse Concept
+# Garmin and Strava Import, Synchronization, and Kinetiqo Warehouse Architecture
 
-> **Status:** Concept Specification (Grill-Me Spec Gate Passed — Aggregate `0.15 <= 0.20`).  
-> **Date:** 2026-11-28  
-> **Target Subsystems:** `src/kinetiqo/db/schema.py`, `src/kinetiqo/db/*`, `src/kinetiqo/garmin.py` *(new)*, `src/kinetiqo/sync.py`, `src/kinetiqo/config.py`, `src/kinetiqo/cli.py`, `src/kinetiqo/web/app.py`, `src/kinetiqo/web/templates/sync.html`, `build/entrypoint.sh`.  
-> **Primary Goal:** Pivot Kinetiqo from a Strava-anchored data warehouse to a **Garmin-primary, platform-agnostic fitness data warehouse**—preserving full historical fidelity, enabling bidirectional reconciliation (`Kinetiqo -> Garmin`, `Garmin -> Kinetiqo`, and optional legacy `Strava -> Kinetiqo`) strictly via APIs (**no MCP**), rebuilding the primary key architecture around an auto-increment `activity_id`, and keeping Strava sync dormant/optional in code without artificial runtime restrictions.
+> **Status:** Reviewed concept and implementation specification; ready for implementation planning and Phase 0 verification.  
+> **Updated:** 2026-11-29  
+> **Repository:** [`lhotakj/kinetiqo`](https://github.com/lhotakj/kinetiqo), target branch `mcp`  
+> **Replaces:** The earlier Strava-centric draft of `docs/concepts/garmin-sync.md`.  
+> **Scope:** Provider integrations, normalization, activity identity, synchronization policies and UI, AI data-source selection, and automatic database migrations.  
+> **Important:** This is a specification, not evidence that the integrations or migration have already been implemented.
 
 ---
 
-## 1. Motivation & Strategic Architecture
+## 1. Executive Summary
 
-Following Strava's June 2026 Terms of Use restrictions prohibiting the use of Strava API data with LLMs, Kinetiqo's role as a self-hosted Strava data warehouse conflicts with AI-assisted coaching, chat, and analytics workflows.
+Kinetiqo will evolve from a Strava-ID-centric activity warehouse into a provider-independent, single-athlete fitness warehouse. Garmin becomes the primary activity provider by default, Strava remains an optional secondary read-only provider, and Kinetiqo uses its existing activity/stream model as the normalization boundary.
 
-Instead of stripping AI features or introducing complex per-row blocking rules, this concept pivots Kinetiqo's source of truth to **Garmin Connect**:
+The target is deliberately **not** a full Garmin Connect replica. Kinetiqo will retain only the activity-summary fields and time-series channels that its current data model supports, plus the minimum identity, profile and synchronization fields required by the new architecture. Garmin-only detail outside that scope will be retrieved directly from Garmin through the separately selected AI data source when required.
 
-1. **Migration First (`Kinetiqo -> Garmin`):** Reconcile the existing local Kinetiqo database (historically populated from Strava) against Garmin Connect—matching activities that already exist on Garmin, resolving metric/metadata drifts according to explicit per-field rules, and uploading missing activities as `.fit` files so Garmin Connect holds a complete copy of the athlete's history.
-2. **Garmin Primary Going Forward (`Garmin -> Kinetiqo`):** Operate `Garmin -> Kinetiqo` as the primary synchronization pipeline for new workouts, telemetry streams, and summary updates.
-3. **Platform-Agnostic Core Schema:** Rebuild `activities.activity_id` as an internal auto-increment `BIGINT PRIMARY KEY` decoupled from any external provider, storing `garmin_activity_id` and `strava_activity_id` as dedicated indexed link columns with full backward compatibility for existing databases.
-4. **Dormant Optional Strava (`Strava -> Kinetiqo`):** Keep existing Strava sync code intact in `src/kinetiqo/strava.py` and `SyncService`, but disable it by default (`ENABLE_STRAVA_SYNC=0`) and remove all mandatory `STRAVA_*` startup checks so Kinetiqo runs standalone on Garmin.
-5. **Strictly API, Zero MCP:** All Garmin reads and writes are executed directly over HTTP/REST APIs from Python (`garmin.py`), with zero MCP dependencies.
+### 1.1 Core decisions
 
-### 1.1 Garmin API Access Strategy (No MCP)
+1. **Provider-independent identity:** `activities.id` becomes a new internal auto-incrementing primary key. It is unrelated to either provider's activity ID. All relationships and code paths must be migrated to it. No backward compatibility for old activity IDs or URLs is required.
+2. **Profile identity:** `profile.id` becomes an internal primary key. A Strava athlete ID is no longer the identity of a Kinetiqo profile.
+3. **Profile ownership:** Every activity has `activities.profile_id`. New persistence and provider components must be profile-scoped and SaaS-aware, but full tenant isolation is not part of v1.
+4. **One active account per provider per profile in v1:** One active Garmin account and one active Strava account. Account switching is supported; previous account/activity associations are retained separately.
+5. **One shared canonical activity/stream record:** Garmin and Strava import into the same Kinetiqo `activities` and `streams` data model. There are no parallel provider-specific telemetry stores.
+6. **No raw source archive:** Do not retain original FIT files, raw Garmin API JSON or raw Strava API JSON after import. Normalize supported values and discard the raw payloads. Re-import from a provider is the only recovery path for discarded detail.
+7. **No field-level source provenance:** Do not persist which provider last supplied an activity field or stream. Provider activity IDs/associations remain because they are required for identity, matching and synchronization; they are not metric provenance.
+8. **User-configurable conflict resolution:** A dedicated Sync Options page exposes every synchronization flag. Settings are persisted in the database under the profile.
+9. **Garmin is primary by default, not hard-coded:** Initial defaults prefer Garmin, but source/target rules, channel policies, schedules, deletion behavior and other flags remain editable by the user.
+10. **Strava remains optional and read-only for activity sync (with one preserved exception):** Strava can continue ongoing scheduled ingestion when the user enables it. It has no activity creation, upload, or deletion adapter. **Explicit preserved exception:** existing `UPDATE_STRAVA_*` description auto-updates (`strava_description.py`, `profile.update_strava_*`), `strava_agents_config`, and MCP tool `kinetiqo_update_strava_description` (`KINETIQO_MCP_ALLOW_STRAVA_WRITE`) remain untouched and functional, remapped to use internal `activities.id` locally and `strava_activity_id` when calling Strava.
+11. **Garmin reads and writes:** Official Garmin Personal API is the preferred read path; unofficial Garmin Connect integration is a fallback read path and the write path for FIT uploads and supported metadata updates.
+12. **Existing Garmin recordings are immutable:** Never delete and re-upload an existing Garmin activity to replace its FIT recording. Metadata updates are separate and only attempted where the integration supports them.
+13. **Initial migration is automatic:** Import all available Garmin and Strava history, reconcile duplicates, then upload eligible Kinetiqo activities missing from Garmin. No separate migration wizard.
+14. **Database migrations are automatic at startup:** Versioned migrations, backup/recovery and validation run before the application accepts requests. Migration progress is logged; no migration UI is required.
+15. **Database support:** PostgreSQL, MySQL and Firebird remain supported. The implementation must preserve Kinetiqo's zero-ORM, raw-SQL, three-backend architecture.
 
-Garmin exposes two distinct programmatic interfaces relevant to self-hosted users:
+---
 
-| Interface | Auth Mechanism | Capabilities | Role in Kinetiqo |
+## 2. Goals, Non-Goals, and Architecture Boundaries
+
+### 2.1 Goals
+
+- Make Kinetiqo independent of Strava's numeric IDs.
+- Treat Garmin as the primary ongoing activity source while allowing optional Strava ingestion.
+- Preserve the broad activity history already held in Kinetiqo and migrate all eligible activities to Garmin.
+- Transform Garmin FIT/API data into Kinetiqo's existing normalized schema, including a consistent 1 Hz representation of recorded telemetry.
+- Let the user fully control conflict and missing/deleted activity behavior from a dedicated UI page.
+- Preserve simple shared storage: one activity row and one shared stream representation per canonical activity.
+- Make all new database and provider components profile-scoped so a future multi-tenant conversion is practical.
+- Support automatic startup migrations with backup and recovery safeguards.
+
+### 2.2 Non-goals for v1
+
+- Replicating every Garmin Connect field, dashboard or physiological metric.
+- Retaining full raw FIT files or raw provider API responses.
+- Retaining separate Garmin and Strava copies of normalized telemetry.
+- Persisting metric-by-metric source provenance or historical values overwritten by synchronization.
+- Replacing existing Garmin FIT recordings.
+- Writing new activities, editing other fields, or deleting activities on Strava (except the preserved `UPDATE_STRAVA_*` description-update feature and `kinetiqo_update_strava_description`).
+- Splitting a Garmin multisport/triathlon recording into multiple Kinetiqo activities.
+- Full SaaS tenancy, tenant authorization and cross-tenant isolation.
+- Multi-account-per-provider management within one profile at the same time.
+- Making undocumented Garmin Connect endpoints a stable or officially supported dependency.
+
+### 2.3 Three separate data responsibilities
+
+| Layer | Responsibility | Retention |
+|---|---|---|
+| Provider adapters | Retrieve provider payloads/FIT, parse them, map supported fields and submit supported writes | Temporary request/processing memory; no raw archive |
+| Kinetiqo warehouse | Shared normalized `activities` and `streams` plus related Kinetiqo records | Persistent, subject to user synchronization/deletion settings |
+| AI data access | Use either Garmin API/MCP directly or Kinetiqo MCP, as selected globally by the user | No automatic source fallback |
+
+The warehouse is intentionally narrower than Garmin Connect. AI access to Garmin-specific fields must not depend on those fields being added to the Kinetiqo schema.
+
+---
+
+## 3. Provider Integration Strategy
+
+## 3.1 Garmin integration paths
+
+Garmin access is split into two separately configured connection mechanisms.
+
+| Integration | Role | Capabilities | Contract status |
 |---|---|---|---|
-| **Garmin Connect Authenticated REST API** (`connectapi.garmin.com` via `garth` / `python-garminconnect` OAuth1+OAuth2 session tokens) | Interactive Web UI / CLI login (+ MFA prompt); encrypted OAuth tokens persisted in DB (password never stored) | **Full Read & Write:** activity search (full history), detailed summary/laps/splits, `.fit`/`.tcx`/`.gpx` download, `.fit` upload, `PUT` metadata/summary updates, `DELETE`, gear & profile | **Primary engine** for both `Garmin -> Kinetiqo` and `Kinetiqo -> Garmin` |
-| **Official Garmin Personal API** (`personal.connectapi.garmin.com`) | `GARMIN_PERSONAL_API_KEY` (exchanged for short-lived bearer token) | **Strictly Read-Only (`GET` only):** activity list, activity detail, `.fit` file download, daily wellness; **cannot** upload, edit, or delete activities | **Optional read-only mode** (`GARMIN_AUTH_MODE=personal_api`) for users who only run `Garmin -> Kinetiqo` |
+| Official Garmin Connect Personal API | Primary activity read path | Pull activity list, activity detail and activity FIT where exposed by the Personal API | Official, personal-use-oriented, pull-only |
+| Unofficial Garmin Connect integration | Fallback read path and activity write path | Fallback activity detail/FIT retrieval, FIT upload, and supported metadata updates | Private/reverse-engineered endpoints; not an official stable API contract |
 
-> **Why Unified Connect REST (`connect_api`) is Default:** Because `Kinetiqo -> Garmin` requires `.fit` uploads, `PUT /activity-service/activity/{id}`, and optional deletions—none of which exist in the read-only Garmin Personal API—Kinetiqo uses a unified `GarminClient` (`src/kinetiqo/garmin.py`) backed by encrypted `garth` OAuth tokens as the default transport, while supporting `GARMIN_PERSONAL_API_KEY` as an optional read-only transport for `Garmin -> Kinetiqo`.
+The official Garmin Personal API documentation currently exposes GET operations for activities and FIT download. Garmin describes Personal API delivery as pull-only using a self-generated Personal API Key (from Garmin Connect Web) exchanged for a short-lived Bearer token (`POST https://personal.connectapi.garmin.com/personalapitoken-service/personal-api/personal-api-key/token`, or `.cn` for China regional accounts). It is not the Kinetiqo upload mechanism. See [Garmin Personal API Swagger documentation](https://developer.garmin.com/gc-developer-program/personal/swagger-docs/) and [Garmin Connect Developer Program overview](https://developer.garmin.com/gc-developer-program/overview/).
 
-```mermaid
-flowchart LR
-    subgraph External["External APIs (Strictly HTTP/REST — Zero MCP)"]
-        GC["Garmin Connect REST API<br/>(Read + Write via encrypted OAuth tokens)"]
-        GP["Garmin Personal API<br/>(Optional Read-Only via API Key)"]
-        ST["Strava v3 REST API<br/>(Optional Secondary, Disabled by Default)"]
-    end
+### 3.1.1 Read precedence and fallback
 
-    subgraph Engine["Kinetiqo Sync Engine (sync.py)"]
-        DIR{"Sync Mode<br/>1. Garmin -> Kinetiqo<br/>2. Kinetiqo -> Garmin<br/>3. Strava -> Kinetiqo"}
-        MATCH["Fuzzy Matcher<br/>(ID link OR Type + Start/End Spread Slider)"]
-        CONF["Conflict & Metric Resolver<br/>(Metadata + Per-Metric Rules)"]
-        FIT["FIT Builder / Parser<br/>(fit-tool)"]
-    end
+1. Use the official Garmin Personal API as the preferred read path.
+2. If an activity, detail or FIT download is unavailable through the official API, attempt the unofficial Garmin Connect read path when that integration is enabled and authenticated.
+3. If FIT is still unavailable, import supported activity summary/detail values returned by the available Garmin API response (partial import).
+4. If neither API provides the activity data, record a synchronization failure. Do not fabricate an activity.
 
-    DB[("Platform-Agnostic DB<br/>activities.activity_id (Auto BIGINT PK)<br/>garmin_activity_id | strava_activity_id")]
+The fallback is a provider-adapter decision. It is not the AI fallback policy: AI data-source fallback is disabled (see §8).
 
-    GC <--> DIR
-    GP --> DIR
-    ST -. "ENABLE_STRAVA_SYNC=1" .-> DIR
-    DIR --> MATCH --> CONF
-    CONF <--> FIT
-    CONF <--> DB
+### 3.1.2 Unofficial Garmin Connect authentication and security
+
+The user selected credential-based authentication for the unofficial Garmin Connect integration:
+
+- Garmin Connect username and password are encrypted before being stored in the database under the profile.
+- Session/OAuth tokens obtained from Garmin authentication are also encrypted.
+- Interactive two-factor authentication is supported during initial connection and reauthentication.
+- MFA one-time codes are transient and must never be persisted.
+- Passwords, tokens, API keys and MFA codes must never appear in logs, error messages, analytics events or API responses.
+- Encryption keys must be supplied outside the database (reusing Kinetiqo's `SECRET_KEY` via HKDF + AES-256-GCM as in `kinetiqo.chat.encryption`, with a dedicated HKDF info context, or an explicit `KINETIQO_ENCRYPTION_KEY` override); never store the master encryption key alongside encrypted credentials.
+- **Automatic `garmin_mcp` token bridge:** Whenever unofficial Garmin Connect authentication or token refresh succeeds in Kinetiqo, automatically materialize the decrypted `garth` OAuth token directory to `GARMINTOKENS` (default `/data/garmin_mcp_tokens` in Docker, `.cache/garmin_mcp_tokens` locally) so the sideloaded `taxuspt/garmin_mcp` server requires no separate `garmin-mcp-auth` login. Remove the materialized token files on disconnect.
+- The user can disconnect Garmin and remove stored credentials.
+
+The user selected automatic activation of both Garmin connection paths after Garmin is configured. The UI nevertheless presents them separately, with their own status, credentials and diagnostics. One unified unofficial-integration switch controls both unofficial fallback reads and unofficial writes; it is not split into independent read and write switches.
+
+Because unofficial endpoints may change, fail, trigger anti-bot protections or stop working without notice, all unofficial calls must be isolated behind a dedicated adapter. Core database, normalization and sync policy code must not depend on private endpoint details.
+
+### 3.1.3 Garmin write operations
+
+Kinetiqo may write to Garmin only through the unofficial Garmin Connect adapter:
+
+- Upload a generated FIT file for an eligible Kinetiqo activity that is not present in the active Garmin account.
+- Update supported activity metadata (`name`, `description`, `sport`/activity type, `gear`, `commute`, `visibility`) on an existing matched Garmin activity where the private endpoint demonstrably supports that field. Numeric summary metrics are written into newly uploaded FIT files for missing activities, **not** overwritten via `PUT`/`PATCH` on already-existing immutable Garmin activities.
+- Never replace, delete and re-upload an existing Garmin activity to change its FIT recording.
+- Never claim a metadata operation succeeded if the endpoint did not confirm it.
+- Unsupported fields/operations are skipped and reported.
+
+No exact undocumented PUT/POST payload or endpoint shape should be treated as guaranteed based only on community code. Verify each operation against the test account during Phase 0 and cover it with contract tests/fixtures.
+
+## 3.2 Strava integration
+
+Strava remains a secondary, optional, read-only ingestion provider, **with one explicit preserved exception for description auto-updates**:
+
+- Supported ingestion direction: `Strava -> Kinetiqo`.
+- Unsupported direction: `Kinetiqo -> Strava` activity creation, FIT upload, edits to non-description fields, or deletes.
+- **Preserved exception (`UPDATE_STRAVA_*`):** Existing `UPDATE_STRAVA_*` description-template auto-updates (`src/kinetiqo/strava_description.py`, `profile.update_strava_*`), `strava_agents_config`, and the `kinetiqo_update_strava_description` MCP tool (`KINETIQO_MCP_ALLOW_STRAVA_WRITE`) must **not** be removed or broken. Update them only as needed to resolve internal `activities.id` locally and `activities.strava_activity_id` when calling Strava.
+- Strava sync enablement remains user-controlled. Connecting/reconnecting Strava must not silently enable or disable the existing preference.
+- Preserve the existing Strava sync setting for existing profiles; do not force an acknowledgement or pause existing active synchronization during upgrade.
+- When a user newly enables Strava synchronization, show the policy-risk notice and record the acknowledgement version and timestamp in the profile.
+- Strava-origin activities can be included in the later Kinetiqo-to-Garmin migration because the user explicitly chose to upload all eligible Kinetiqo activities regardless of origin.
+
+### 3.2.1 Strava API policy risk — explicit user decision
+
+The user has explicitly chosen to continue retaining Strava API-derived data in the Kinetiqo normalized warehouse and accepts the associated policy risk. This document does **not** claim that this use is compliant with Strava's current API Agreement or Policy.
+
+The Strava API Agreement and Policy are published with an effective date of June 1, 2026. They can change; implementation must review the current text rather than relying on this concept as legal advice. See [Strava API Agreement](https://www.strava.com/legal/api) and [Strava API Policy](https://www.strava.com/legal/api_policy).
+
+The UI notice for newly enabled Strava synchronization must explain, in plain language:
+
+- Kinetiqo will retain supported normalized values derived from Strava API responses.
+- Strava is read-only in Kinetiqo, but Strava-derived activity data can be included in Kinetiqo-to-Garmin activity uploads.
+- Kinetiqo does not retain raw Strava JSON or original FIT files as an archive.
+- Selecting Kinetiqo MCP as the AI data source can expose the combined Kinetiqo warehouse, including activities that were originally imported from Strava.
+- The user is choosing to accept the risk; the acknowledgement is not a statement of legal compliance or approval by Strava.
+
+Recommend obtaining written clarification from Strava before relying on this workflow at scale. Existing Strava settings remain untouched during upgrade as expressly decided.
+
+## 3.3 Provider-neutral adapter contract
+
+The synchronization engine must consume a provider-neutral normalized representation rather than depend directly on Garmin or Strava response shapes.
+
+Suggested conceptual objects:
+
+- `ProviderActivity`: provider/account identity, external activity ID, provider activity metadata and supported raw values held only in memory.
+- `NormalizedActivity`: Kinetiqo activity summary values mapped to the current schema.
+- `NormalizedStream`: timestamped supported telemetry channels prepared for the Kinetiqo `streams` model.
+- `ProviderCapabilities`: supported list/detail/download/upload/update/delete operations. Strava write capabilities are always false; Garmin official Personal API write capabilities are false; unofficial Garmin capabilities are individually explicit.
+
+Do not store a raw provider payload on any of these persisted records.
+
+---
+
+## 4. Kinetiqo Data Model and Identity
+
+## 4.1 `profile` identity
+
+Current `profile.athlete_id` is Strava-oriented. Replace it with:
+
+- `profile.id`: new internal auto-incrementing primary key.
+- `profile.strava_athlete_id`: nullable external Strava account ID.
+- `profile.garmin_user_id` (or verified Garmin account identifier): nullable external Garmin account ID.
+- Profile-owned provider credentials, encrypted token/credential material, connection state and synchronization settings.
+
+All profile-related tables and code must use the internal profile key where they refer to Kinetiqo ownership. External account identifiers remain provider identifiers, never primary keys for Kinetiqo-owned records.
+
+## 4.2 `activities` identity
+
+Replace the old Strava-derived primary key with:
+
+| Field | Purpose |
+|---|---|
+| `id` | Internal Kinetiqo activity ID; auto-incrementing `BIGINT` primary key on all three backends |
+| `profile_id` | FK to `profile.id`; explicit owner of the activity |
+| `garmin_activity_id` | Nullable external Garmin ID for the active Garmin account in v1 |
+| `strava_activity_id` | Nullable external Strava ID for the active Strava account in v1 |
+
+Add appropriate unique constraints/indexes for active provider IDs, scoped to the profile/account model. Provider IDs from different providers are independent namespaces and must never be compared as if they were the same identifier.
+
+The target internal primary key name is **`activities.id`**, not the old `activities.activity_id`. Update the entire codebase to this internal key. There is no URL or API compatibility requirement for historical external-ID-based URLs.
+
+## 4.3 Previous provider accounts and activity associations
+
+The user selected one active account per provider per profile in v1, but also requires account-switch history to be preserved and allows matching across accounts.
+
+Use an account/association model to retain previous account relationships separately. A practical v1 structure is:
+
+- `provider_accounts`: profile, provider (`garmin`/`strava`), external account ID, active/archived state, connection metadata and timestamps.
+- `provider_activity_associations`: profile/account, provider, external activity ID, Kinetiqo `activities.id`, and relationship timestamps.
+
+The active account's provider activity IDs may also be materialized in `activities.garmin_activity_id` and `activities.strava_activity_id` for efficient current-account lookups. The association table preserves identifiers from previous accounts and supports future conversion to a fully normalized provider-account relationship model.
+
+Rules:
+
+- At most one active Garmin account and one active Strava account per profile in v1.
+- On account change, require explicit user confirmation.
+- Preserve all Kinetiqo activities and archived account/activity associations.
+- Do not treat a new account's external IDs as belonging to the previous account.
+- Match activities across accounts using the same confidence engine; high-confidence matches may link to the existing canonical activity.
+- Do not discard an old account association when a new account is connected.
+- A later SaaS conversion can promote these tables to the primary provider-identity relationship model without changing `activities.id`.
+
+## 4.4 No field-level provenance or retained source copies
+
+Kinetiqo stores one shared normalized value for each activity field and one shared stream representation per activity. It does not store:
+
+- the provider that last supplied each field;
+- the provider that last supplied each telemetry channel;
+- previous values replaced by synchronization;
+- a second Garmin-only or Strava-only normalized dataset;
+- the original FIT file or raw provider JSON.
+
+Provider IDs and account associations are retained strictly for identity and synchronization. They do not imply that Kinetiqo can later tell which provider supplied the current average power, GPS or description.
+
+This is compatible with the agreed conflict engine: each sync compares the incoming **Source** value to the current **Target** value and applies the saved policy at that time. Source/Target refer to the current operation, not a permanent provider preference label.
+
+## 4.5 Related tables and code requiring internal-ID migration
+
+Every FK/reference to the old `activities.activity_id` must be audited and remapped to `activities.id`, including at minimum:
+
+- `streams.activity_id`;
+- activity-related `weather` records (even where the current table has no FK);
+- `verified_segment_efforts.activity_id` and other segment/trophy structures;
+- activity goals/records or any activity-to-goal relationship;
+- cached AI responses and activity-specific data;
+- sync job payloads, queued IDs, reconciliation references and background tasks;
+- web/API routes, template links, charts, DataTables, exports and caches;
+- MCP tools/resources/prompts and any client-facing activity IDs;
+- CLI commands and scripts;
+- local JSON/file indexes such as trophy/verified-KOM caches where keys currently assume Strava activity IDs.
+
+Do not assume the DB FK graph covers every reference. Search the whole repository for `activity_id`, Strava IDs, route parameters and JSON cache keys. Rename variables and method parameters to distinguish `activity_id` (internal) from `strava_activity_id` and `garmin_activity_id` (external).
+
+---
+
+## 5. Normalization Boundary and Field Mapping
+
+## 5.1 Normalization principle
+
+**The existing Kinetiqo `activities` and `streams` schema is the normalization boundary, plus the explicit identity/sync columns and three new metadata columns (`description`, `commute`, `visibility`) defined below.** Garmin data is decoded and stripped to the fields Kinetiqo supports. Do not add Garmin-exclusive physiology or sensor channels just because FIT can encode them.
+
+New `activities` metadata columns required across PostgreSQL, MySQL, and Firebird:
+- `description`: `TEXT` (PostgreSQL/MySQL), `BLOB SUB_TYPE TEXT` (Firebird) — nullable activity description/notes.
+- `commute`: `BOOLEAN` (PostgreSQL/MySQL), `SMALLINT` (Firebird) — nullable commute flag.
+- `visibility`: `VARCHAR(32)` / `TEXT` — nullable activity visibility/privacy level.
+- Indoor/trainer state remains encoded through `sport` (`VirtualRide`, `IndoorRide`, `VirtualRun`) per `kinetiqo.sports`.
+
+Strava imports continue populating the existing normalized fields. Garmin imports populate the same fields. Both write into the shared target according to the user's Sync Options.
+
+## 5.2 Summary precedence: FIT vs Garmin API
+
+When both sources provide overlapping Garmin activity fields:
+
+- FIT is authoritative for recorded measurements represented in the file.
+- Garmin API is authoritative for activity metadata and Garmin-provided summary values that FIT does not expose.
+- If both contain the same recorded measurement, use FIT before applying the provider-to-Kinetiqo sync conflict policy.
+- If FIT is unavailable, use supported API values and mark/report the import as partial.
+
+The FIT/API precedence above is an adapter-level rule. The user-configurable conflict policy is applied when comparing the normalized incoming activity against the existing Kinetiqo target.
+
+## 5.3 Summary-field mapping
+
+Map only fields present in the current Kinetiqo activity schema, plus identity/ownership fields added by this concept.
+
+| Garmin FIT/API field | Kinetiqo field | Mapping notes |
+|---|---|---|
+| Activity/session start timestamp | `start_date` | Convert to timezone-aware UTC internally; respect FIT UTC/local timestamp semantics and activity offset. |
+| Sport and sub-sport | `sport` | Deterministic mapping to existing Kinetiqo sport taxonomy; see §5.5. |
+| `distance` | `distance` | Meters. |
+| `total_elapsed_time` / `elapsedDuration` / `elapsed_time` | `elapsed_time` | Wall-clock elapsed duration, including recording pauses. Prefer FIT session values when present. |
+| `total_timer_time` / `movingDuration` / `moving_time` | `moving_time` | Active timer/moving duration. Preserve the distinction from elapsed time. |
+| `total_ascent` / `elevationGain` | `total_elevation_gain` | Meters. |
+| `total_descent` / API elevation loss | Existing supported elevation-loss field only if already declared in the current Kinetiqo target model; do not add a Garmin-only column solely for this. | Otherwise discard. |
+| `enhanced_avg_speed` / `averageSpeed` | `average_speed` | Meters per second. |
+| `enhanced_max_speed` / `maxSpeed` | `max_speed` | Meters per second. |
+| `avg_heart_rate` / `averageHR` | `average_heartrate` | Convert/round according to the existing Kinetiqo integer convention. |
+| `max_heart_rate` / `maxHR` | `max_heartrate` | Existing integer convention. |
+| `avg_cadence` / `averageBikingCadence` | `average_cadence` | Cycling rpm. |
+| `averageRunningCadenceInStepsPerMinute` | `average_cadence` | Confirm Kinetiqo's established running convention before conversion; Garmin JSON may express total steps/min while FIT/Strava conventions can differ. Unit conversion must be tested, not guessed. |
+| `avg_power` / `averagePower` | `average_watts` | Watts. Only mark device-measured power as such when Garmin/source metadata supports it. |
+| `max_power` / `maxPower` | `max_watts` | Watts. |
+| `normalized_power` / `normalizedPower` | `weighted_average_watts` | Watts, using Kinetiqo's existing meaning. Do not treat Garmin TSS or aerobic effect as equivalent. |
+| `total_calories` / `calories` | `calories` | kcal. Confirm semantics of active vs total calories for each source. |
+| Mechanical work where available | `kilojoules` | kJ. Do not infer it from power unless Kinetiqo's current import contract already does so. |
+| `avg_temperature` / `average_temp` | `average_temp` | Celsius; use existing temperature semantics. |
+| Garmin training stress fields | Only map into a Kinetiqo field with equivalent semantics if one already exists and is documented | Do not map Garmin TSS/Training Effect to Strava Relative Effort/`suffer_score`; these are not interchangeable. |
+
+**Important:** exact FIT field names and Garmin JSON variants must be checked against actual representative activity files and payloads in Phase 0. The table is a mapping specification, not a claim that every device sends every field.
+
+## 5.4 FIT record/stream mapping
+
+The current `streams` model contains timestamp, activity ID, sport/athlete fields, GPS latitude/longitude, altitude, heart rate, cadence, speed, cumulative distance, power, temperature, smoothed grade and moving state. Map supported FIT Record messages into those existing channels:
+
+| FIT/API field | Kinetiqo `streams` field | Transformation |
+|---|---|---|
+| `record.timestamp` | `ts` | Convert FIT epoch to UTC timestamp. |
+| `position_lat`, `position_long` | `lat`, `lng` | FIT semicircles to degrees: `degrees = semicircles * 180 / 2^31`. Preserve null when no GPS fix. |
+| `enhanced_altitude` / `altitude` | `altitude` | Meters; prefer enhanced value when both are present. |
+| `heart_rate` | `heartrate` | bpm. |
+| `cadence` and supported fractional cadence | `cadence` | Respect sport-specific cadence convention and existing Kinetiqo semantics. |
+| `enhanced_speed` / `speed` | `speed` | m/s; prefer enhanced value when both are present. |
+| `distance` | `distance` | Cumulative meters. Do not convert to per-sample distance. |
+| `power` | `watts` | Watts. |
+| `temperature` | `temp` | Celsius. |
+| Computed from altitude/distance | `grade_smooth` | Use Kinetiqo's established smoothing/grade algorithm; avoid division by zero and unrealistic spikes. |
+| Timer events + recorded speed/movement | `moving` | Reconstruct active timer intervals; distinguish timer pauses from stationary samples. |
+
+FIT may carry many additional message types such as laps, events, device info, HRV, workout steps and developer fields. These are not persisted unless represented by the existing Kinetiqo model. The original FIT and unrecognized messages are discarded after successful processing.
+
+Garmin's Activity FIT documentation describes the File ID, Activity, Session, Lap, Record, Event and optional message families, and confirms that recording interval can be irregular with Smart Recording. See [Garmin FIT Activity File documentation](https://developer.garmin.com/fit/file-types/activity/) and [Decoding Activity Files](https://developer.garmin.com/fit/articles/cookbook/decoding_activity_files.html).
+
+## 5.5 Sport mapping
+
+Import all supported Garmin activity types. Normalize to the closest existing Kinetiqo sport taxonomy using a deterministic mapping table (not runtime fuzzy classification). If no appropriate existing category exists, map to `Other` and keep the activity.
+
+- Keep each Garmin multisport recording as one Kinetiqo activity in v1. Do not split triathlon legs into separate Kinetiqo activities.
+- Use the overall session/parent sport when available; otherwise use the closest existing mapped type or `Other`.
+- Keep mapping code in a dedicated sport-mapping module, not scattered across adapters.
+- Unit-test the mapping table in both directions where Kinetiqo uploads FIT to Garmin.
+- The initial mapping table must be checked against actual Garmin sport/sub-sport payload variants during Phase 0.
+
+Examples of broad mappings (final values must match the actual Kinetiqo sport taxonomy):
+
+| Garmin type examples | Kinetiqo target | Notes |
+|---|---|---|
+| `road_biking`, `cycling` | Existing road/ride category | Use the closest existing category. |
+| `gravel_cycling`, `cyclocross` | Existing gravel category where present; otherwise closest ride category | Avoid inventing a new taxonomy value without product approval. |
+| `mountain_biking`, `downhill_biking` | Existing MTB category where present | Deterministic mapping. |
+| `indoor_cycling`, `spin` | Existing indoor ride category when present | Respect existing trainer/virtual semantics. |
+| `running`, `trail_running`, `treadmill_running` | Existing Run/TrailRun/VirtualRun categories where present | Do not mix sport-specific cadence conventions. |
+| `walking`, `hiking` | Existing Walk/Hike categories where present | Otherwise `Other`. |
+| skiing/snowboarding variants | Closest existing winter-sport categories | Otherwise `Other`. |
+| pool/open-water swimming | Existing Swim category | Do not create separate activities. |
+| strength, yoga, rowing, elliptical, unknown future types | Closest existing category; otherwise `Other` | Never silently drop solely because specialized analytics are absent. |
+
+---
+
+## 6. Garmin Telemetry Normalization and Time Semantics
+
+## 6.1 One-second normalization
+
+Garmin streams are normalized to Kinetiqo's selected one-second sampling model:
+
+1. Parse FIT Record timestamps and supported measurements.
+2. Identify explicit timer start/stop intervals from FIT Event messages.
+3. Split the timeline into recording-active intervals.
+4. Resample each active interval to one sample per second.
+5. Interpolate missing samples between recorded samples within an active interval, including long gaps, as selected by the user.
+6. Do not extrapolate before the first or after the last recorded sample in an active interval.
+7. Do not synthesize samples inside an explicitly identified recording pause.
+8. Preserve elapsed-time offsets so that a pause remains a gap in the timestamp sequence.
+9. Populate `moving` for actual recorded stationary periods as applicable; a recording pause is represented by the absence of samples, not by synthetic `moving=false` samples.
+
+The user's choice to interpolate all gaps is constrained by the later Strava-compatible pause decision: gaps between samples inside an active recording interval are interpolated; explicit timer-stop to timer-start gaps are not filled.
+
+## 6.2 Interpolation behavior
+
+- Continuous numeric channels (e.g. speed, altitude, power, temperature, HR where appropriate): linear interpolation between surrounding observations.
+- GPS coordinates: interpolate latitude/longitude only within active recorded intervals and only where valid surrounding fixes exist. Avoid interpolating across a timer pause.
+- Cumulative distance: interpolate consistently and ensure the resulting series does not decrease due to interpolation noise.
+- Discrete states (e.g. moving): use step/nearest semantics; never use fractional boolean values.
+- Do not extrapolate beyond a recording interval's first/last observation.
+- Do not infer a sensor channel that is absent for the entire activity.
+
+Because raw FIT will not be retained, the normalized 1 Hz series is the durable Kinetiqo representation. Interpolated values are derived values, not original sensor observations. The application must not describe the resulting stream as raw Garmin telemetry.
+
+## 6.3 Strava time stream behavior
+
+- Use the time offsets and timestamp gaps returned by the Strava API.
+- Do not fill a Strava recording-pause gap with artificial samples.
+- Preserve the distinction between `elapsed_time` and `moving_time`.
+- Do not infer original recording pause events from stream gaps unless the API explicitly provides reliable evidence.
+
+This follows the observable stream model: timestamps represent samples; a recording pause is a gap, while a recorded stop can still have samples with `moving=false`.
+
+## 6.4 Timer pause vs stationary movement
+
+These are distinct concepts:
+
+- **Recording/timer pause:** no samples are expected during the paused interval; keep a gap.
+- **Stationary while recording:** samples may exist; retain them and mark `moving=false` when supported/inferred according to the existing Kinetiqo convention.
+- `elapsed_time` includes the pause; `moving_time`/timer duration does not.
+
+---
+
+## 7. Synchronization Engine and Matching
+
+## 7.1 Supported directions
+
+| Direction | Read/write behavior | Purpose |
+|---|---|---|
+| `Garmin -> Kinetiqo` | Read Garmin and write normalized Kinetiqo activity/stream values | Primary ingestion and updates |
+| `Kinetiqo -> Garmin` | Read Garmin for matching; upload missing activities; update supported metadata/summary fields | Historical migration and ongoing publish-to-Garmin behavior |
+| `Strava -> Kinetiqo` | Read Strava and write normalized Kinetiqo activity/stream values | Optional secondary ingestion |
+| `Kinetiqo -> Strava` | Not implemented | Strava is read-only |
+
+The words **Source** and **Target** always mean the incoming side and the destination side of the current direction. They do not permanently mean Garmin or Strava.
+
+## 7.2 Automatic activity matching
+
+Matching is automatic when confidence is sufficient. It must not always attach the highest-scoring candidate when that candidate is weak or ambiguous.
+
+Candidate signals:
+
+- External provider ID already associated with the Kinetiqo activity (exact fast path).
+- Canonical sport group / mapped sport.
+- Start timestamp difference.
+- End timestamp difference using start + elapsed time.
+- Elapsed/moving duration difference.
+- Distance difference.
+- GPS track/route similarity where available.
+
+Configurable values include start/end tolerances, sport match mode, confidence threshold and minimum score margin between best and second-best candidate. The default tolerance values from the earlier draft (start 60 seconds, end 120 seconds) can be used as initial defaults, but all are editable in Sync Options.
+
+Decision rules:
+
+- High-confidence unique match: link automatically.
+- Low-confidence or ambiguous match: do not link; add to the matching review queue and log the candidates/reason.
+- Exact external ID match: use as the authoritative fast path, subject to account namespace validation.
+- A user can confirm or reject a match manually.
+- Matching can operate across previously connected accounts for the same profile.
+- An ambiguous match does not block Garmin uploads by default. A Sync Options flag can pause uploads until ambiguous matches are resolved; default is **off**.
+
+## 7.3 Manual matching and provider-ID conflict handling
+
+The review UI shows candidate records side by side, including date/time, sport, duration, distance, summary metrics, GPS/route comparison where possible, provider account and external IDs.
+
+Manual resolution must preserve provider identity:
+
+- The user can confirm a valid association or reject it.
+- If two Kinetiqo rows have different external activity IDs from the same provider account, do not automatically merge them.
+- Present the conflict for manual resolution. Let the user choose which provider association remains attached to the canonical active-account activity; preserve the other association in the account-history relationship model and keep the other Kinetiqo activity separate.
+- Never silently discard an external provider ID.
+
+## 7.4 Duplicate Kinetiqo activity merge
+
+When two Kinetiqo activities are confirmed to represent the same real-world activity:
+
+1. Keep the oldest internal `activities.id`.
+2. Resolve each metadata and numeric field using that direction's saved conflict policy.
+3. Resolve each stream channel using its saved stream policy.
+4. Attach non-conflicting provider IDs/associations.
+5. Remap every dependent record and FK to the surviving internal ID.
+6. Validate no dangling references remain.
+7. Delete the duplicate activity row only after all validation succeeds.
+
+Do **not** automatically merge if both rows have different external activity IDs for the same provider account. Use the manual provider-ID conflict flow instead.
+
+## 7.5 Activity eligibility and upload direction
+
+Kinetiqo uploads **all eligible activities missing from Garmin**, regardless of whether the normalized activity originally came from Garmin, Strava or manual entry.
+
+- Eligibility baseline: an activity must have a valid `start_date`, a mapped sport, positive duration (`elapsed_time > 0` or `moving_time > 0`) or positive `distance > 0`, and pass Kinetiqo's FIT validator.
+- GPS is not a mandatory eligibility condition.
+- Summary-only/manual activities may be uploaded when Kinetiqo can generate a FIT file that conforms to the required FIT Activity structure and Garmin accepts it.
+- Do not invent GPS, power, heart rate or other sensor data to make a file look complete.
+- If the FIT writer cannot produce a valid/accepted file for a summary-only activity, report it as unsupported/failed; do not silently drop it.
+- The generated FIT contains only fields Kinetiqo retains in its normalized schema.
+- **Anti-reupload protection on Garmin deletion:** Track upload/sync state on the activity or association. If an activity was previously linked or uploaded to the active Garmin account and is later confirmed deleted on Garmin while Kinetiqo's deletion policy is `Keep`, mark it as unlinked/deleted-at-target and **do not** automatically re-upload it on subsequent syncs unless the user explicitly triggers a manual retry/re-upload in the UI.
+
+Garmin's FIT Activity format defines required messages/fields for a valid Activity file. The implementation must validate generated files with the FIT parser/validator and verify Garmin acceptance with representative activities. See [Garmin FIT encoding guidance](https://developer.garmin.com/fit/articles/cookbook/encoding_activity_files.html).
+
+## 7.6 Initial historical migration order
+
+After Garmin is connected and synchronization is enabled, migration runs automatically; no separate migration wizard is required.
+
+1. Retrieve all available Garmin activity history.
+2. Import/normalize it into Kinetiqo and associate Garmin external IDs.
+3. Retrieve all available Strava activity history when Strava sync is enabled for the profile.
+4. Import/normalize Strava activities and run duplicate matching/merging.
+5. Place ambiguous cases in the review queue.
+6. Upload eligible Kinetiqo activities missing from Garmin. By default, do not wait for all ambiguous matches to be reviewed. The user can enable **Wait for ambiguous matches before Garmin uploads** to pause that upload phase.
+7. Continue with independent scheduled incremental synchronization.
+
+Retrieve all available history by default; no default date cutoff. Respect provider pagination, API limits and access constraints.
+
+---
+
+## 8. Conflict Resolution and Stream Policies
+
+All rules in this section are editable independently for each direction and each supported field/channel. The complete configuration is stored under the profile.
+
+## 8.1 Metadata conflict rules
+
+Every supported metadata field has one of:
+
+- `source`: incoming value wins when both sides contain a value.
+- `target`: existing destination value wins when both sides contain a value.
+- `skip`: do not synchronize this field.
+
+Supported metadata fields (all persisted in `activities` and editable per direction where supported by the destination provider):
+
+- Activity name (`name`).
+- Description/notes (`description` — newly added column).
+- Sport/activity type (`sport` — including indoor/trainer distinction via `VirtualRide`, `IndoorRide`, `VirtualRun`).
+- Gear association (`gear_id`).
+- Workout type (`workout_type`).
+- Commute flag (`commute` — newly added column).
+- Privacy/visibility (`visibility` — newly added column, where destination API supports it).
+
+If the source value is non-NULL and the target is NULL, fill the missing value. If the source is NULL and the target is non-NULL, preserve the target. A NULL value must not erase a non-NULL value under Source or Target. `skip` skips the field regardless.
+
+## 8.2 Numeric metric conflict rules
+
+Every supported numeric field has one of:
+
+- `source`: incoming numeric value wins when both sides are non-NULL.
+- `target`: existing destination value wins when both sides are non-NULL.
+- `higher`: keep the numerically greater value.
+- `lower`: keep the numerically smaller value.
+
+This is literal numeric comparison, **not a claim that higher or lower means better**. For example, higher average HR is not inherently better. The user is choosing a conflict rule, not asking Kinetiqo to infer measurement quality.
+
+If one value is NULL and the other is non-NULL, the non-NULL value wins regardless of Source/Target/Higher/Lower. If both are NULL, no update is needed.
+
+Apply independently to every supported metric, for example:
+
+- distance;
+- total elevation gain;
+- elevation high/low where supported;
+- moving time and elapsed time;
+- average/max speed;
+- average/max heart rate;
+- average/max power;
+- weighted/normalized power;
+- average cadence;
+- calories;
+- kilojoules;
+- average temperature.
+
+The list must be derived from the actual current schema, not from every Garmin field. Garmin summary values that are not semantically equivalent to a Kinetiqo metric must not be mapped into it.
+
+## 8.3 Stream/telemetry policies
+
+Use one shared Kinetiqo stream target. Each channel has its own policy per synchronization direction:
+
+| Policy | Meaning |
+|---|---|
+| `import_if_missing` | Import this channel only when the target has no samples/values for it. |
+| `always_overwrite` | Replace the target's values for this channel with the incoming normalized channel. |
+| `keep_target` | Preserve the existing target channel; do not replace it. |
+| `skip` | Do not import/synchronize this channel. |
+
+Configure independently for GPS (lat/lng), altitude, heart rate, cadence, speed, cumulative distance, power, temperature, smoothed grade and moving where applicable.
+
+With shared storage:
+
+- Incoming Garmin power can overwrite the existing Kinetiqo power channel, including data that previously came from Strava.
+- Incoming Strava power can later replace the same channel if its policy says so.
+- Do not retain the overwritten provider dataset.
+- Do not merge samples from different recordings into one synthetic series.
+- Replacing one channel must not unintentionally clear unrelated channels.
+- Timestamp alignment and NULL behavior must be deterministic when channel rows are updated.
+
+## 8.4 Garmin recordings are immutable
+
+The `Kinetiqo -> Garmin` sync policy may update supported **metadata** fields (`name`, `description`, `sport`, `gear_id`, `commute`, `visibility`) on matched Garmin activities. It must never modify summary metrics on existing Garmin activities or delete/re-upload the existing activity to replace FIT telemetry. Any legacy “Tier 2 FIT replacement” setting from the earlier draft is removed from the specification and UI.
+
+## 8.5 Missing activities and deletion behavior
+
+The dedicated Sync Options page exposes source-only/target-only behavior and deletion policy per provider and direction.
+
+Deletion options available to the user are exactly:
+
+- **Keep** (default): keep the activity in the synchronization target.
+- **Delete**: delete the activity from the synchronization target only, when source deletion is positively confirmed.
+
+Rules:
+
+- Deletion is scoped to the synchronization target. It does not propagate to other providers.
+- A Garmin deletion configured as Delete may delete the Kinetiqo logical activity even when a Strava association still exists. It does not delete Strava's activity. A later Strava sync may re-import it as a new Kinetiqo activity ID.
+- A manual deletion in Kinetiqo is local only. It never deletes the linked Garmin or Strava activity. A future provider sync may re-import it with a new internal Kinetiqo ID.
+- Disconnecting a provider never deletes imported activities.
+- Provider deletion detection is strict: only a reliable explicit deletion signal or authoritative provider confirmation can trigger Delete.
+- Absence from an activity list, incomplete pagination, a failed request, permission issue, timeout, expired token or temporary not-found response is not enough evidence.
+- If deletion cannot be verified, Keep and log the uncertainty. Do not ask the user in a queue and do not guess.
+
+If a provider does not expose a reliable deletion signal, automatic Delete propagation for that provider cannot safely be performed. The policy remains visible, but runtime behavior must fail safe to Keep and report the limitation.
+
+---
+
+## 9. Dedicated Sync Options Page
+
+A dedicated **Sync Options** page is a core requirement. Do not implement the settings only as a small modal or environment variables.
+
+Every synchronization flag must be discoverable and configurable in the UI. All values are validated server-side and persisted in the database under the Kinetiqo profile. UI state is never the only copy of a setting.
+
+### 9.1 Persistence model
+
+A versioned configuration document (e.g. `profile.sync_settings_json`) may hold the full set of sync flags, with strict schema validation and defaults. It must be loaded from and saved to the database through repository methods. Include a settings schema version so future upgrades can migrate/validate the configuration.
+
+Sensitive credentials are stored encrypted in dedicated profile-scoped fields or a dedicated profile-owned credential table, not mixed as plaintext in the JSON settings document.
+
+All settings must be profile-owned from v1. When Kinetiqo becomes SaaS, the profile can become tenant-owned without changing the meaning of each setting.
+
+### 9.2 Page organization
+
+The page should organize options in clear groups, not hide most flags in code:
+
+1. **Connections:** Garmin Personal API, unofficial Garmin Connect credentials/status, Strava connection/status, connect/disconnect, account identity and risk notice.
+2. **Provider enablement and direction:** Garmin ingestion, Garmin uploads, Strava ingestion; Strava remains user-controlled and existing setting is preserved.
+3. **Activity matching:** external-ID fast path, sport matching, start/end tolerance, confidence threshold, candidate margin and manual review.
+4. **Metadata conflict rules:** per-field Source/Target/Skip.
+5. **Numeric metric conflict rules:** per-field Source/Target/Higher/Lower.
+6. **Telemetry stream rules:** per-channel Import if missing/Always overwrite/Keep target/Skip.
+7. **Missing/deleted activity rules:** source-only/target-only action plus Keep/Delete deletion choice per direction.
+8. **Garmin upload behavior:** upload all eligible missing activities; upload eligibility/errors; unsupported metadata warnings; never replace existing Garmin FIT.
+9. **Migration behavior:** wait for ambiguous matches before uploads (default off); initial automatic full-history reconciliation; no date cutoff.
+10. **Schedules and rate limits:** independent Garmin/Strava incremental schedules, independent full reconciliation cadence, request pacing and retry policy.
+11. **AI data source:** one global choice for both AI Chat and AI Coach (see §10).
+12. **Policy acknowledgements and diagnostics:** Strava acknowledgement for new activation, sync errors, last success and connection state.
+
+### 9.3 Settings flags and defaults
+
+Defaults below are initial suggested values from the reviewed concept. Every value is editable unless stated as a hard safety rule.
+
+| Setting | Default | Notes |
+|---|---|---|
+| Garmin official Personal API reads | Enabled/configured as primary read path | Requires Personal API key/token setup. |
+| Unofficial Garmin Connect integration | Activated as part of Garmin setup | One unified switch controls fallback reads and writes. Clearly warn that it is unofficial. |
+| Strava sync | Preserve current profile setting | Never auto-enable/disable on connection or upgrade. |
+| Strava direction | `Strava -> Kinetiqo` only | No Strava writes. |
+| Activity matching by external ID | Enabled | Exact provider/account ID first. |
+| Sport matching | Canonical mapped sport/group | User configurable. |
+| Start tolerance | 60 seconds initial default | Configurable. |
+| End tolerance | 120 seconds initial default | Configurable. |
+| Match confidence threshold | High-confidence threshold | Configurable; exact numeric default to be selected/validated in implementation and fixtures. |
+| Wait for ambiguous matches before Garmin uploads | **Off** | Uploads can proceed while ambiguous cases remain queued. |
+| Numeric conflicts | Per-field; Garmin-first defaults for Garmin ingestion | Source/Target/Higher/Lower. |
+| Metadata conflicts | Per-field; Garmin-first defaults for Garmin ingestion | Source/Target/Skip. |
+| Garmin stream conflict | Always overwrite as initial default | Independently configurable per channel. |
+| Strava stream conflict | Import if missing as initial default | Independently configurable per channel. |
+| Deletion action | Keep | Keep/Delete, independently per provider/direction. |
+| Garmin uploads | All eligible Kinetiqo activities missing from Garmin | Includes Strava-origin and manual activities. |
+| Replace Garmin FIT | Not available | Existing Garmin recordings are immutable. |
+| Initial historical import | All available history | No date cutoff. |
+| Garmin full reconciliation | Every 30 days | Configurable. |
+| Strava full reconciliation | Every 30 days | Independent and configurable; preserve current enabled state. |
+| Incremental schedules | Independent by provider | User-configurable. |
+| Upload retries | 5 retries after initial attempt | 6 total attempts; retry transient failures only. |
+| Continue after failed upload | Enabled | A failed activity does not block other activities. |
+| Retry backoff | Exponential | Honor Retry-After/rate-limit guidance where available. |
+| Manual deletion in Kinetiqo | Local only | Never propagates to providers. |
+
+### 9.4 Settings validation
+
+- Validate settings using a typed schema on the server; return HTTP 422 with field-specific messages for invalid values.
+- Validate combinations (e.g. Strava write direction is unsupported; FIT replacement cannot be enabled because it is not a supported control).
+- Do not trust values from the browser.
+- Save the complete normalized configuration transactionally.
+- Provide clear reset-to-defaults behavior without resetting provider credentials or account history.
+- A setting change applies to future sync operations; do not silently rewrite existing data merely because a policy changed.
+
+---
+
+## 10. AI Chat and AI Coach Data Source (`taxuspt/garmin_mcp` vs. Kinetiqo MCP)
+
+There is one global AI data-source setting, shared by AI Chat and AI Coach (`chat_service` / `run_agent_prompt`). It is stored under the profile (`sync_settings_json.ai_data_source`) and exposed on the Sync Options page and the AI settings surface.
+
+Available choices:
+
+| Choice | Data source | Behavior |
+|---|---|---|
+| `garmin_mcp` | **Garmin MCP** (bundled & sideloaded [`taxuspt/garmin_mcp`](https://github.com/taxuspt/garmin_mcp)) | Retrieve full Garmin Connect activity, health, wellness, sleep, and HRV data directly through `taxuspt/garmin_mcp`. Higher remote API/token cost; not limited to the subset stored in Kinetiqo. |
+| `kinetiqo_mcp` | **Kinetiqo MCP** (local in-process warehouse MCP) | Query Kinetiqo's local normalized warehouse (`activities`, `streams`, analytics), which can contain Garmin-, Strava-, and manually sourced data. |
+
+### 10.1 UI Guidance & Trade-Off Explanation
+
+The Sync Options and AI settings UI must explicitly explain both trade-offs:
+
+- **Dataset scope vs. cost:** **`kinetiqo_mcp` operates on Kinetiqo's reduced normalized dataset (no sleep, HRV, body battery, or unstored Garmin metrics), but is much cheaper and faster** (zero external Garmin round-trips, compact analytical summaries, lower LLM token usage) than `garmin_mcp`.
+- **Strava provenance notice:** Because Kinetiqo does not retain field-level provenance, `kinetiqo_mcp` exposes the combined warehouse and may surface Strava-derived normalized values.
+- **No automatic fallback:** Both AI Chat and AI Coach use the single selected source. If `garmin_mcp` is selected and unavailable/unauthenticated (or `kinetiqo_mcp` lacks a Garmin-only metric), report the limitation explicitly rather than silently switching sources or inferring a source from activity origin.
+
+### 10.2 `taxuspt/garmin_mcp` Runtime, Token Bridge, and Debug Execution
+
+1. **Automated `GARMINTOKENS` credential bridge (no manual `garmin-mcp-auth`):**
+   - `taxuspt/garmin_mcp` reads `python-garminconnect` / `garth` OAuth token files from `GARMINTOKENS` (defaulting to `/data/garmin_mcp_tokens` in Docker or `.cache/garmin_mcp_tokens` locally).
+   - Whenever the user connects or refreshes unofficial Garmin Connect in Kinetiqo's UI (including interactive MFA), Kinetiqo persists the encrypted session/OAuth tokens in the database **and** automatically materializes the `garth` token files to `GARMINTOKENS` (chmod `0700`/`0600` best-effort). Disconnecting Garmin wipes `GARMINTOKENS` alongside DB credentials.
+   - Because authentication happens once in Kinetiqo's UI, operators never need to exec into the container to run `garmin-mcp-auth`.
+
+2. **Docker / Production sideloading (`build/entrypoint.sh` & `Dockerfile.web`):**
+   - Install `taxuspt/garmin_mcp` in the container image alongside Kinetiqo.
+   - In `build/entrypoint.sh`, after `migrate` and before `gunicorn`, start `garmin-mcp` as a sideloaded local HTTP daemon bound to loopback only:
+     - `GARMIN_MCP_TRANSPORT=streamable-http`
+     - `GARMIN_MCP_HOST=127.0.0.1`
+     - `GARMIN_MCP_PORT=8001` (configurable via `GARMIN_MCP_PORT`)
+     - `GARMIN_MCP_HTTP_TOKEN=<per-boot random secret generated in entrypoint.sh>`
+     - `GARMINTOKENS=/data/garmin_mcp_tokens`
+   - Export `GARMIN_MCP_URL=http://127.0.0.1:8001/mcp` and `GARMIN_MCP_HTTP_TOKEN` to the Gunicorn web process so Kinetiqo's MCP client authenticates over loopback with zero public exposure.
+
+3. **Local Debug Mode (while developing/coding):**
+   - **Zero-config default (`GARMIN_MCP_URL` unset):** When `ai_data_source == "garmin_mcp"` and `GARMIN_MCP_URL` is not set, Kinetiqo's MCP client (`chat/tools.py`) automatically spawns `garmin-mcp` on demand as a child process over **`stdio` transport** (passing `GARMINTOKENS=.cache/garmin_mcp_tokens`). Running `python src/kinetiqo.py web` or Flask debug mode works immediately without starting a second terminal.
+   - **Attached daemon mode (`GARMIN_MCP_URL` set):** For debugging `garmin_mcp` independently with live logs/breakpoints, start `garmin-mcp` in a separate terminal (e.g., `GARMIN_MCP_TRANSPORT=streamable-http GARMIN_MCP_PORT=8001 GARMINTOKENS=.cache/garmin_mcp_tokens garmin-mcp`) and set `GARMIN_MCP_URL=http://127.0.0.1:8001/mcp` (plus `GARMIN_MCP_HTTP_TOKEN` if enabled) in Kinetiqo's environment. Kinetiqo connects to that running server instead of spawning `stdio`.
+
+---
+
+## 11. Scheduling, Incremental Sync, Full Reconciliation, and Retries
+
+## 11.1 In-app DB-locked scheduler and independent provider schedules
+
+Remove the OS `cron` / `/tmp/crontab` dependency from `build/entrypoint.sh` and `Dockerfile.web`. Scheduling is managed inside Kinetiqo so Sync Options schedule changes take effect live without container restarts:
+
+- **Single-process / leader execution:** Start a single dedicated scheduler loop (`python src/kinetiqo.py scheduler`) in `build/entrypoint.sh` alongside `gunicorn` and `mcp` (and optionally run a DB-leader scheduler thread in `kinetiqo.py web` for local non-Docker runs).
+- **Multi-worker / multi-instance safety:** Every scheduled dispatch must acquire a **durable database lease lock** (`sync_execution_lock` / per-provider lock keys) before firing, guaranteeing that multiple Gunicorn workers or duplicate container instances never double-trigger a scheduled run.
+- **Isolated sync execution:** When a provider's scheduled run becomes due, the scheduler spawns a fresh `kinetiqo.py sync ...` process for that provider/direction so memory (FIT parsing, pandas) stays isolated per run.
+- **Backward-compatible env seeding:** If `FULL_SYNC` or `FAST_SYNC` environment variables are set and the profile has no saved custom schedule yet, seed the initial DB schedules from them during startup/migration.
+
+Garmin and Strava have separate settings and state for:
+
+- incremental synchronization frequency;
+- full reconciliation frequency;
+- last successful sync/checkpoint;
+- next scheduled run;
+- request pacing/rate limit state;
+- retry/error state.
+
+Full reconciliation default is every 30 days for each enabled provider. The user can change it. Incremental and full schedules are independent.
+
+All settings are profile-persisted. Existing Strava enablement is preserved.
+
+## 11.2 Incremental and full behavior
+
+- Incremental sync discovers new/updated records since its durable provider checkpoint and may include a small overlap window to tolerate provider ordering/time drift.
+- Full reconciliation re-enumerates the provider's available activity history and repairs missed links/updates. It must not infer deletion from missing results.
+- The initial migration retrieves all available history; later recurring full reconciliation can use provider paging and configured scope while preserving correctness.
+- Each run records its completion state only after all required pages are processed successfully.
+
+## 11.3 Retry policy
+
+- Retry transient network errors, HTTP 5xx, recoverable rate limits and temporary service failures.
+- Maximum **5 retries after the initial attempt** (maximum 6 total attempts) by default.
+- Use exponential backoff and respect provider Retry-After/anti-bot instructions where available.
+- Do not retry permanent authentication errors, unsupported activity types, malformed FIT or deterministic validation errors until the user fixes the issue.
+- A failed upload does not block other activities. Continue the bulk migration and record each failed activity for manual retry.
+- Expose retry limit and relevant pacing values in Sync Options, with 5 as the default retry count.
+
+## 11.4 Checkpointing and idempotency
+
+- Provider enumeration checkpoints are provider/account/direction-specific.
+- Upload operations must be idempotent where possible: check provider external-ID association before each upload, and re-check before retrying after an uncertain timeout.
+- Do not blindly retry an upload if the previous request may have succeeded but the response was lost. First search Garmin for the activity using matching criteria to avoid creating duplicates.
+- Sync jobs survive process restarts through durable job state/checkpoints.
+- Concurrent sync jobs for the same profile/provider/direction must be serialized or guarded by a durable lock.
+
+---
+
+## 12. Account Lifecycle and Deletion Semantics
+
+## 12.1 Disconnecting a provider
+
+Disconnect means remove access, not delete warehouse records.
+
+- Remove credentials/tokens for that provider.
+- Stop that provider's scheduled sync.
+- Preserve activities, streams, external IDs and account associations.
+- Do not modify the other provider.
+
+Reconnecting the same account restores existing associations and resumes sync without unnecessary duplicates.
+
+## 12.2 Switching to a different provider account
+
+- Detect account ID change.
+- Require explicit confirmation.
+- Preserve prior account/activity associations in the association-history tables.
+- Keep all Kinetiqo activities.
+- Import the new account's history and run matching across accounts.
+- High-confidence matches may attach the new account's ID to the existing canonical activity.
+- Ambiguous matches go to manual review.
+- Never overwrite an old account's external ID as if it belonged to the new account.
+
+## 12.3 Manual activity deletion
+
+Deleting an activity manually in Kinetiqo deletes only the Kinetiqo record and its dependent rows as defined by the application. It never sends a delete request to Garmin or Strava and creates no permanent suppression tombstone. If the activity still exists at a provider, a future sync may re-import it with a new `activities.id`.
+
+## 12.4 Provider-confirmed deletion
+
+When a provider deletion is positively confirmed and the relevant direction's policy is Delete, delete only from the synchronization target. For example:
+
+- Garmin -> Kinetiqo deletion may remove the Kinetiqo logical activity, even if its Strava link still existed.
+- The Strava activity itself is not modified.
+- A later Strava import may recreate the Kinetiqo activity.
+
+If deletion is not positively verified, keep the Kinetiqo activity and log the uncertainty.
+
+---
+
+## 13. Database Migration and Startup Lifecycle
+
+The identity change is a major, breaking migration. It must be automatic at startup; the user should not need to run hand-written SQL or provide external migration tools.
+
+## 13.1 Startup integration
+
+All application launch modes must use one pre-server bootstrap path. Migration must run once in the parent/bootstrap process before Gunicorn workers, the in-app scheduler, web requests, or MCP services can write to the database. Do not run structural migrations independently in every web worker.
+
+- **Optional Strava configuration & fresh Garmin-only bootstrap:** `STRAVA_CLIENT_ID`, `STRAVA_CLIENT_SECRET`, and `STRAVA_REFRESH_TOKEN` are **optional** at startup (`validate_config` must not fail when Strava is unconfigured). If `profile` is empty on a brand-new database, bootstrap automatically seeds a default `profile` row (`id=1`) so a fresh Garmin-only deployment can immediately open Sync Options and connect Garmin.
+- **Docker entrypoint integration (`build/entrypoint.sh`):** Run `flightcheck`, then invoke an explicit single-process migration command (`python src/kinetiqo.py migrate`), and **only after it exits 0** start `kinetiqo.py scheduler`, `kinetiqo.py mcp`, sideloaded `garmin-mcp`, and `gunicorn`. Local CLI commands (`kinetiqo.py web`, `sync`, `mcp`, `scheduler`) invoke the same locked `initialize_schema()` / migration runner before serving. A health/flightcheck-only command (`flightcheck`) must not mutate schema or start an application before migrations have completed.
+
+The application remains unavailable until all required migrations and validation complete.
+
+## 13.2 Versioned migrations
+
+Introduce a dedicated migration runner with ordered, immutable migration versions, for example:
+
+```text
+src/kinetiqo/db/
+  migrations/
+    __init__.py
+    runner.py
+    versions/
+      v001_profile_identity.py
+      v002_activity_internal_id.py
+      v003_provider_account_associations.py
+      v004_sync_settings.py
 ```
 
+The exact version grouping may differ, but each migration must be:
+
+- versioned and immutable after release;
+- applicable to PostgreSQL, MySQL and Firebird;
+- idempotent/resumable where feasible;
+- checkpointed at safe phase boundaries;
+- validated before being marked complete.
+
+A migration metadata table (e.g. `schema_migrations`) records version, applied timestamp, checksum and status/checkpoint information. It must be included in all applicable schema definitions so current schema reconciliation does not delete it.
+
+## 13.3 Version-aware schema reconciliation order
+
+The user prefers schema reconciliation before migrations, but the current `SchemaManager` can remove undeclared tables and columns. Therefore reconciliation must be version-aware:
+
+1. Connect to the database.
+2. Acquire a database-wide/profile-independent migration lock (one schema upgrade per DB at a time).
+3. Detect the current schema using the migration table and structural fingerprints.
+4. If the schema is recognized, create the pre-migration backup.
+5. Reconcile against the **recognized source-version schema**, not the latest schema.
+6. Apply the ordered versioned migrations.
+7. Reconcile against the latest target schema.
+8. Run integrity checks, update migration version and release the lock.
+9. Only then start services.
+
+This satisfies the requested reconciliation-before-migration order without dropping legacy columns needed by the migration itself.
+
+The existing automatic cleanup behavior is retained by decision: tables/columns not declared by the selected version's `SCHEMA_DEFINITION` may be dropped. This includes custom tables/columns added directly by an operator. Document this as a deliberate behavior. Every Kinetiqo-owned migration/control table must be declared in the relevant schema definition.
+
+## 13.4 Schema detection
+
+- Recognize all supported historical Kinetiqo schema shapes explicitly.
+- Existing databases without `schema_migrations` are classified using structural fingerprints and known historical layouts.
+- If the schema is unknown, partially modified or inconsistent with every supported signature, abort startup. Never guess the migration path.
+- Do not run latest-schema destructive reconciliation against an unknown database.
+
+## 13.5 Activity ID migration algorithm
+
+The migration from Strava-as-PK to `activities.id` must use a deterministic mapping and update all dependencies.
+
+Conceptual steps:
+
+1. Preflight: detect backend/version, row counts, current PK/FKs/indexes, duplicate external IDs, orphan records and supported tables.
+2. Backup and backup verification (see §13.7).
+3. Create staging/mapping structure from old `activities.activity_id` to newly allocated internal `activities.id`.
+4. Populate `strava_activity_id` from the old activity ID for legacy rows, unless a validated existing external ID is already present.
+5. Generate a new internal ID for every existing activity (do not preserve old numeric activity IDs as internal IDs).
+6. Add/backfill `profile_id` using the existing single profile; create/assign internal `profile.id` and map the old Strava athlete key to `profile.strava_athlete_id`.
+7. Remap every child relation and every application-owned activity reference to new `activities.id` using the mapping.
+8. Rebuild indexes, primary keys, unique constraints, FKs and sequences/identity generators.
+9. Validate row counts, unique constraints, FK integrity, no orphans and sample records/streams.
+10. Switch application code to the new identity model as one coordinated release; do not run mixed old/new application versions against a partially migrated DB.
+11. Mark migration complete only after all validations pass.
+
+The mapping should remain available until the migration is fully validated and may then be removed unless it is required as an operational audit artifact. It is not the new permanent provider association model.
+
+## 13.6 Migration coverage
+
+Audit and update:
+
+- `activities` primary key and every dependent FK/index;
+- `streams`, weather, verified segment efforts, trophies/records and related caches;
+- `profile` PK and all profile-owned settings/tokens;
+- activity goals, AI/chat sessions and data ownership where references exist;
+- sync jobs, locks, checkpoints and queued activity IDs;
+- all repository implementations and SQL query builders;
+- routes, templates, APIs, MCP schemas and external-facing identifiers;
+- local JSON files/caches and scheduled command payloads.
+
+All three DB backends must have migration implementations and equivalent tests. Keep zero ORM and parameterized SQL.
+
+## 13.7 Automatic backup and recovery policy
+
+Backup decisions:
+
+- Backup location default: `/data/backups/migrations/` (persistent storage), override via a dedicated environment variable.
+- Keep all migration backups indefinitely; never auto-delete them.
+- Back up the complete Kinetiqo-managed database: all declared Kinetiqo tables, data, schema definitions, constraints, indexes, relationships and sequence/auto-increment state.
+- Do not attempt to preserve arbitrary external tables/columns; this is consistent with the selected schema reconciliation behavior.
+- Backups are unencrypted. Rely on host/filesystem and disk-level protection. Kinetiqo does not enforce/chmod backup directory/file permissions; administrator owns filesystem permissions.
+- Do not require the user to install or provide `pg_dump`, `pg_restore`, `mysqldump`, `mysql` or `gbak` executables.
+- Implement backup/restore using Python and the existing database drivers. Firebird may use the Firebird driver's Services API if available; PostgreSQL/MySQL (and Firebird fallback) use a Kinetiqo-managed **streaming compressed archive (`.tar.gz`)** containing `manifest.json` (schema version, table definitions, row counts, sequence/generator values, and SHA-256 checksums) plus chunked per-table JSONL files so large `streams` tables stream without OOM.
+- Always verify backup existence, non-zero/plausible size, archive decompression, SHA-256 checksums, format metadata, and Python row deserialization.
+- Attempt isolated test restoration when the database permissions/capabilities permit (e.g., temporary `CREATE SCHEMA` in PostgreSQL, temporary database in MySQL, or temporary `.fdb` in Firebird, dropped cleanly afterward and never touching live tables). If scratch creation/restore is denied by permissions, log a warning and proceed after full archive/checksum/deserialization verification (best-effort verification is accepted). If backup creation itself fails, abort migration.
+
+Important limitation: Python-driver logical backups for PostgreSQL/MySQL are Kinetiqo implementations, not equivalent to engine-native physical backups. They must include Kinetiqo-owned schema objects, data and sequence state and be tested per supported server version. A checksum is not proof of restorable contents.
+
+### Failure recovery
+
+- If a migration fails, stop startup and automatically attempt to restore the verified pre-migration backup.
+- Verify the restored schema version, table/row integrity and basic database availability.
+- If restoration succeeds and validation passes, report recovery in logs; do not silently mark the failed migration complete.
+- If restoration fails or cannot be validated, stop completely. Do not make further automatic changes. Preserve the backup, checkpoints and logs for administrator intervention.
+- Application writes must be blocked while migration/restore is in progress.
+- Backup creation failure is a hard stop. Lack of optional isolated test-restore capability is a warning, not a hard stop, per the user's selected best-effort policy.
+
+## 13.8 Migration observability
+
+No dedicated migration status page is required. Use structured application logs (visible through standard process/container logs) for:
+
+- database backend and detected schema version;
+- migration lock acquisition/wait;
+- backup path, size, checksum and verification outcome;
+- each migration version/phase/checkpoint;
+- row counts before/after remap;
+- constraint/index rebuilds;
+- integrity validation summary;
+- recovery attempts and result.
+
+Never log database passwords, provider credentials, encryption keys or tokens.
+
 ---
 
-## 2. Sync Modes & Advanced Sync Settings Modal
+## 14. Implementation Architecture and Code Areas
 
-### 2.1 Three Sync Directions
+The following is a target decomposition; exact module boundaries can be refined during implementation without changing the decisions above.
 
-The Sync UI (`/fastsync`, `/fullsync`) and CLI (`kinetiqo.py sync`) expose an explicit **Sync Direction** selector:
+| Area | Responsibility |
+|---|---|
+| `src/kinetiqo/garmin/` or `src/kinetiqo/garmin.py` | Official Personal API client, unofficial Garmin Connect client, auth/MFA, capability mapping |
+| `src/kinetiqo/strava.py` | Existing Strava read client; keep write capability absent |
+| `src/kinetiqo/providers/` | Provider-neutral interfaces, activity representation, normalized field mapping |
+| `src/kinetiqo/fit/` | FIT parse, FIT write, FIT validation and 1 Hz resampling/pause logic |
+| `src/kinetiqo/sync.py` | Directional orchestration, matching, conflict resolver, activity merge/delete, retries/checkpoints |
+| `src/kinetiqo/db/schema.py` | Latest schema definitions and version-aware schema snapshots/reconciliation |
+| `src/kinetiqo/db/migrations/` | Version detection, lock, ordered migrations, backup/restore and integrity validation |
+| `src/kinetiqo/db/repository.py` | Backend-neutral repository contracts using internal IDs |
+| `src/kinetiqo/db/postgresql.py` | PostgreSQL implementation and driver-native logical backup support |
+| `src/kinetiqo/db/mysql.py` | MySQL implementation and driver-native logical backup support |
+| `src/kinetiqo/db/firebird.py` | Firebird implementation, identity sequence/trigger and Services API backup if supported |
+| `src/kinetiqo/web/` | Sync Options page, provider connections, match review, upload/retry views and API routes |
+| `src/kinetiqo/mcp/` | MCP activity IDs and local warehouse MCP server (`kinetiqo_mcp`) |
+| `taxuspt/garmin_mcp` + MCP client bridge | Bundled third-party Garmin MCP server (`garmin_mcp`), `GARMINTOKENS` sync, and `chat/tools.py` source router |
+| `build/entrypoint.sh` / CLI bootstrap | Run `migrate` once before starting `scheduler` (no `cron`), `mcp`, `garmin-mcp`, and `gunicorn` |
 
-1. **`Garmin -> Kinetiqo`** *(Default / Primary)*: Fetches activities and `.fit`/telemetry streams from Garmin Connect into the local Kinetiqo database.
-2. **`Kinetiqo -> Garmin`** *(Migration & Push)*: Reconciles local Kinetiqo activities against Garmin Connect, updates metadata/summaries according to conflict rules, and uploads missing activities as synthesized `.fit` files.
-3. **`Strava -> Kinetiqo`** *(Optional / Legacy)*: Preserves the existing Strava ETL pipeline. Hidden or disabled in the UI unless `ENABLE_STRAVA_SYNC=1` and Strava credentials are configured.
+---
 
-### 2.2 Advanced Sync Settings Cogwheel Modal
+## 15. CLI, API, and UI Behavior
 
-Modeled directly after the **AI Coach Cogwheel Settings Modal** (`docs/concepts/ai-coach.md` §10.2), a **⚙ Sync Settings** button sits next to **Start Sync** on `/fastsync` and `/fullsync` (with a shortcut link on `/settings`).
+## 15.1 CLI
 
-All settings are persisted server-side in a JSON document (`sync_settings_json`) inside the database (`sync_settings` / `profile`), validated with HTTP `422 { "error": "...", "field": "..." }` on invalid values, and rendered using Kinetiqo's standard Tailwind modal styling, left-aligned **`Saved ✓`** confirmation, and `static/img/kinetiqo-loading-32x32.webp` loading indicators.
+The CLI must support clear provider/direction selection for manual operations and diagnostics. Suggested examples (final option naming should align with current CLI conventions):
 
-The modal contains **4 tabs**:
-1. **`Garmin -> Kinetiqo`** (Detailed rules for pulling from Garmin)
-2. **`Kinetiqo -> Garmin`** (Detailed rules for pushing/migrating to Garmin)
-3. **`Strava -> Kinetiqo`** (Detailed rules for legacy/optional Strava pulls — shown when `ENABLE_STRAVA_SYNC=1`)
-4. **`Global & Connections`** (Garmin OAuth / Personal API key connection, rate-limit throttling, dry-run defaults, Strava enable toggle, weather & description hooks)
+```bash
+# Garmin incremental import
+python src/kinetiqo.py sync --source garmin --fast-sync
 
-#### Per-Direction Configuration Structure
+# Garmin full reconciliation
+python src/kinetiqo.py sync --source garmin --full-sync
 
-Each of the three direction tabs (`Garmin -> Kinetiqo`, `Kinetiqo -> Garmin`, `Strava -> Kinetiqo`) shares a uniform, strongly typed schema (`SyncDirectionPolicyV1`):
+# Strava incremental import (only when user/profile has Strava sync enabled)
+python src/kinetiqo.py sync --source strava --fast-sync
 
-##### A. Activity Matching ("How to consider same activities")
-1. **External ID Fast-Path (Checkbox, default `ON`):** If `garmin_activity_id` (or `strava_activity_id`) already matches in `activities`, treat as the same activity immediately without fuzzy matching.
-2. **Sport / Activity Type Match (Select, default `canonical_group`):**
-   - `exact_mapped_sport`: Exact normalized Kinetiqo sport (e.g., `GravelRide` == `gravel_cycling`).
-   - `canonical_group` *(recommended default)*: Same broad sport family (`cycling`, `running`, `walking`, `skiing`, `swimming`) — prevents duplicates when Strava labeled a ride `Ride` and Garmin recorded `road_biking` or `gravel_cycling`!
-3. **Start & End Time Spread Sliders (`0 s` – `300 s` / `5 min`):**
-   - **Start Time Tolerance Slider:** `0` to `300` seconds (step `5 s`, default `60 s`). Checks `|source.start_utc - target.start_utc| <= start_tolerance_s`.
-   - **End Time Tolerance Slider:** `0` to `300` seconds (step `5 s`, default `120 s`). Checks `|source.end_utc - target.end_utc| <= end_tolerance_s` (where `end_utc = start_utc + elapsed_time`).
-   - *Why separate Start & End sliders:* Devices and platforms frequently drift on pause/auto-pause tail trimming or GPS cold-start lock (`end_utc` often drifts more than `start_utc` due to `elapsed_time` vs `moving_time` rounding).
+# Kinetiqo -> Garmin migration/publish
+python src/kinetiqo.py sync --direction kinetiqo-to-garmin --full-sync
 
-##### B. Duplicate Resolution ("When the same activities are found")
-1. **Default Source of Truth:** `source` | `target` (used as fallback for any field set to `default`).
-2. **Metadata Fields to Update on Duplicate (Independent Checkboxes + Direction Selector `skip | source | target`):**
-   - `Activity Name` (`name` / `activityName`)
-   - `Description` (`description`)
-   - `Visibility / Privacy` (`visibility` / `privacyRule`)
-   - `Sport / Activity Type` (`sport` / `activityType`)
-   - `Gear` (`gear_id` / `gearDTO`)
-   - `Trainer / Indoor Flag` (`trainer`)
-   - `Commute Flag` (`commute`)
-3. **Per-Metric Conflict Resolution (`source | target | higher | lower`):**
-   Configured individually for every analytical metric:
-   - `Distance` (`distance`)
-   - `Elevation Gain` (`total_elevation_gain` / `elevationGain`)
-   - `Elevation High / Low` (`elev_high`, `elev_low`)
-   - `Moving Time` (`moving_time` / `movingDuration`)
-   - `Elapsed Time` (`elapsed_time` / `elapsedDuration`)
-   - `Average Speed` (`average_speed` / `averageSpeed`)
-   - `Max Speed` (`max_speed` / `maxSpeed`)
-   - `Average Heart Rate` (`average_heartrate` / `averageHR`)
-   - `Max Heart Rate` (`max_heartrate` / `maxHR`)
-   - `Average Power` (`average_watts` / `averagePower`)
-   - `Max Power` (`max_watts` / `maxPower`)
-   - `Normalized / Weighted Power` (`weighted_average_watts` / `normalizedPower`)
-   - `Average Cadence` (`average_cadence` / `averageBikingCadence` / `averageRunCadence`)
-   - `Calories` (`calories`)
-   - `Kilojoules / Work` (`kilojoules`)
-   - `Average Temperature` (`average_temp` / `avgTemp`)
-4. **Two-Tier `Kinetiqo -> Garmin` Metric Write Mode** *(shown on `Kinetiqo -> Garmin` tab)*:
-   - **Tier 1 — Metadata & Editable Summary Patch *(Default, Safe)*:** Updates `activityName`, `description`, `privacyRule`, `activityType`, and Garmin-editable summary scalars (`distance`, `elevationGain`, `calories`, `duration`) via `PUT /activity-service/activity/{id}`. Never deletes the Garmin activity or alters its `.fit` file, preserving Garmin-native Training Effect, Stamina, Respiration, and original `activityId`.
-   - **Tier 2 — Full `.fit` Replacement *(Opt-In Toggle, Off by Default)*:** When enabled and stream-backed telemetry metrics (`watts`, `HR`, `cadence`, or elevation/distance curve) resolve in favor of Kinetiqo, Kinetiqo:
-     1. Downloads and archives the original Garmin `.fit` locally (`data/backups/garmin/<id>.fit`) as a safety rollback snapshot.
-     2. Synthesizes a new `.fit` from Kinetiqo's `activities` + `streams` (applying the winning metric scalars/streams).
-     3. Deletes the target Garmin activity and uploads the synthesized `.fit`, then applies metadata (`activityName`, `description`, `privacyRule`) and updates `activities.garmin_activity_id` to the newly assigned Garmin `activityId`.
+# Dry-run / reconciliation preview
+python src/kinetiqo.py sync --direction kinetiqo-to-garmin --full-sync --dry-run
 
-##### C. Missing-Activity Rules ("General Flags per Sync Option")
-1. **"If activity exists strictly in Source and NOT in Target":**
-   - `sync` *(Default)* — Create/upload the activity in Target (with streams/FIT).
-   - `ignore` — Leave Target untouched (metadata-only sync for already-matched activities).
-2. **"If activity exists strictly in Target and NOT in Source":**
-   - `sync` *(Default)* — Reverse-sync the activity from Target back to Source (e.g., during `Kinetiqo -> Garmin`, pull Garmin-only workouts into Kinetiqo; during `Garmin -> Kinetiqo`, push Kinetiqo-only workouts to Garmin).
-   - `ignore` — Leave Target untouched.
-   - `delete in target` — Delete the Target-only activity.
+# Database initialization/migration diagnostics
+python src/kinetiqo.py flightcheck
+```
 
-> **Window-Scope & Safety Guardrails for `delete in target`:**
-> - Whenever a sync runs with a bounded window (**Fast Sync** lookback or **Full Sync** with `limit_days > 0`), `delete in target` is **strictly scoped to timestamps inside the fetched window** (`[window_start, now]`). Activities older than `window_start` are never eligible for deletion.
-> - Selecting `delete in target` on `Kinetiqo -> Garmin` displays an inline red warning banner and requires an explicit confirmation prompt before execution (and is blocked when `dry_run=true`).
+Startup migration is automatic. A manual migration command may be provided for diagnostics/testing, but is not required for normal deployment.
 
-##### D. Additional Operational & Edge-Case Controls (Recommended)
-1. **Dry-Run / Reconciliation Preview Toggle:** Executes discovery, matching, and conflict evaluation without writing to Garmin or mutating Kinetiqo DB; streams a diff report (`N matched`, `M metadata diffs`, `K missing in target`, `J missing in source`) to the SSE log pane.
-2. **Stream Sync Policy (`if_missing | always_overwrite | skip`):** Controls whether `streams` (1 Hz telemetry) are fetched/synthesized only for new activities (`if_missing`, default) or re-fetched for matched activities.
-3. **Zero-GPS / Manual Activity Handling (`upload_manual_summary | skip_no_streams`):** For `Kinetiqo -> Garmin`, determines whether indoor/manual workouts without `streams` rows are pushed via Garmin's manual activity creation payload (`POST /activity-service/activity`) or skipped.
-4. **3rd-Party Duplicate Guard (Zwift / MyWhoosh / TrainerRoad):** When an activity was recorded by a 3rd-party platform and pushed to both Strava and Garmin, timestamps can differ by several seconds and power/elevation smoothing may differ. Enabling *"Prefer hardware/power-meter stream on tie"* breaks ties toward whichever source has `device_watts=True` and higher stream sample density.
-5. **Rate-Limit & Anti-Bot Pacing:** Configurable inter-request delay (`default: 1000 ms` for Garmin reads, `1500 ms` for `.fit` uploads) and automatic pause/abort on HTTP `429` / Cloudflare challenge, preserving progress via existing `sync_jobs` / `sync_execution_lock`.
-6. **Post-Sync Enrichment Hooks:**
-   - Weather enrichment (`VISUAL_CROSSING_API_KEY`) runs after `Garmin -> Kinetiqo` (or reverse-sync pulls) using Garmin's GPS stream.
-   - Description auto-update (`UPDATE_GARMIN_*` / optional `UPDATE_STRAVA_*`) can optionally render Kinetiqo's one-line stats block into Garmin `description` when enabled.
+## 15.2 Web API
 
-### 2.3 Sync Modal JSON Contract (`sync_settings_json`)
+Expose authenticated, profile-scoped endpoints for:
+
+- read/update Sync Options settings;
+- connect/disconnect Garmin official Personal API;
+- connect/disconnect unofficial Garmin Connect (including MFA challenge/response);
+- connect/disconnect Strava;
+- start/cancel sync jobs;
+- view job progress/logs and retry failed uploads;
+- review/confirm/reject activity matches;
+- view provider/account status and latest sync results.
+
+Every mutating endpoint must enforce profile ownership and CSRF/security standards. Do not accept external activity IDs as Kinetiqo internal IDs without explicitly typed parameters.
+
+## 15.3 UI requirements
+
+- Dedicated Sync Options page with clear provider/direction grouping.
+- Per-field/per-channel controls; no single global conflict rule where the user asked for individual control.
+- Visible warnings for destructive Delete behavior and unofficial Garmin endpoints.
+- Clear Strava risk acknowledgement on new activation; don't force existing users through it during upgrade.
+- Explain the AI source selection trade-off (Garmin direct vs combined Kinetiqo MCP warehouse).
+- Matching review UI with side-by-side activity details and provider-account context.
+- Sync status/report showing success, partial import, retries exhausted, unsupported fields, ambiguous match and deletion uncertainty.
+- All settings persisted in the profile database; show save success/failure and validation errors.
+
+---
+
+## 16. Initial Sync Settings Contract (Illustrative)
+
+The exact JSON may change during implementation, but it must represent the complete set of user-visible flags and be versioned. This is a conceptual shape only; validation schema is authoritative.
 
 ```json
 {
   "schema_version": 1,
-  "active_direction": "garmin_to_kinetiqo",
-  "global": {
-    "garmin_auth_mode": "connect_api",
-    "enable_strava_sync": false,
-    "dry_run_default": false,
-    "request_delay_ms": 1000,
-    "prefer_device_watts_on_tie": true,
-    "backup_garmin_fit_before_replace": true
+  "ai_data_source": "garmin_mcp",
+  "providers": {
+    "garmin": {
+      "enabled": true,
+      "official_personal_api_enabled": true,
+      "unofficial_connect_enabled": true,
+      "incremental_schedule": "user_configured",
+      "full_reconciliation_days": 30,
+      "retry_limit": 5,
+      "upload_missing_activities": true
+    },
+    "strava": {
+      "enabled": "preserve_existing_profile_value",
+      "direction": "strava_to_kinetiqo",
+      "incremental_schedule": "user_configured",
+      "full_reconciliation_days": 30
+    }
+  },
+  "matching": {
+    "use_external_id_fast_path": true,
+    "sport_match_mode": "canonical_group",
+    "start_tolerance_seconds": 60,
+    "end_tolerance_seconds": 120,
+    "confidence_threshold": "high_confidence_configurable",
+    "minimum_candidate_margin": "configurable",
+    "wait_for_ambiguous_matches_before_garmin_uploads": false
   },
   "directions": {
     "garmin_to_kinetiqo": {
-      "matching": {
-        "use_external_id": true,
-        "sport_match_mode": "canonical_group",
-        "start_tolerance_sec": 60,
-        "end_tolerance_sec": 120
-      },
-      "on_match": {
-        "default_source_of_truth": "source",
-        "metadata": {
-          "name": "source",
-          "description": "source",
-          "visibility": "source",
-          "sport": "source",
-          "gear": "source",
-          "trainer": "source",
-          "commute": "source"
-        },
-        "metrics": {
-          "distance": "source",
-          "total_elevation_gain": "source",
-          "elev_high": "source",
-          "elev_low": "source",
-          "moving_time": "source",
-          "elapsed_time": "source",
-          "average_speed": "source",
-          "max_speed": "source",
-          "average_heartrate": "source",
-          "max_heartrate": "source",
-          "average_watts": "source",
-          "max_watts": "source",
-          "weighted_average_watts": "source",
-          "average_cadence": "source",
-          "calories": "source",
-          "kilojoules": "source",
-          "average_temp": "source"
-        },
-        "streams_policy": "if_missing"
-      },
-      "missing": {
-        "in_source_only": "sync",
-        "in_target_only": "sync"
-      }
-    },
-    "kinetiqo_to_garmin": {
-      "matching": {
-        "use_external_id": true,
-        "sport_match_mode": "canonical_group",
-        "start_tolerance_sec": 60,
-        "end_tolerance_sec": 120
-      },
-      "on_match": {
-        "default_source_of_truth": "source",
-        "replace_garmin_fit_on_metric_diff": false,
-        "metadata": {
-          "name": "source",
-          "description": "source",
-          "visibility": "source",
-          "sport": "source",
-          "gear": "target",
-          "trainer": "source",
-          "commute": "source"
-        },
-        "metrics": {
-          "distance": "higher",
-          "total_elevation_gain": "higher",
-          "elev_high": "source",
-          "elev_low": "source",
-          "moving_time": "source",
-          "elapsed_time": "source",
-          "average_speed": "source",
-          "max_speed": "higher",
-          "average_heartrate": "source",
-          "max_heartrate": "higher",
-          "average_watts": "source",
-          "max_watts": "higher",
-          "weighted_average_watts": "source",
-          "average_cadence": "source",
-          "calories": "source",
-          "kilojoules": "source",
-          "average_temp": "source"
-        },
-        "streams_policy": "if_missing"
-      },
-      "missing": {
-        "in_source_only": "sync",
-        "in_target_only": "sync"
-      }
+      "metadata": {"name": "source", "description": "source", "sport": "source", "gear_id": "source", "workout_type": "source", "commute": "source", "visibility": "source"},
+      "metrics": {"average_watts": "source", "average_heartrate": "source", "distance": "source"},
+      "streams": {"power": "always_overwrite", "heartrate": "always_overwrite", "gps": "always_overwrite"},
+      "deletion": "keep"
     },
     "strava_to_kinetiqo": {
-      "matching": {
-        "use_external_id": true,
-        "sport_match_mode": "exact_mapped_sport",
-        "start_tolerance_sec": 60,
-        "end_tolerance_sec": 120
-      },
-      "on_match": {
-        "default_source_of_truth": "source",
-        "metadata": { "name": "source", "description": "source", "visibility": "source", "sport": "source", "gear": "source", "trainer": "source", "commute": "source" },
-        "metrics": { "distance": "source", "total_elevation_gain": "source" },
-        "streams_policy": "if_missing"
-      },
-      "missing": {
-        "in_source_only": "sync",
-        "in_target_only": "ignore"
-      }
+      "metadata": {"name": "target", "description": "target", "sport": "target", "gear_id": "target", "workout_type": "target", "commute": "target", "visibility": "target"},
+      "metrics": {"average_watts": "target", "average_heartrate": "target", "distance": "target"},
+      "streams": {"power": "import_if_missing", "heartrate": "import_if_missing", "gps": "import_if_missing"},
+      "deletion": "keep"
+    },
+    "kinetiqo_to_garmin": {
+      "metadata": {"name": "source", "description": "source", "sport": "source", "gear_id": "source", "commute": "source", "visibility": "source"},
+      "deletion": "keep",
+      "replace_existing_garmin_fit": false
     }
   }
 }
 ```
 
----
-
-## 3. Revamped Platform-Agnostic Database Schema & Backward Compatibility
-
-### 3.1 Why a Schema Rebuild is Required
-
-Currently (`src/kinetiqo/db/schema.py`), Kinetiqo treats Strava's numeric ID as its own primary key (`activities.activity_id BIGINT PRIMARY KEY` and `profile.athlete_id BIGINT PRIMARY KEY`). That breaks in a Garmin-primary / multi-source warehouse:
-- Garmin `activityId` (`BIGINT`) and Strava `id` (`BIGINT`) are independent namespaces and **cannot** share a primary key without collision risk or losing the cross-platform link.
-- Several fields required for faithful `Kinetiqo <-> Garmin` synchronization (`description`, `visibility`, `elevation_loss`, `training_stress_score`, `device_name`, `commute`, `trainer`, `start_lat`, `start_lng`) are currently **not persisted** in `activities`.
-
-### 3.2 Target Schema Changes (PostgreSQL, MySQL, Firebird)
-
-All changes preserve Kinetiqo's zero-ORM, parameterized-SQL 3-backend architecture (`postgresql.py`, `mysql.py`, `firebird.py`).
-
-#### Table 1: `activities` (Revamped)
-
-| Column | PostgreSQL | MySQL | Firebird | Purpose |
-|---|---|---|---|---|
-| `activity_id` *(PK)* | `BIGINT GENERATED BY DEFAULT AS IDENTITY PRIMARY KEY` | `BIGINT AUTO_INCREMENT PRIMARY KEY` | `BIGINT PRIMARY KEY` *(backed by generator `GEN_ACTIVITIES_ID` + `BEFORE INSERT` trigger when `NULL`)* | **Platform-agnostic internal surrogate primary key** |
-| `garmin_activity_id` | `BIGINT` | `BIGINT` | `BIGINT` | External Garmin Connect `activityId` (nullable) |
-| `strava_activity_id` | `BIGINT` | `BIGINT` | `BIGINT` | External Strava `id` (nullable; legacy link) |
-| `primary_source` | `VARCHAR(16) NOT NULL DEFAULT 'garmin'` | `VARCHAR(16) NOT NULL DEFAULT 'garmin'` | `VARCHAR(16) DEFAULT 'garmin' NOT NULL` | `'garmin'`, `'strava'`, `'manual'`, `'merged'` |
-| `description` | `TEXT` | `TEXT` | `BLOB SUB_TYPE TEXT` | Activity notes/description (previously missing from DB) |
-| `visibility` | `VARCHAR(32)` | `VARCHAR(32)` | `VARCHAR(32)` | Canonical visibility: `'public'`, `'followers'`, `'private'` |
-| `device_name` | `VARCHAR(128)` | `VARCHAR(128)` | `VARCHAR(128)` | Recording device/app (`Edge 840`, `Zwift`, etc.) |
-| `trainer` | `BOOLEAN` | `BOOLEAN` | `SMALLINT` | Indoor/trainer flag |
-| `commute` | `BOOLEAN` | `BOOLEAN` | `SMALLINT` | Commute flag |
-| `elevation_loss` | `DOUBLE PRECISION` | `DOUBLE PRECISION` | `DOUBLE PRECISION` | Cumulative descent (meters) |
-| `training_stress_score` | `DOUBLE PRECISION` | `DOUBLE PRECISION` | `DOUBLE PRECISION` | Garmin/computed TSS (replaces Strava-only `suffer_score` dependency) |
-| `garmin_synced_at` | `TIMESTAMP WITH TIME ZONE` | `TIMESTAMP NULL` | `TIMESTAMP` | Last reconciliation timestamp with Garmin |
-| `strava_synced_at` | `TIMESTAMP WITH TIME ZONE` | `TIMESTAMP NULL` | `TIMESTAMP` | Last reconciliation timestamp with Strava |
-| *(existing columns)* | *(retained)* | *(retained)* | *(retained)* | `start_date`, `name`, `sport`, `athlete_id`, `distance`, `moving_time`, `elapsed_time`, `total_elevation_gain`, `average_speed`, `max_speed`, `average_heartrate`, `max_heartrate`, `average_cadence`, `average_watts`, `max_watts`, `achievement_count`, `average_temp`, `calories`, `device_watts`, `elev_high`, `elev_low`, `gear_id`, `has_heartrate`, `kilojoules`, `pr_count`, `suffer_score`, `weighted_average_watts`, `workout_type`, `trophies`, `ai_responses`, `weather_*` |
-
-**New Indexes on `activities`:**
-- `uq_activities_garmin_id`: unique filtered/nullable index on `garmin_activity_id` (`WHERE garmin_activity_id IS NOT NULL` on PG; standard `UNIQUE` allows multiple `NULL`s in PostgreSQL, MySQL, and Firebird 3+).
-- `uq_activities_strava_id`: unique index on `strava_activity_id`.
-- `idx_activities_source_start`: `(primary_source, start_date DESC)` for source-filtered queries and migration audits.
-- `idx_activities_sport_start_asc`: `(sport, start_date)` to accelerate fuzzy matching lookups (`WHERE start_date BETWEEN ? AND ?`).
-
-#### Table 2: `profile` & Auth/Settings Storage
-
-| Column Addition / Change | Types (PG / MySQL / Firebird) | Purpose |
-|---|---|---|
-| `athlete_id` *(kept as internal PK)* | `BIGINT GENERATED BY DEFAULT AS IDENTITY PRIMARY KEY` / `BIGINT AUTO_INCREMENT PRIMARY KEY` / `BIGINT PRIMARY KEY` | Platform-agnostic athlete PK (migrated row keeps existing value, sequence seeded above `MAX`) |
-| `garmin_user_id` | `VARCHAR(128)` / `VARCHAR(128)` / `VARCHAR(128)` | Garmin Connect `displayName` / user profile ID |
-| `strava_athlete_id` | `BIGINT` | Legacy/optional Strava numeric athlete ID |
-| `garmin_tokens_enc` | `TEXT` / `TEXT` / `BLOB SUB_TYPE TEXT` | AES-GCM encrypted `garth` OAuth1/OAuth2 token bundle (encrypted via `chat/encryption.py` HKDF key; password **never** stored) |
-| `garmin_api_key_enc` | `TEXT` / `TEXT` / `BLOB SUB_TYPE TEXT` | Encrypted optional `GARMIN_PERSONAL_API_KEY` |
-| `sync_settings_json` | `TEXT` / `LONGTEXT` / `BLOB SUB_TYPE TEXT` | Persisted `SyncDirectionPolicyV1` settings from the Advanced Sync Modal |
-
-#### Table 3: Foreign-Key & Cache Impact Audit
-
-| Dependent Table / File | Reference Type | Migration / Compatibility Behavior |
-|---|---|---|
-| `streams` | `activity_id BIGINT` (`fk_activity` `ON DELETE CASCADE`) | References internal `activities.activity_id`. Unchanged when existing IDs are preserved! |
-| `weather` | `activity_id BIGINT PK` (no cascade FK) | References internal `activities.activity_id`. Existing cached weather remains 100% intact. |
-| `verified_segment_efforts` | `activity_id BIGINT` (`fk_vse_activity` `ON DELETE CASCADE`) | References internal `activities.activity_id`. Unchanged. |
-| `activity_goals` | `athlete_id BIGINT` | References internal `profile.athlete_id`. Unchanged. |
-| `sync_jobs` | `sync_type`, `options_json` | Extend `sync_type` to store direction + scope (e.g., `garmin:fast`, `garmin:full`, `kinetiqo_to_garmin:full`, `strava:fast`); store resolved modal snapshot in `options_json`. |
-| `verified_trophies.json` / `verified_koms.json` | Keyed by `strava_activity_id` string | On migration, resolve lookup by `activity_id` **or** `strava_activity_id` so existing Strava-fetched KOMs/trophies never vanish. |
-| Web Routes (`/activity/<id>`, `/api/activity/<id>`) | Path parameter `<id>` | Look up `WHERE activity_id = %s`; if not found, optionally fall back to `WHERE strava_activity_id = %s OR garmin_activity_id = %s` (redirecting or serving seamlessly) for external deep-link compatibility. |
-
-### 3.3 Backward-Compatible Zero-Downtime Migration Algorithm
-
-Because `SchemaManager` (`src/kinetiqo/db/schema.py`) currently performs automated startup migrations, upgrading an existing Strava-seeded database runs idempotently inside a transaction (with a schema migration marker/check):
-
-1. **Add new columns** (`garmin_activity_id`, `strava_activity_id`, `primary_source`, `description`, `visibility`, `device_name`, `trainer`, `commute`, `elevation_loss`, `training_stress_score`, `garmin_synced_at`, `strava_synced_at`) to `activities` (and `garmin_user_id`, `strava_athlete_id`, `garmin_tokens_enc`, `garmin_api_key_enc`, `sync_settings_json` to `profile`).
-2. **Backfill existing rows (where `strava_activity_id IS NULL AND garmin_activity_id IS NULL`):**
-   - `UPDATE activities SET strava_activity_id = activity_id, primary_source = 'strava' WHERE strava_activity_id IS NULL AND garmin_activity_id IS NULL;`
-   - `UPDATE profile SET strava_athlete_id = athlete_id WHERE strava_athlete_id IS NULL;`
-3. **Convert `activity_id` to auto-increment & advance sequence:**
-   - **PostgreSQL:** `ALTER TABLE activities ALTER COLUMN activity_id ADD GENERATED BY DEFAULT AS IDENTITY;` then `SELECT setval(pg_get_serial_sequence('activities', 'activity_id'), COALESCE((SELECT MAX(activity_id) FROM activities), 0) + 1, false);`
-   - **MySQL:** Temporarily drop FKs on `streams`/`verified_segment_efforts` (or alter cleanly), `ALTER TABLE activities MODIFY COLUMN activity_id BIGINT NOT NULL AUTO_INCREMENT`, re-add FKs, and `ALTER TABLE activities AUTO_INCREMENT = <MAX(activity_id) + 1>;`
-   - **Firebird:** Create `GENERATOR GEN_ACTIVITIES_ID`, set `SET GENERATOR GEN_ACTIVITIES_ID TO <MAX(activity_id)>`, and add `BI_ACTIVITIES_ID` trigger (`IF (NEW.activity_id IS NULL) THEN NEW.activity_id = GEN_ID(GEN_ACTIVITIES_ID, 1);`).
-4. **Result:**
-   - Every historical Strava row keeps its exact `activity_id`, `streams`, `weather`, `verified_segment_efforts`, and `/activity/<id>` URL intact, while now carrying `strava_activity_id` and waiting for `garmin_activity_id` to be populated during `Kinetiqo -> Garmin` reconciliation!
-   - Every **new** activity synced from Garmin gets a clean, platform-agnostic sequential `activity_id` (above `MAX`), with `garmin_activity_id` set to Garmin's `activityId` and `primary_source = 'garmin'`.
-   - New installations start cleanly from `activity_id = 1`.
+The values above are examples/defaults, not a literal required configuration file. The implementation should use an explicit typed schema with defaults, validation and safe migrations between settings versions. No setting may imply an unsupported provider capability.
 
 ---
 
-## 4. Comprehensive Field Mapping & Compatibility Matrix
+## 17. Implementation Phases
 
-This section maps every activity summary, metadata, sport taxonomy, telemetry stream, and profile field across **Garmin** (Connect REST API / Personal API / `.fit`), **Strava** (v3 REST API), and **Kinetiqo** (Target Platform-Agnostic DB), specifying exact drift resolution rules.
+### Phase 0 — Verify provider contracts and migration inventory
 
-### 4.1 Core Identity, Timestamps & Metadata
+- Capture representative Garmin FIT/API activity fixtures across cycling, indoor, running, multisport and manual/summary-only cases.
+- Verify Personal API activity list/detail/FIT download and access limits.
+- Verify unofficial Garmin Connect login, MFA, fallback reads, FIT upload, metadata update support, response behavior and account switching.
+- Verify generated summary-only FIT acceptance before enabling that path by default.
+- Capture Strava activity/stream fixtures and verify current importer fields.
+- Inventory all old activity/profile ID dependencies, foreign keys, caches, files and API routes.
+- Build exact known historical schema signatures for PostgreSQL, MySQL and Firebird.
+- Verify pure-Python backup/restore feasibility and permissions per backend/version.
+- Confirm Kinetiqo's exact current cadence and sport normalization conventions.
 
-| Garmin (`activitylist` / `summaryDTO` / `metadataDTO` / `.fit`) | Strava (`SummaryActivity` / `DetailedActivity`) | Kinetiqo (`activities` / `profile`) | Drift Resolution / Mapping Strategy |
-|---|---|---|---|
-| `activityId` (`int64`, e.g. `17482910342`) | `id` (`int64`, e.g. `1284910234`) | `activity_id` (`BIGINT` auto-inc PK) + `garmin_activity_id` + `strava_activity_id` | **ID Drift:** Separate external ID columns prevent collisions. Inserts omit `activity_id` to auto-generate a platform-agnostic PK, storing the external ID in `garmin_activity_id` or `strava_activity_id`. |
-| `userProfileId` / `ownerDisplayName` | `athlete.id` (`int64`) | `activities.athlete_id` (`BIGINT` internal FK) + `profile.garmin_user_id` + `profile.strava_athlete_id` | **Owner Drift:** Map external user identifiers to Kinetiqo's internal `profile.athlete_id` on ingest. |
-| `startTimeGMT` (`"YYYY-MM-DD HH:MM:SS"` or ISO) / `beginTimestamp` (epoch ms) | `start_date` (ISO-8601 UTC `"Z"`) | `start_date` (`TIMESTAMP WITH TIME ZONE` / `TIMESTAMP`) | **Format Drift:** Garmin `beginTimestamp` is milliseconds; `startTimeGMT` lacks `Z`. Normalize both to timezone-aware UTC `datetime` (`beginTimestamp / 1000` preferred when available for sub-second precision). |
-| `startTimeLocal` (`"YYYY-MM-DD HH:MM:SS"`) + `timeZoneUnitDTO.timeZone` (e.g. `"Europe/Prague"`) | `start_date_local` + `timezone` (`"(GMT+01:00) Europe/Prague"`) + `utc_offset` | Computed via `Config.get_athlete_timezone()` *(optional `timezone` column)* | **TZ Drift:** Strip Strava's `(GMT+XX:XX) ` prefix to extract IANA zone matching Garmin's `timeZoneUnitDTO.timeZone`. Store UTC in `start_date`. |
-| `activityName` (`str`, max ~200 chars) | `name` (`str`) | `name` (`TEXT` / `VARCHAR(500)`) | **Length Drift:** Truncate to 200 chars when pushing `Kinetiqo -> Garmin`; preserve full string in Kinetiqo. |
-| `description` (`str`, nullable) | `description` (`str`, DetailedActivity only) | `description` (`TEXT` / `BLOB SUB_TYPE TEXT`) *(new column)* | **Missing Column Drift:** Add `description` to `activities` so Kinetiqo preserves user notes and `Kinetiqo -> Garmin` can push/reconcile descriptions without calling Strava. |
-| `privacyRule.typeKey` (`"public"`, `"subscribers"` [Connections], `"groups"`, `"private"`) | `visibility` (`"everyone"`, `"followers_only"`, `"only_me"`) + `private` (`bool`) | `visibility` (`VARCHAR(32)`) *(new column: `'public'`, `'followers'`, `'private'`)* | **Enum Drift:** Normalize `everyone`/`public` → `'public'`; `followers_only`/`subscribers`/`groups` → `'followers'`; `only_me`/`private` → `'private'`. Map back on `Kinetiqo -> Garmin` (`typeId: 3/2/1`). |
-| `deviceName` (`str`, e.g. `"Edge 840"`) / `.fit` `file_id.manufacturer` + `garmin_product` | `device_name` (`str`, DetailedActivity only) | `device_name` (`VARCHAR(128)`) *(new column)* | **Synthesized FIT Drift:** When uploading `Kinetiqo -> Garmin`, embed `.fit` `file_id` manufacturer/product (e.g. `development` or original device metadata if known) so Garmin accepts the file cleanly. |
-| `gearDTO` (`uuid`, `gearPk`, `displayName`) via `/gear-service/gear/filterGear?activityId=...` | `gear_id` (`str`, e.g. `"b123456"`) | `gear_id` (`VARCHAR(255)`) | **Namespace Drift:** Strava `gear_id` is opaque `"b12345"`; Garmin uses `gearPk` / `uuid`. Maintain a `gear_mapping` lookup (name/brand/model match or user mapping in Settings) when translating `Kinetiqo <-> Garmin`. |
-| `eventTypeDTO.typeKey` (`"uncategorized"`, `"race"`, `"training"`, `"transportation"`, etc.) | `workout_type` (`int`: `0`=default, `1`=race, `2`=long run, `3`=workout; ride: `10`=default, `11`=race, `12`=workout) + `commute` (`bool`) | `workout_type` (`INTEGER`) + `commute` (`BOOLEAN`) | **Taxonomy Drift:** Map Strava `workout_type` `1`/`11` ↔ Garmin `eventTypeDTO = "race"`; `3`/`12` ↔ `"training"`; `commute=True` ↔ `"transportation"`. |
-| `locationName` + `activityType.typeKey` (`virtual_ride`, `indoor_cycling`, `treadmill_running`) | `trainer` (`bool`) | `trainer` (`BOOLEAN`) *(new column)* | **Boolean vs Sport Drift:** Garmin encodes indoor status in `activityType` (`indoor_cycling`, `virtual_ride`, `treadmill_running`) rather than a dedicated boolean. Infer `trainer=True` from indoor `typeKey`s on ingest; map `trainer=True` rides to `indoor_cycling` or `virtual_ride` on export. |
-| `manualActivity` (`bool`) | `manual` (`bool`) | Inferable (`has streams == False`) | **No-Stream Drift:** Manual activities have no `.fit` streams. `Kinetiqo -> Garmin` uses `POST /activity-service/activity` (manual JSON endpoint) instead of `.fit` upload when `streams` are absent. |
+### Phase 1 — Identity and schema foundation
 
-### 4.2 Sport Taxonomy Compatibility (`sports.py`)
+- Introduce `profile.id`, `activities.id`, `activities.profile_id` and provider external IDs.
+- Add provider account and historical association tables.
+- Build versioned migration runner, lock, schema-version detection and version-aware reconciliation.
+- Implement Python-driver backups, checksum/basic verification and optional test restore.
+- Implement automatic failure restore and hard-stop behavior when restore fails.
+- Write migrations for all three DB engines.
 
-Kinetiqo's canonical `sport` values (`src/kinetiqo/sports.py`) remain the internal standard so all infographics, goals, and analytics keep working unchanged.
+### Phase 2 — Refactor all internal-ID usage
 
-| Garmin `activityType.typeKey` | Strava `sport_type` | Kinetiqo Canonical `sport` | Drift Resolution / Mapping Strategy |
-|---|---|---|---|
-| `cycling`, `road_biking` | `Ride` | `Ride` | Direct 1:1 (`cycling` generic maps to `Ride`). When pushing `Ride -> Garmin`, map to `road_biking` (default) or `cycling`. |
-| `gravel_cycling`, `cyclocross` | `GravelRide` | `GravelRide` | Direct 1:1 (`cyclocross` folds to `GravelRide` or preserves subtype via `canonical_group` matching). |
-| `mountain_biking`, `trail_biking`, `downhill_biking` | `MountainBikeRide` | `MountainBikeRide` | Direct 1:1 (`mountain_biking` primary). |
-| `e_bike_fitness` | `EBikeRide` | `EBikeRide` | Direct 1:1. |
-| `e_bike_mountain` | `EMountainBikeRide` | `EMountainBikeRide` | Direct 1:1. |
-| `virtual_ride` | `VirtualRide` | `VirtualRide` | Direct 1:1. |
-| `indoor_cycling`, `spin` | `Ride` + `trainer=true` *(or `VirtualRide`)* | `IndoorRide` | **Indoor Drift:** Strava often tagged non-virtual trainer rides as `Ride` with `trainer=true`. Kinetiqo already defines `IndoorRide` in `CYCLING_INDOOR_TYPES` (`sports.py:17`) — map Garmin `indoor_cycling` → `IndoorRide`, and Strava `Ride` (`trainer=true`) → `IndoorRide` optionally. |
-| `recumbent_cycling` / `handcycling` | `Velomobile` / `Handcycle` | `Velomobile` / `Handcycle` | Closest match; `canonical_group` treats both as `cycling_outdoor`. |
-| `running`, `street_running`, `track_running` | `Run` | `Run` | Direct 1:1. |
-| `trail_running` | `TrailRun` | `TrailRun` | Direct 1:1. |
-| `treadmill_running`, `indoor_running`, `virtual_run` | `VirtualRun` | `VirtualRun` | Direct 1:1 (`treadmill_running` → `VirtualRun`). |
-| `walking`, `casual_walking`, `speed_walking` | `Walk` | `Walk` | Direct 1:1. |
-| `hiking`, `mountaineering` | `Hike` | `Hike` | Direct 1:1. |
-| `resort_skiing_snowboarding_ws`, `alpine_skiing` | `AlpineSki` | `AlpineSki` | Direct 1:1. |
-| `backcountry_skiing_snowboarding_ws`, `backcountry_skiing` | `BackcountrySki` | `BackcountrySki` | Direct 1:1. |
-| `cross_country_skiing_ws`, `skate_skiing`, `classic_skiing` | `NordicSki` | `NordicSki` | Direct 1:1. |
-| `snowboarding_ws` | `Snowboard` | `Snowboard` | Direct 1:1. |
-| `lap_swimming`, `open_water_swimming`, `swimming` | `Swim` | `Swim` | **Pool vs Open Water Drift:** Garmin separates `lap_swimming` (pool length, no GPS) vs `open_water_swimming` (GPS). Both map to `Swim` in Kinetiqo; on `Kinetiqo -> Garmin`, choose `open_water_swimming` if GPS `streams` exist, else `lap_swimming`. |
-| `strength_training`, `fitness_equipment`, `yoga`, `rowing`, `elliptical`, `other` | `WeightTraining`, `Workout`, `Yoga`, `Rowing`, `Elliptical`, etc. | Pass-through normalized CamelCase (e.g. `WeightTraining`, `Workout`) | **Fallback:** Maintain an explicit bidirectional `GARMIN_TO_KINETIQO_SPORT` / `KINETIQO_TO_GARMIN_SPORT` dictionary in `sports.py` with CamelCase/snake_case fallback. |
+- Update repository contracts and all backend SQL.
+- Remap streams and all related tables.
+- Update app routes, APIs, templates, charts, exports, MCP, CLI, caches and file indexes.
+- Remove implicit assumptions that internal activity ID equals Strava ID.
+- Add cross-backend migration/integrity tests.
 
-### 4.3 Summary Metrics & Physiological Fields
+### Phase 3 — Garmin and Strava provider adapters
 
-| Garmin (`summaryDTO` / `activitylist`) | Strava (`SummaryActivity`) | Kinetiqo (`activities`) | Drift Resolution / Mapping Strategy |
-|---|---|---|---|
-| `distance` (`float`, **meters**) | `distance` (`float`, **meters**) | `distance` (`DOUBLE PRECISION`, **meters**) | Unit-compatible (meters). Per-metric rule (`source \| target \| higher \| lower`). |
-| `movingDuration` (`float`, **seconds**) | `moving_time` (`int`, **seconds**) | `moving_time` (`INTEGER`, **seconds**) | **Precision Drift:** Garmin returns `float` seconds; round `int(round(val))` for Kinetiqo. Note: Strava recalculates moving time aggressively; Garmin uses device auto-pause (`movingDuration` or `duration`). |
-| `elapsedDuration` (`float`, **seconds**) / `duration` (timer) | `elapsed_time` (`int`, **seconds**) | `elapsed_time` (`INTEGER`, **seconds**) | **Timer vs Elapsed Drift:** Garmin distinguishes `duration` (timer active time) vs `elapsedDuration` (wall-clock start-to-finish). Map `elapsedDuration` → `elapsed_time` and `movingDuration` (fallback `duration`) → `moving_time`. |
-| `elevationGain` (`float`, **meters**) | `total_elevation_gain` (`float`, **meters**) | `total_elevation_gain` (`DOUBLE PRECISION`, **meters**) | **DEM Smoothing Drift:** Strava and Garmin DEM/barometric corrections routinely differ by 5–20%. Resolved per user rule (`source \| target \| higher \| lower`). |
-| `elevationLoss` (`float`, **meters**) | *(Not in SummaryActivity)* | `elevation_loss` (`DOUBLE PRECISION`) *(new column)* | Store from Garmin; compute from `streams.altitude` negative deltas if missing from Strava. |
-| `maxElevation` / `minElevation` (`float`, **meters**) | `elev_high` / `elev_low` (`float`, **meters**) | `elev_high` / `elev_low` (`DOUBLE PRECISION`) | Unit-compatible (meters). Fallback to `min/max(streams.altitude)` if null. |
-| `averageSpeed` / `maxSpeed` (`float`, **m/s**) | `average_speed` / `max_speed` (`float`, **m/s**) | `average_speed` / `max_speed` (`DOUBLE PRECISION`, **m/s**) | Unit-compatible (`m/s`). On `Kinetiqo -> Garmin` `.fit` export, encode in `m/s` (FIT SDK scales by `1000` mm/s). |
-| `averageHR` / `maxHR` (`float`, **bpm**) | `average_heartrate` / `max_heartrate` (`float`, **bpm**) | `average_heartrate` / `max_heartrate` (`INTEGER`) | Round to `int` in Kinetiqo; set `has_heartrate = (average_heartrate is not None or max_heartrate is not None)`. |
-| `averageBikingCadenceInRevPerMinute` (cycling **rpm**) **OR** `averageRunningCadenceInStepsPerMinute` (running **spm** — full steps/min!) | `average_cadence` (cycling **rpm**; running **strides/min = half of spm**!) | `average_cadence` (`DOUBLE PRECISION`) | **CRITICAL 2× CADENCE DRIFT:** Strava reports running cadence as **single-leg strides/min** (~85), whereas Garmin Connect reports **total steps/min** (~170) and FIT `.fit` files store **half-strides** (matching Strava/FIT spec!). **Resolution:** Standardize Kinetiqo internal running cadence convention (or convert cleanly at boundary: if `sport in RUNNING_TYPES` and ingesting Garmin JSON `averageRunningCadenceInStepsPerMinute`, divide by `2.0` if Kinetiqo keeps Strava/FIT single-foot convention—OR migrate Kinetiqo UI to display `spm` and document conversion explicitly!). Recommended: **normalize `streams.cadence` & `average_cadence` to FIT native (rpm for cycling, strides/min for running) at the API adapter boundary** so `.fit` exports and existing UI charts stay 100% consistent! |
-| `avgPower` / `averagePower` (`float`, **W**) | `average_watts` (`float`, **W**) | `average_watts` (`DOUBLE PRECISION`, **W**) | **Estimated Power Drift:** Strava synthesizes `average_watts` when `device_watts=false`. Garmin only populates `averagePower` from real power meters (`device_watts=true`). On `Kinetiqo -> Garmin`, only export power to `.fit` if `device_watts=True` (unless user overrides). |
-| `maxPower` (`float`, **W**) | `max_watts` (`float`, **W**) | `max_watts` (`DOUBLE PRECISION`, **W**) | Unit-compatible (watts). |
-| `normPower` / `normalizedPower` (`float`, **W**) | `weighted_average_watts` (`float`, **W**) | `weighted_average_watts` (`DOUBLE PRECISION`, **W**) | **Equivalent Concept:** Garmin `normalizedPower` maps 1:1 to `weighted_average_watts`. If missing on either side, compute via `kinetiqo.analytics.power.calculate_normalized_power()`. |
-| `calories` (`float`, **kcal** — includes BMR unless `bmrCalories` subtracted) | `calories` (`float`, **kcal**, DetailedActivity) & `kilojoules` (`float`, mechanical work **kJ**) | `calories` (`DOUBLE PRECISION`) + `kilojoules` (`DOUBLE PRECISION`) | **Energy Drift:** Garmin `calories` is metabolic kcal (`bmrCalories` + active); Garmin does not always expose mechanical `kilojoules` in summary JSON. Compute `kilojoules = average_watts * moving_time / 1000.0` when `device_watts=True` and `kilojoules` is missing. |
-| `avgTemp` / `minTemp` / `maxTemp` (°C in `summaryDTO` / `.fit`) | `average_temp` (°C) | `average_temp` (`DOUBLE PRECISION`) | Unit-compatible (°C). Fallback to mean of `streams.temp` if summary omits it. |
-| `trainingStressScore` (`TSS`) + `aerobicTrainingEffect` | `suffer_score` (Strava Relative Effort) | `suffer_score` (`INTEGER`) + `training_stress_score` (`DOUBLE PRECISION`) *(new column)* | **Fitness Chart Drift:** Strava's `suffer_score` does not exist in Garmin! `fitness.py` (`CTL/ATL/TSB`) currently queries `suffer_score > 0`. **Resolution:** Populate `training_stress_score` from Garmin (`trainingStressScore`, or compute Coggan TSS from `weighted_average_watts` + `FTP`, or hrTSS from HR + LTHR), and update `fitness.py` to use `COALESCE(training_stress_score, suffer_score)` so Fitness/Freshness works seamlessly for both Garmin and legacy Strava data! |
-| `pr` (`bool` flag) / Personal Records API | `achievement_count`, `pr_count`, `trophies` (`segment_efforts`) | `achievement_count`, `pr_count`, `trophies`, `verified_segment_efforts` | **Social Segment Drift:** Garmin does not have Strava's public segment leaderboard KOMs/trophies. Keep existing `trophies` / `verified_segment_efforts` intact for historical Strava rows; Garmin activities leave `trophies = NULL` (no inflation). |
+- Implement official Garmin Personal API adapter.
+- Implement unofficial Garmin Connect auth/MFA and fallback read/upload adapter.
+- Keep Strava adapter read-only.
+- Implement provider-neutral normalization and exact field mapping.
+- Implement FIT parser, encoder and validator.
+- Implement 1 Hz resampling with pause-gap preservation.
 
-### 4.4 Telemetry Time-Series Streams (`streams` Table)
+### Phase 4 — Sync engine
 
-| Garmin `.fit` `record` Message / JSON `activityDetails` | Strava `/activities/{id}/streams` | Kinetiqo `streams` Column | Drift Resolution / Mapping Strategy |
-|---|---|---|---|
-| `timestamp` (`datetime` UTC) | `time` (integer seconds offset from `start_date`) | `ts` (`TIMESTAMP WITH TIME ZONE` / `TIMESTAMP`) | **Timestamp Drift:** Parse Garmin `.fit` `record.timestamp` directly to UTC `datetime`. On `Kinetiqo -> Garmin` `.fit` export, write `ts` directly as FIT `timestamp` (`uint32` seconds since FIT epoch `1989-12-31T00:00:00Z`). |
-| `position_lat` / `position_long` (FIT **semicircles**) or `directLatitude`/`directLongitude` (JSON degrees) | `latlng` (`[lat, lng]` decimal degrees) | `lat`, `lng` (`DOUBLE PRECISION` degrees) | **Semicircle Drift:** FIT stores coordinates in `semicircles` (`deg = semicircles * (180 / 2^31)`). Convert at `.fit` parser/builder boundary; preserve `NULL` when indoor/no GPS fix. |
-| `enhanced_altitude` / `altitude` (meters) | `altitude` (meters) | `altitude` (`DOUBLE PRECISION`) | Unit-compatible (meters). Prefer `enhanced_altitude` in `.fit` over legacy `altitude`. |
-| `heart_rate` (bpm) | `heartrate` (bpm) | `heartrate` (`INTEGER`) | Direct 1:1. |
-| `cadence` (+ `fractional_cadence` in FIT; **rpm** cycling, **strides/min** running in FIT!) | `cadence` (rpm cycling, strides/min running) | `cadence` (`INTEGER`) | FIT `.fit` `record.cadence` already matches Strava's convention (half-steps for running, rpm for cycling)! If reading Garmin JSON `activityDetails` (`directRunCadence` in spm), divide by `2`. |
-| `enhanced_speed` / `speed` (m/s) | `velocity_smooth` (m/s) | `speed` (`DOUBLE PRECISION`) | Direct 1:1 (m/s). Prefer `enhanced_speed` in `.fit`. |
-| `distance` (cumulative meters) | `distance` (cumulative meters) | `distance` (`DOUBLE PRECISION`) | Direct 1:1 (meters). Ensure monotonic non-decreasing cumulative distance when synthesizing `.fit`. |
-| `power` (watts) | `watts` (watts) | `watts` (`DOUBLE PRECISION`) | Direct 1:1 (watts). |
-| `temperature` (°C) | `temp` (°C) | `temp` (`DOUBLE PRECISION`) | Direct 1:1 (°C). |
-| *(Computed from `altitude` & `distance`)* | `grade_smooth` (%) | `grade_smooth` (`DOUBLE PRECISION`) | Garmin `.fit` does not store `grade_smooth`. Compute smoothed slope `(Δalt / Δdist) * 100` in Python on Garmin ingest so Activity Detail charts & Climb cards work identically! |
-| *(Inferred from `speed > threshold` or FIT `timer` events)* | `moving` (`bool`) | `moving` (`BOOLEAN` / `SMALLINT`) | Garmin `.fit` records `event` (`timer start/stop`) rather than a per-second `moving` array. Derive `moving` boolean from FIT timer stop/start events + speed threshold (`> 0.5 m/s` cycling, `> 0.3 m/s` running). |
+- Implement full/incremental enumeration and per-provider checkpoints.
+- Implement automatic confidence matching and manual review.
+- Implement oldest-ID duplicate merge and same-provider external-ID conflict protection.
+- Implement field-level metadata/numeric resolver.
+- Implement per-channel shared-stream policies.
+- Implement strict provider deletion detection and Keep/Delete behavior.
+- Implement Garmin uploads, retry policy and post-upload association update.
+
+### Phase 5 — Sync Options and account UI
+
+- Build dedicated Sync Options page.
+- Persist all flags under profile.
+- Build Garmin/Strava connection and account-switch lifecycle.
+- Build match-review, conflict-resolution and retry-failed-upload UI.
+- Add Strava risk acknowledgement for new activations without changing existing settings.
+
+### Phase 6 — AI data source routing and end-to-end validation
+
+- Add global AI source selector for Chat and Coach.
+- Add Garmin direct API/MCP provider and Kinetiqo MCP provider selection.
+- Enforce no automatic cross-source fallback.
+- Warn when Kinetiqo MCP may expose Strava-derived normalized values.
+- Execute historical reconciliation on test data, then validate all three DB backends and all sync directions.
 
 ---
 
-## 5. Environment Variables & Docker Cron Redesign
+## 18. Acceptance Criteria
 
-### 5.1 Design Goals
+### Identity and database
 
-1. **No Mandatory Strava Vars:** `cli.py:validate_config()` and `web/app.py` must boot cleanly with **zero** `STRAVA_*` variables set.
-2. **Rename Strava Crons Explicitly:** Existing `FULL_SYNC` and `FAST_SYNC` are renamed to `STRAVA_FULL_SYNC` and `STRAVA_FAST_SYNC` (optional; disabled by default).
-3. **Add Garmin Crons & Auth Vars:** Add optional `GARMIN_FULL_SYNC` and `GARMIN_FAST_SYNC` cron expressions plus `GARMIN_PERSONAL_API_KEY` and optional headless auth variables.
-4. **Rethink `FULL_SYNC` for Garmin:** Unlike Strava (where nightly unlimited `FULL_SYNC` audited deletions), Garmin Connect enforces aggressive rate limits / Cloudflare protection. `GARMIN_FULL_SYNC` should be **disabled (`""`) or window-bounded** (e.g. `GARMIN_FULL_SYNC_LIMIT_DAYS=30`) by default, relying on `GARMIN_FAST_SYNC` for regular incremental updates.
+- `activities.id` is an auto-generated internal key on PostgreSQL, MySQL and Firebird.
+- `profile.id` is independent of Garmin and Strava account IDs.
+- Every activity has a valid `profile_id`.
+- Existing activity rows receive new IDs; legacy Strava IDs are retained in the provider ID field/association model.
+- All dependent references are remapped correctly; no dangling rows remain.
+- All code and UI treat `activities.id` as the Kinetiqo key and external IDs as provider identifiers.
+- Same test migration results and integrity guarantees across all three backends.
 
-### 5.2 Updated Environment Variables Reference
+### Provider behavior
 
-| Variable | Default | Required | Purpose |
-|---|---|---|---|
-| `GARMIN_AUTH_MODE` | `connect_api` | No | `connect_api` (OAuth1+OAuth2 via `garth` for full read+write) or `personal_api` (read-only Official Personal API) |
-| `GARMIN_PERSONAL_API_KEY` | `""` | No | Official Garmin Personal API key (used when `GARMIN_AUTH_MODE=personal_api`) |
-| `GARMIN_EMAIL` / `GARMIN_PASSWORD` | `""` | No | Optional bootstrap credentials for headless CLI/Docker token acquisition (password is never persisted to DB; encrypted OAuth tokens are saved to `profile.garmin_tokens_enc`) |
-| `GARMIN_FAST_SYNC` | `""` *(e.g. `*/30 * * * *`)* | No | Optional cron schedule running `kinetiqo.py sync --source garmin --fast-sync` |
-| `GARMIN_FULL_SYNC` | `""` *(e.g. `0 3 * * 0`)* | No | Optional cron schedule running `kinetiqo.py sync --source garmin --full-sync` (respects `GARMIN_FULL_SYNC_LIMIT_DAYS`) |
-| `GARMIN_FULL_SYNC_LIMIT_DAYS` | `30` | No | Default lookback window (days) for scheduled `GARMIN_FULL_SYNC` (`0` = unlimited, recommended only for manual runs) |
-| `ENABLE_STRAVA_SYNC` | `0` | No | Set to `1` to surface `"Strava -> Kinetiqo"` in the UI and allow Strava cron/CLI syncs |
-| `STRAVA_CLIENT_ID` / `STRAVA_CLIENT_SECRET` / `STRAVA_REFRESH_TOKEN` / `STRAVA_ATHLETE_ID` | `""` | No *(only if `ENABLE_STRAVA_SYNC=1`)* | Optional legacy Strava credentials |
-| `STRAVA_FAST_SYNC` | `""` | No | Optional cron schedule for `kinetiqo.py sync --source strava --fast-sync` (replaces `FAST_SYNC`; legacy `FAST_SYNC` treated as deprecated alias if `STRAVA_FAST_SYNC` unset) |
-| `STRAVA_FULL_SYNC` | `""` | No | Optional cron schedule for `kinetiqo.py sync --source strava --full-sync` (replaces `FULL_SYNC`; legacy `FULL_SYNC` treated as deprecated alias if `STRAVA_FULL_SYNC` unset) |
+- Garmin official Personal API is the preferred read path.
+- Unofficial Connect fallback is isolated and uses encrypted credentials/tokens with MFA support.
+- Garmin writes upload only missing eligible activities (excluding activities previously linked/uploaded and confirmed deleted on Garmin unless manually retried) and update only verified supported metadata (never summary metrics on existing activities).
+- Existing Garmin FIT files are never replaced or deleted.
+- Strava ingestion is read-only and optional, with existing `UPDATE_STRAVA_*` description auto-updates, `strava_agents_config`, and `kinetiqo_update_strava_description` preserved intact (remapped to internal `activities.id` / `strava_activity_id`); existing enablement is preserved.
+- `STRAVA_*` environment variables are optional at startup, and an empty database auto-seeds a default `profile` row (`id=1`).
+- All available history is retrieved by default.
 
-### 5.3 Updated `build/entrypoint.sh` Cron Logic (Conceptual)
+### Normalization
 
-- `GARMIN_FAST_SYNC` → `$PYTHON_PATH /app/kinetiqo.py sync --source garmin --fast-sync`
-- `GARMIN_FULL_SYNC` → `$PYTHON_PATH /app/kinetiqo.py sync --source garmin --full-sync --period "${GARMIN_FULL_SYNC_LIMIT_DAYS:-30}d"` *(omitting `--period` if `0`)*
-- `STRAVA_FAST_SYNC` *(if `ENABLE_STRAVA_SYNC=1`)* → `$PYTHON_PATH /app/kinetiqo.py sync --source strava --fast-sync`
-- `STRAVA_FULL_SYNC` *(if `ENABLE_STRAVA_SYNC=1`)* → `$PYTHON_PATH /app/kinetiqo.py sync --source strava --full-sync`
-- Backward-compat fallback: If legacy `FAST_SYNC` or `FULL_SYNC` are set and `STRAVA_*` / `GARMIN_*` are unset, log a deprecation warning and map to `STRAVA_*` (only when `ENABLE_STRAVA_SYNC=1`).
+- Garmin imports supported schema fields plus the newly added `activities.description`, `activities.commute`, and `activities.visibility` columns.
+- FIT is authoritative for recorded measurements; Garmin API for metadata and summary-only values.
+- Missing FIT triggers partial API import where possible.
+- Stream coordinates, units, timestamps and sport/cadence conventions are tested.
+- Garmin active intervals are normalized to 1 Hz; explicit recording pauses remain gaps; within-interval gaps are interpolated.
+- Raw FIT and raw provider JSON are not retained.
+- No metric source provenance or overwritten provider stream copies are retained.
 
----
+### Sync and matching
 
-## 6. CLI & Web Route Evolution
+- High-confidence matches are automatic; ambiguous matches remain unmatched and appear in the review UI.
+- Manual match/reject actions work and persist.
+- Two Kinetiqo duplicate rows merge into the oldest internal ID only when provider IDs do not conflict.
+- Same-provider conflicting external IDs are never silently discarded.
+- Metadata and numeric conflict rules work per field and per direction.
+- Stream channel policies work independently against one shared target.
+- Null handling never overwrites a non-NULL target with NULL and fills a NULL target from non-NULL source.
+- Delete propagates only after reliable positive confirmation and only to the configured synchronization target.
+- If deletion is not verified, Kinetiqo keeps the activity and logs uncertainty.
+- Manual deletion in Kinetiqo never deletes at external providers and may be re-imported.
+- Failed uploads retry at most 5 times after the initial attempt and do not block the rest of the migration.
 
-### 6.1 CLI (`src/kinetiqo/cli.py`)
+### Configuration and AI
 
-```bash
-# Default primary sync (Garmin -> Kinetiqo)
-python src/kinetiqo.py sync --fast-sync
-python src/kinetiqo.py sync --source garmin --full-sync --period 90d
+- Dedicated Sync Options page exposes every synchronization flag.
+- All settings are saved in the database under profile and validated server-side.
+- Garmin and Strava schedules/checkpoints are independent and executed by the in-app DB-locked scheduler (no OS `cron` dependency; multi-worker safe); full reconciliation defaults to 30 days.
+- Existing Strava synchronization preference is preserved during upgrade/reconnect.
+- Newly enabled Strava sync requires policy acknowledgement.
+- One global AI setting controls both Chat and Coach: `garmin_mcp` (bundled/sideloaded `taxuspt/garmin_mcp`, auto-provisioned via `GARMINTOKENS`) or `kinetiqo_mcp` (local warehouse MCP), with clear UI explanation of reduced dataset vs. lower cost/latency.
+- No automatic AI data-source fallback occurs.
 
-# Migrate local Kinetiqo DB -> Garmin (with dry-run preview first!)
-python src/kinetiqo.py sync --direction kinetiqo-to-garmin --full-sync --dry-run
-python src/kinetiqo.py sync --direction kinetiqo-to-garmin --full-sync
+### Startup migrations
 
-# Optional legacy Strava sync (requires ENABLE_STRAVA_SYNC=1 or explicit --source strava)
-python src/kinetiqo.py sync --source strava --fast-sync
-
-# Headless Garmin OAuth token bootstrap (handles MFA prompt in terminal, saves encrypted tokens to DB)
-python src/kinetiqo.py garmin-auth
-```
-
-### 6.2 Web Endpoints (`src/kinetiqo/web/app.py`)
-
-| Endpoint | Method(s) | Purpose |
-|---|---|---|
-| `/fastsync`, `/fullsync` | `GET` | Render Sync page with **Direction Selector** (`Garmin -> Kinetiqo`, `Kinetiqo -> Garmin`, optional `Strava -> Kinetiqo`) and **⚙ Advanced Sync Settings** modal button |
-| `/sync/start/<type>` | `POST` | Accept `direction`, `dry_run`, `limit_days`, `weather_data`, `resync_weather`, plus persisted modal settings snapshot; enqueue `SyncService` job |
-| `/api/sync/settings` | `GET`, `PUT` | Read/validate (`SyncSettingsV1`) and persist `sync_settings_json` in DB (`422 {error, field}` on error) |
-| `/api/sync/garmin/auth` | `POST`, `DELETE` | Initiate Garmin Connect login + MFA token exchange (storing encrypted `garth` OAuth tokens only, never password) or disconnect |
-| `/api/sync/garmin/key` | `PUT`, `DELETE` | Save or clear optional `GARMIN_PERSONAL_API_KEY` |
-
----
-
-## 7. End-to-End Migration Runbook (Strava DB → Garmin Warehouse)
-
-For an existing Kinetiqo user moving all historical Strava-imported data into Garmin and switching to Garmin as the primary source:
-
-1. **Upgrade & Automatic DB Migration:** Start Kinetiqo; `SchemaManager` adds `garmin_activity_id`, `strava_activity_id`, `primary_source`, `description`, `visibility`, `training_stress_score`, etc., backfills `strava_activity_id = activity_id` for existing rows, and configures `activity_id` auto-increment above `MAX(activity_id)`.
-2. **Connect Garmin in ⚙ Sync Settings → Global & Connections:** Sign in via Garmin OAuth (+ MFA), verify `Connection Active ✓`.
-3. **Configure `Kinetiqo -> Garmin` Tab:**
-   - Start/End spread sliders: e.g. `60 s` / `120 s`, Sport match: `canonical_group`.
-   - Metadata rules: choose whether Kinetiqo `name`, `description`, `visibility` overwrite Garmin or vice versa.
-   - Metric rules: e.g. `higher` for `distance` / `total_elevation_gain`, `source` / `target` per preference; keep *"Replace Garmin `.fit` on metric diff"* **OFF** initially to preserve existing native Garmin device metrics.
-   - Missing flags: `in_source_only = sync` (uploads missing historical activities as `.fit`), `in_target_only = sync` (pulls any Garmin-only activities into Kinetiqo and links `garmin_activity_id`).
-4. **Dry Run First:** Run `/fullsync` with **Direction = `Kinetiqo -> Garmin`** and **Dry Run = ON**. Review matched pairs, timestamp spreads, and upload queue.
-5. **Execute `Kinetiqo -> Garmin` Sync:** Uncheck Dry Run and run Full Sync. Kinetiqo links all matching `garmin_activity_id`s, reconciles metadata/summaries, synthesizes `.fit` files for Kinetiqo-only activities and uploads them to Garmin, and pulls Garmin-only activities into Kinetiqo.
-6. **Switch to Ongoing `Garmin -> Kinetiqo`:**
-   - Set `ENABLE_STRAVA_SYNC=0` (and remove `STRAVA_*` env vars or leave them dormant).
-   - Enable `GARMIN_FAST_SYNC="*/30 * * * *"` (and optionally `GARMIN_FULL_SYNC="0 3 * * 0"` with `GARMIN_FULL_SYNC_LIMIT_DAYS=30`).
-   - From this point forward, Garmin Connect is the single primary source of truth feeding Kinetiqo's database, analytics, infographics, and AI features.
+- Startup detects recognized schema version and acquires a migration lock.
+- Pre-migration backup creation is mandatory; failure aborts startup.
+- Backup test-restore is attempted when possible; unavailable test restore is logged as a warning per the selected best-effort policy.
+- Known source-version schema reconciliation runs before migrations; latest schema reconciliation runs after migrations.
+- Unknown schema aborts startup without guessing.
+- Failed migration triggers automatic backup restoration; failed restore causes a complete stop.
+- Startup logs show version, backup, migration, validation and recovery results without leaking secrets.
 
 ---
 
-## 8. Ambiguity Report (Grill-Me Exit Gate)
+## 19. Remaining Risks and Phase 0 Verification Items
+
+The architecture and product decisions are sufficiently defined to begin implementation planning. The following are engineering verification tasks, not unresolved product-direction questions:
+
+1. **Unofficial Garmin Connect API stability:** private endpoints are not an official contract. Verify supported operations with the live test account; isolate failures and provide clear diagnostics.
+2. **Garmin credential handling:** encrypting username/password and session tokens requires a robust out-of-database master key, rotation strategy, redaction tests and a documented recovery path if the key is lost.
+3. **Strava API policy:** the user accepts the risk, but the project must not claim compliance. Obtain written clarification from Strava if possible and review the current policy before release.
+4. **FIT field variability:** FIT fields, optional messages, smart recording, device/sensor availability and Garmin JSON names vary. Validate multiple real-world fixtures and maintain parser tests.
+5. **FIT upload for summary-only activities:** no GPS is required, but a valid FIT Activity still has structural requirements. Test the minimal no-GPS representation against Garmin Connect; do not fabricate sensor measurements.
+6. **Interpolation semantics:** all gaps inside active intervals are interpolated by user choice. Confirm whether this produces acceptable power/GPS/HR charts and document that interpolated samples are derived.
+7. **Cadence semantics:** Garmin JSON running cadence and FIT/Strava cadence conventions can differ. Verify units with fixtures before conversion.
+8. **Deletion confirmation availability:** some provider APIs may not expose a reliable explicit deletion signal. In that case Delete cannot safely be automated and must fail safe to Keep.
+9. **Pure-Python logical backup/restore:** PostgreSQL/MySQL backup implementation is Kinetiqo-owned and needs rigorous restore testing across supported server versions. Optional test-restore may be blocked by permissions; log the limitation.
+10. **Schema reconciliation is destructive by design:** the user chose to retain cleanup of undeclared tables and columns. Document that custom objects may be removed. Version-aware schema snapshots are mandatory to protect migration columns.
+11. **SaaS migration later:** full tenant isolation is deferred. Ensure profile ownership is propagated to all new records and all new query paths; perform an explicit tenancy threat-model before SaaS launch.
+12. **Strava-derived data and AI:** because there is no field-level provenance, Kinetiqo MCP cannot reliably filter Strava-derived fields. The global AI source selector must explain this clearly.
+
+No additional product decision is required to start Phase 0. Implementation must not silently change the decisions in this document; any new product trade-off should be raised explicitly.
+
+---
+
+## 20. References
+
+### Garmin
+
+- [Garmin Connect Developer Program overview](https://developer.garmin.com/gc-developer-program/overview/) — Personal API is described as pull-only.
+- [Garmin Personal API Swagger documentation](https://developer.garmin.com/gc-developer-program/personal/swagger-docs/) — current activity/detail/download API surface.
+- [Garmin Personal API key and token guide](https://developer.garmin.com/gc-developer-program/personal/personal-api/) — Personal API key/token setup.
+- [FIT Activity File type](https://developer.garmin.com/fit/file-types/activity/) — Activity messages, Sessions, Laps, Records and Events.
+- [Decoding FIT Activity Files](https://developer.garmin.com/fit/articles/cookbook/decoding_activity_files.html) — parsing notes and message variability.
+- [Encoding FIT Activity Files](https://developer.garmin.com/fit/articles/cookbook/encoding_activity_files.html) — required messages/encoding guidance.
+
+### Strava
+
+- [Strava API Agreement](https://www.strava.com/legal/api) — current agreement; effective date published as June 1, 2026 at time of review.
+- [Strava API Policy](https://www.strava.com/legal/api_policy) — current policy; must be re-reviewed before implementation/release.
+
+### Kinetiqo repository areas to audit
+
+- `src/kinetiqo/db/schema.py`
+- `src/kinetiqo/db/repository.py`
+- `src/kinetiqo/db/postgresql.py`
+- `src/kinetiqo/db/mysql.py`
+- `src/kinetiqo/db/firebird.py`
+- `src/kinetiqo/sync.py`
+- `src/kinetiqo/strava.py`
+- `src/kinetiqo/profile_sync.py`
+- `src/kinetiqo/cli.py`
+- `src/kinetiqo/web/app.py`
+- `build/entrypoint.sh`
+- activity-related templates, API routes, MCP tools, JSON caches and tests.
+
+---
+
+## Appendix A — Decisions Captured During Review
+
+This appendix records the selected product behavior for future implementation reviews.
+
+| Topic | Decision |
+|---|---|
+| Strava data strategy | Continue optional ongoing Strava API ingestion; explicitly accept policy risk; do not claim compliance. |
+| Garmin write strategy | Allow unofficial Garmin Connect FIT uploads and supported metadata writes, isolated behind adapter. |
+| Existing Garmin recordings | Never replace/delete/re-upload existing Garmin FIT recordings. |
+| Current deployment model | Single profile/athlete now; prepare clean profile ownership for future SaaS, but no tenant model in v1. |
+| Garmin/Strava data projection | One shared Kinetiqo activity/stream representation; incoming policies resolve values. |
+| Raw data archive | No raw FIT or raw API JSON retained. |
+| Source provenance | No field/channel provider provenance stored. Provider IDs/associations still retained for identity and sync. |
+| AI source | One global source for Chat and Coach: `garmin_mcp` (sideloaded `taxuspt/garmin_mcp` with auto-materialized `GARMINTOKENS`, streamable-http in Docker, auto-stdio or `GARMIN_MCP_URL` in debug) or `kinetiqo_mcp` (reduced dataset, cheaper/faster). No fallback. |
+| Activity IDs | New `activities.id` auto-incrementing internal PK; remap all relationships; no backward compatibility. |
+| Profile ID | New `profile.id` independent of external provider IDs. |
+| Profile ownership | `activities.profile_id` FK. |
+| Provider accounts | One active account per provider in v1; preserve older account associations separately. |
+| Provider writes | Garmin FIT uploads (with anti-reupload tombstone after Garmin delete) + metadata-only updates on matched Garmin activities; Strava read-only except preserved `UPDATE_STRAVA_*` & `kinetiqo_update_strava_description`. |
+| Matching | Automatic high-confidence matching; ambiguous cases reported for manual review. |
+| Match review | Side-by-side manual confirmation/rejection and provider-ID conflict handling. |
+| Duplicate merge | Keep oldest Kinetiqo internal ID; merge only when same-provider external IDs do not conflict. |
+| Same-provider conflicting IDs | No automatic merge; manual resolution; never silently discard an ID. |
+| Activity deletion policy | User selects Keep/Delete per provider/direction; default Keep; delete target only. |
+| Deletion detection | Strict positive confirmation only; otherwise keep and log. |
+| Manual Kinetiqo delete | Local only; no provider deletion; re-import allowed. |
+| Upload missing activities | Upload all eligible Kinetiqo activities regardless of origin; GPS not mandatory if valid FIT can be generated. |
+| Sport mapping | Import all supported sports; map to closest existing Kinetiqo category; fallback `Other`; multisport remains one activity. |
+| Garmin stream sampling | Normalize active intervals to 1 Hz; interpolate within active intervals; preserve explicit recording-pause gaps. |
+| Stream storage | One shared target; per-channel Import if missing/Always overwrite/Keep target/Skip; overwritten data lost. |
+| Numeric conflict | Per-field Source/Target/Higher/Lower. |
+| Metadata conflict | Per-field Source/Target/Skip. |
+| NULL semantics | Non-NULL fills NULL; NULL never overwrites non-NULL. |
+| Initial import | All available history; no default date cutoff; automatic migration. |
+| Migration upload order | Import Garmin, import Strava if enabled, reconcile/merge, then Garmin uploads. |
+| Ambiguous-match upload gate | Configurable; wait is off by default. |
+| Schedules | In-app DB-locked scheduler (`kinetiqo.py scheduler`, no OS `cron`); single-trigger across workers; independent Garmin and Strava schedules; full reconciliation every 30 days by default. |
+| Upload retry | 5 retries after initial attempt; continue other uploads after failure. |
+| Strava enablement | User-controlled; preserve existing setting. New enablement requires policy acknowledgement; existing users are not forced to acknowledge on upgrade. |
+| Provider disconnect | Remove credentials/stop sync; retain Kinetiqo data and associations. |
+| Account change | Require confirmation; preserve previous associations; match across accounts. |
+| Database backends | PostgreSQL, MySQL and Firebird all supported. |
+| Migration execution | Automatic versioned migration during startup, before app/workers accept traffic. |
+| Migration observability | Logs only, no dedicated migration UI. |
+| Backup path | `/data/backups/migrations/` default; configurable. |
+| Backup retention | Keep all migration backups indefinitely. |
+| Backup method | Python and existing database drivers only; no external backup tools required. |
+| Backup scope | Kinetiqo-managed database objects/data only. |
+| Backup encryption | Unencrypted; rely on host/disk protections. |
+| Backup permissions | Host administrator responsibility; Kinetiqo does not enforce permissions. |
+| Backup verification | Always basic verification; test restore best-effort. Backup creation failure aborts migration. |
+| Migration failure | Automatically restore pre-migration backup; if restore fails, stop completely. |
+| Schema reconciliation | Retain automatic removal of undeclared tables/columns, but make it version-aware. |
+| Unknown schema | Abort startup; never guess. |
+| New activity metadata | Add `activities.description`, `activities.commute`, and `activities.visibility` across PostgreSQL, MySQL, and Firebird. |
+| Bootstrap & Strava env | `STRAVA_*` env vars optional at startup; auto-seed default `profile` row on fresh DB; `kinetiqo.py migrate` runs in `entrypoint.sh` before `scheduler`, `mcp`, `garmin-mcp`, and `gunicorn`. |
+
+---
+
+## Ambiguity Report
 
 ```text
 Ambiguity Report:
   Goals:        0.0   ✓ clear
-  Acceptance:   0.25  ✓ clear
+  Acceptance:   0.0   ✓ clear
   Boundaries:   0.0   ✓ clear
   Alternatives: 0.25  ✓ clear
-  Assumptions:  0.25  ✓ clear
+  Assumptions:  0.25  ✓ clear (Phase 0 live-endpoint/FIT fixture checks remain engineering tasks)
   ──────────────────────────────
-  Aggregate:    0.15  ✓ below threshold (0.2 spec)
-
-Notes:
-- Assumptions (0.25): Exact JSON field variants for niche Garmin Connect sports
-  (e.g. multi-sport triathlon parent/child activities, pool swim lengths, and
-  manual-activity POST payload nuances) should be verified against live account
-  payloads during Phase 0 of implementation.
+  Aggregate:    0.10  ✓ below threshold (0.2 spec)
 ```
+
+All architectural decisions, schema additions (`description`, `commute`, `visibility`), preserved `UPDATE_STRAVA_*` exceptions, `taxuspt/garmin_mcp` Docker/debug execution and `GARMINTOKENS` bridge, in-app DB-locked scheduler (replacing `cron`), streaming `.tar.gz` pure-Python backup format, and anti-reupload rules are resolved. The remaining Phase 0 items in §19 (live Garmin Connect PUT/POST shapes, Personal API rate behavior, FIT cadence/summary-only fixtures) are empirical engineering verification tasks rather than product ambiguities.
