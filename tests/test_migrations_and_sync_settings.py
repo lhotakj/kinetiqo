@@ -157,6 +157,44 @@ class TestSyncSettings(unittest.TestCase):
         self.assertFalse(settings.directions.kinetiqo_to_garmin.replace_existing_garmin_fit)
         self.assertEqual(settings.providers.garmin.max_uploads_per_run, 25)
         self.assertEqual(settings.providers.garmin.upload_delay_seconds, 2.0)
+        self.assertEqual(
+            settings.sync_order,
+            [
+                "garmin_to_kinetiqo",
+                "strava_to_kinetiqo",
+                "kinetiqo_to_garmin",
+                "add_weather_info",
+                "run_agent",
+            ],
+        )
+
+    def test_sync_order_validation_subset_and_legacy_migration(self):
+        custom = default_sync_settings(strava_enabled=True)
+        custom.sync_order = ["strava_to_kinetiqo", "add_weather_info", "run_agent", "kinetiqo_to_garmin"]
+        parsed = parse_sync_settings(serialize_sync_settings(custom))
+        self.assertEqual(
+            parsed.sync_order,
+            ["strava_to_kinetiqo", "add_weather_info", "run_agent", "kinetiqo_to_garmin"],
+        )
+
+        # Legacy direction_order migrates cleanly into sync_order
+        migrated = SyncSettings.model_validate({
+            "direction_order": ["strava_to_kinetiqo", "kinetiqo_to_garmin", "garmin_to_kinetiqo"]
+        })
+        self.assertEqual(
+            migrated.sync_order,
+            ["strava_to_kinetiqo", "kinetiqo_to_garmin", "garmin_to_kinetiqo", "add_weather_info", "run_agent"],
+        )
+
+        # Reject duplicate, unknown, or non-list sync_order
+        for bad_order in (
+            ["garmin_to_kinetiqo", "garmin_to_kinetiqo"],
+            ["garmin_to_kinetiqo", "unknown_step"],
+            "garmin_to_kinetiqo",
+        ):
+            with self.subTest(bad_order=bad_order):
+                with self.assertRaises(Exception):
+                    SyncSettings.model_validate({"sync_order": bad_order})
 
     def test_roundtrip_and_invalid_json_raises(self):
         raw = serialize_sync_settings(default_sync_settings(strava_enabled=True))

@@ -15,7 +15,7 @@ from kinetiqo.conflict import (
     merge_stream_samples,
 )
 from kinetiqo.fit.encoder import encode_fit
-from kinetiqo.fit.validator import validate_fit_bytes
+from kinetiqo.fit.validator import FitValidationError, validate_fit_bytes
 from kinetiqo.garmin.adapter import GarminAdapter
 from kinetiqo.garmin.crypto import (
     decrypt_garmin_secret,
@@ -30,13 +30,57 @@ from kinetiqo.garmin.personal_api import (
     GarminRateLimitError,
 )
 from kinetiqo.garmin.unofficial_connect import GarminUnofficialClient
-from kinetiqo.matching import find_activity_match
+from kinetiqo.matching import find_activity_match, score_match_candidate
 from kinetiqo.providers.models import ProviderActivity
 from kinetiqo.providers.sport_mapping import kinetiqo_to_garmin_fit_sport
 from kinetiqo.providers.strava_adapter import StravaReadOnlyAdapter
-from kinetiqo.sync_settings import SyncSettings, parse_sync_settings
+from kinetiqo.sync_settings import DEFAULT_SYNC_ORDER, SyncSettings, parse_sync_settings
 
 logger = logging.getLogger("kinetiqo")
+
+
+def _activity_start_timestamp(row: dict[str, Any]) -> float:
+    """Return a UTC epoch timestamp for sorting activities latest-first."""
+    raw = row.get("start_date") or row.get("start_date_local")
+    if raw is None:
+        return 0.0
+    if isinstance(raw, (int, float)):
+        return float(raw)
+    if isinstance(raw, datetime):
+        dt = raw if raw.tzinfo else raw.replace(tzinfo=timezone.utc)
+        return dt.timestamp()
+    try:
+        dt = datetime.fromisoformat(str(raw).strip().replace("Z", "+00:00"))
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt.timestamp()
+    except Exception:
+        return 0.0
+
+
+def _is_non_retryable_upload_error(exc: BaseException) -> bool:
+    """Return True for deterministic upload/FIT errors that will not succeed on retry."""
+    if isinstance(exc, (GarminAuthError, FitValidationError, ValueError, TypeError)):
+        return True
+    if isinstance(exc, GarminApiError) and getattr(exc, "status_code", None) in (
+        400, 401, 403, 404, 409, 413, 415, 422,
+    ):
+        return True
+    return False
+
+
+def _in_epoch_window(row: dict[str, Any], after_epoch: int | None, before_epoch: int | None) -> bool:
+    """Return True if *row* start timestamp falls within [after_epoch, before_epoch]."""
+    if after_epoch is None and before_epoch is None:
+        return True
+    ts = _activity_start_timestamp(row)
+    if ts <= 0:
+        return False
+    if after_epoch is not None and ts < float(after_epoch):
+        return False
+    if before_epoch is not None and ts > float(before_epoch):
+        return False
+    return True
 
 
 def _parse_json_dict(raw: str | None) -> dict[str, Any]:
@@ -481,6 +525,8 @@ class MultiProviderSyncCoordinator:
         settings: SyncSettings,
         profile_id: int,
         dry_run: bool,
+        after_epoch: int | None = None,
+        before_epoch: int | None = None,
         should_stop: Callable[[], bool] | None = None,
     ) -> Generator[str, None, dict[str, Any]]:
         stats: dict[str, Any] = {
@@ -496,11 +542,25 @@ class MultiProviderSyncCoordinator:
         }
         k2g = settings.directions.kinetiqo_to_garmin
         g_cfg = settings.providers.garmin
-        if not g_cfg.upload_missing_activities or adapter.capabilities.can_upload_fit is False:
+        want_upload = bool(g_cfg.upload_missing_activities and k2g.source_only_action == "upload")
+        want_meta_update = any(rule not in ("target", "skip") for rule in k2g.metadata.values())
+        if not want_upload and not want_meta_update:
+            return stats
+        can_upload = bool(want_upload and adapter.capabilities.can_upload_fit is not False)
+        can_meta = bool(want_meta_update and adapter.capabilities.can_update_metadata)
+        if not can_upload and not can_meta:
             return stats
         if should_stop and should_stop():
             stats["stopped"] = True
             return stats
+
+        if not dry_run and hasattr(self.repo, "clear_invalid_garmin_duplicate_links"):
+            try:
+                cleared = self.repo.clear_invalid_garmin_duplicate_links(profile_id)
+                if isinstance(cleared, int) and cleared > 0:
+                    yield f"Cleared {cleared} legacy invalid Garmin duplicate link(s)."
+            except Exception as cleanup_err:
+                logger.debug("Non-fatal invalid Garmin link cleanup error: %s", cleanup_err)
 
         # Wait if ambiguous queue gate is enabled and unresolved items remain
         if settings.matching.wait_for_ambiguous_matches_before_garmin_uploads and hasattr(
@@ -513,19 +573,85 @@ class MultiProviderSyncCoordinator:
                 )
                 return stats
 
-        # 1. Upload local activities missing garmin_activity_id (respecting deleted_at_target tombstone & retries)
-        if g_cfg.upload_missing_activities and k2g.source_only_action == "upload":
+        start_after_dt = (
+            datetime.fromtimestamp(after_epoch, tz=timezone.utc)
+            if after_epoch is not None
+            else None
+        )
+        start_before_dt = (
+            datetime.fromtimestamp(before_epoch, tz=timezone.utc)
+            if before_epoch is not None
+            else None
+        )
+
+        # 1. Upload local activities missing garmin_activity_id from latest to earliest (respecting tombstone, retries & sync window)
+        if can_upload:
             garmin_acct_id = self._get_provider_account_id(profile_id, "garmin")
-            candidates = (
-                self.repo.list_activities_missing_garmin(
+            if hasattr(self.repo, "list_activities_missing_garmin"):
+                missing_kwargs: dict[str, Any] = {"max_retries": g_cfg.retry_limit}
+                if start_after_dt is not None:
+                    missing_kwargs["start_after"] = start_after_dt
+                if start_before_dt is not None:
+                    missing_kwargs["start_before"] = start_before_dt
+                candidates = self.repo.list_activities_missing_garmin(
                     profile_id,
-                    max_retries=g_cfg.retry_limit,
+                    **missing_kwargs,
                 )
-                if hasattr(self.repo, "list_activities_missing_garmin")
-                else []
+            else:
+                candidates = []
+            candidates = sorted(
+                (c for c in candidates if _in_epoch_window(c, after_epoch, before_epoch)),
+                key=_activity_start_timestamp,
+                reverse=True,
             )
             uploads_done = 0
             total_cands = len(candidates)
+            remote_dup_cache: list[ProviderActivity] | None = None
+
+            def _lookup_existing_garmin_id(target_act: dict[str, Any]) -> str | None:
+                nonlocal remote_dup_cache
+                if remote_dup_cache is None:
+                    ts_vals = [_activity_start_timestamp(c) for c in candidates if _activity_start_timestamp(c) > 0]
+                    lookup_after = int(min(ts_vals) - 86400) if ts_vals else (after_epoch - 86400 if after_epoch else None)
+                    lookup_before = int(max(ts_vals) + 86400) if ts_vals else (before_epoch + 86400 if before_epoch else None)
+                    try:
+                        items = adapter.list_activities(after_epoch=lookup_after, before_epoch=lookup_before)
+                        remote_dup_cache = items if isinstance(items, list) else []
+                    except Exception as lookup_err:
+                        logger.debug("Duplicate Garmin lookup skipped: %s", lookup_err)
+                        remote_dup_cache = []
+                best_id: str | None = None
+                best_score = 0.0
+                act_probe = dict(target_act)
+                act_probe.pop("garmin_activity_id", None)
+                for r_item in remote_dup_cache:
+                    cand = score_match_candidate(r_item, act_probe, settings.matching)
+                    if cand is not None and cand.score >= best_score:
+                        best_score = cand.score
+                        best_id = str(r_item.external_id)
+                if best_id and best_score >= min(float(settings.matching.confidence_threshold), 0.7):
+                    return best_id
+                return None
+
+            def _clear_pending_failed_assoc(activity_id: int) -> None:
+                if not hasattr(self.repo, "upsert_provider_activity_association"):
+                    return
+                if hasattr(self.repo, "get_provider_activity_association"):
+                    pending_assoc = self.repo.get_provider_activity_association(
+                        garmin_acct_id, f"pending:{activity_id}"
+                    )
+                    if isinstance(pending_assoc, dict) and pending_assoc.get("sync_status") == "failed":
+                        self.repo.upsert_provider_activity_association(
+                            profile_id=profile_id,
+                            provider_account_id=garmin_acct_id,
+                            provider="garmin",
+                            external_activity_id=f"pending:{activity_id}",
+                            activity_id=activity_id,
+                            sync_status="synced",
+                            retry_count=0,
+                            last_error=None,
+                        )
+
             for idx, act in enumerate(candidates, 1):
                 if should_stop and should_stop():
                     stats["stopped"] = True
@@ -556,7 +682,33 @@ class MultiProviderSyncCoordinator:
                         res = adapter.upload_activity(act, streams)
                         uploads_done += 1
                         linked_ext_id = res.duplicate_existing_id if res.status == "duplicate_linked" else res.external_id
+                        if res.status == "duplicate_linked" and not linked_ext_id:
+                            linked_ext_id = _lookup_existing_garmin_id(act)
+
                         if linked_ext_id:
+                            existing_owner_id = (
+                                self.repo.get_activity_id_by_garmin_id(profile_id, linked_ext_id)
+                                if hasattr(self.repo, "get_activity_id_by_garmin_id")
+                                else None
+                            )
+                            if (
+                                isinstance(existing_owner_id, int)
+                                and not isinstance(existing_owner_id, bool)
+                                and existing_owner_id != act_id
+                            ):
+                                if hasattr(self.repo, "set_activity_garmin_link"):
+                                    self.repo.set_activity_garmin_link(
+                                        profile_id, act_id, None, sync_state="duplicate_at_target"
+                                    )
+                                _clear_pending_failed_assoc(act_id)
+                                stats["duplicate_linked"] += 1
+                                yield (
+                                    f"Garmin upload [{idx}/{total_cands}] #{act_id} ({act.get('name', '')}) "
+                                    f"-> duplicate (Garmin {linked_ext_id} already linked to #{existing_owner_id})"
+                                )
+                                succeeded = True
+                                break
+
                             if hasattr(self.repo, "set_activity_garmin_link"):
                                 self.repo.set_activity_garmin_link(
                                     profile_id, act_id, linked_ext_id, sync_state="synced"
@@ -570,27 +722,24 @@ class MultiProviderSyncCoordinator:
                                     activity_id=act_id,
                                     sync_status="synced",
                                 )
-                                if hasattr(self.repo, "get_provider_activity_association"):
-                                    pending_assoc = self.repo.get_provider_activity_association(
-                                        garmin_acct_id, f"pending:{act_id}"
-                                    )
-                                    if isinstance(pending_assoc, dict) and pending_assoc.get("sync_status") == "failed":
-                                        self.repo.upsert_provider_activity_association(
-                                            profile_id=profile_id,
-                                            provider_account_id=garmin_acct_id,
-                                            provider="garmin",
-                                            external_activity_id=f"pending:{act_id}",
-                                            activity_id=act_id,
-                                            sync_status="synced",
-                                            retry_count=0,
-                                            last_error=None,
-                                        )
-                            if res.status == "duplicate_linked" and res.duplicate_existing_id:
+                                _clear_pending_failed_assoc(act_id)
+                            if res.status == "duplicate_linked":
                                 stats["duplicate_linked"] += 1
                                 yield f"Garmin upload [{idx}/{total_cands}] #{act_id} ({act.get('name', '')}) -> duplicate linked ({linked_ext_id})"
                             else:
                                 stats["uploaded"] += 1
                                 yield f"Garmin upload [{idx}/{total_cands}] #{act_id} ({act.get('name', '')}) -> uploaded ({linked_ext_id})"
+                            succeeded = True
+                            break
+
+                        if res.status == "duplicate_linked":
+                            if hasattr(self.repo, "set_activity_garmin_link"):
+                                self.repo.set_activity_garmin_link(
+                                    profile_id, act_id, None, sync_state="duplicate_at_target"
+                                )
+                            _clear_pending_failed_assoc(act_id)
+                            stats["duplicate_linked"] += 1
+                            yield f"Garmin upload [{idx}/{total_cands}] #{act_id} ({act.get('name', '')}) -> duplicate on Garmin (no ID returned; skipped)"
                             succeeded = True
                             break
                     except GarminRateLimitError as rate_err:
@@ -603,7 +752,7 @@ class MultiProviderSyncCoordinator:
                         break
                     except (GarminAuthError, GarminApiError, Exception) as exc:
                         last_err = redact_secrets(str(exc))
-                        if isinstance(exc, GarminAuthError):
+                        if _is_non_retryable_upload_error(exc):
                             break
                         if attempt + 1 < attempts:
                             if self._sleep_interruptible(min(30.0, float(2 ** attempt)), should_stop):
@@ -615,7 +764,8 @@ class MultiProviderSyncCoordinator:
                 if not succeeded:
                     stats["failed"] += 1
                     stats["warnings"].append(f"Upload failed for activity #{act_id}: {last_err}")
-                    yield f"Garmin upload [{idx}/{total_cands}] #{act_id} ({act.get('name', '')}) -> failed"
+                    err_preview = (last_err or "unknown error").replace("\n", " ")[:240]
+                    yield f"Garmin upload [{idx}/{total_cands}] #{act_id} ({act.get('name', '')}) -> failed ({err_preview})"
                     if hasattr(self.repo, "upsert_provider_activity_association"):
                         prev = (
                             self.repo.get_provider_activity_association(garmin_acct_id, f"pending:{act_id}")
@@ -641,12 +791,20 @@ class MultiProviderSyncCoordinator:
                         return stats
 
         # 2. Metadata-only updates for existing Garmin activities (NEVER replaces/deletes FIT)
-        want_meta_update = any(rule != "target" for rule in k2g.metadata.values())
-        if want_meta_update and adapter.capabilities.can_update_metadata and hasattr(self.repo, "list_activities_for_matching"):
-            linked_rows = [
-                r for r in self.repo.list_activities_for_matching(profile_id)
-                if r.get("garmin_activity_id")
-            ]
+        if can_meta and hasattr(self.repo, "list_activities_for_matching"):
+            match_kwargs: dict[str, Any] = {}
+            if start_after_dt is not None:
+                match_kwargs["start_after"] = start_after_dt
+            if start_before_dt is not None:
+                match_kwargs["start_before"] = start_before_dt
+            linked_rows = sorted(
+                (
+                    r for r in self.repo.list_activities_for_matching(profile_id, **match_kwargs)
+                    if r.get("garmin_activity_id") and _in_epoch_window(r, after_epoch, before_epoch)
+                ),
+                key=_activity_start_timestamp,
+                reverse=True,
+            )
             for row in linked_rows:
                 if should_stop and should_stop():
                     stats["stopped"] = True
@@ -731,9 +889,17 @@ class MultiProviderSyncCoordinator:
                 and source in ("all", "garmin")
                 and direction in ("all", "garmin-to-kinetiqo")
             )
+            want_k2g_upload = (
+                settings.providers.garmin.upload_missing_activities
+                and settings.directions.kinetiqo_to_garmin.source_only_action == "upload"
+            )
+            want_k2g_meta = any(
+                rule not in ("target", "skip")
+                for rule in settings.directions.kinetiqo_to_garmin.metadata.values()
+            )
             run_k2g = (
                 settings.providers.garmin.enabled
-                and settings.providers.garmin.upload_missing_activities
+                and (want_k2g_upload or want_k2g_meta)
                 and source in ("all", "garmin")
                 and direction in ("all", "kinetiqo-to-garmin")
             )
@@ -749,62 +915,64 @@ class MultiProviderSyncCoordinator:
                 days = int(settings.providers.garmin.full_reconciliation_days or 30)
                 eff_after = int((datetime.now(timezone.utc) - timedelta(days=days)).timestamp())
 
-            # Order guarantees Garmin FIT telemetry lands BEFORE Strava ingestion matches/merges
-            if run_g2k and garmin_adapter is not None:
-                res = yield from self._ingest_provider(
-                    adapter=garmin_adapter,
-                    provider="garmin",
-                    direction_settings=settings.directions.garmin_to_kinetiqo,
-                    settings=settings,
-                    profile_id=profile_id,
-                    after_epoch=eff_after,
-                    before_epoch=before_epoch,
-                    dry_run=dry_run,
-                    pace_seconds=float(settings.providers.garmin.request_pacing_seconds or 0.0),
-                    should_stop=should_stop,
-                )
-                results["directions"]["garmin_to_kinetiqo"] = res
-                results["warnings"].extend(res.get("warnings", []))
-                if res.get("stopped") or (should_stop and should_stop()):
-                    results["stopped"] = True
-                    return results
-
-            if run_s2k and self.strava_adapter is not None:
-                s_after = after_epoch
-                if s_after is None and not full_sync:
-                    days = int(settings.providers.strava.full_reconciliation_days or 30)
-                    s_after = int((datetime.now(timezone.utc) - timedelta(days=days)).timestamp())
-                res = yield from self._ingest_provider(
-                    adapter=self.strava_adapter,
-                    provider="strava",
-                    direction_settings=settings.directions.strava_to_kinetiqo,
-                    settings=settings,
-                    profile_id=profile_id,
-                    after_epoch=s_after,
-                    before_epoch=before_epoch,
-                    dry_run=dry_run,
-                    pace_seconds=float(settings.providers.strava.request_pacing_seconds or 0.0),
-                    should_stop=should_stop,
-                )
-                results["directions"]["strava_to_kinetiqo"] = res
-                results["warnings"].extend(res.get("warnings", []))
-                if res.get("stopped") or (should_stop and should_stop()):
-                    results["stopped"] = True
-                    return results
-
-            if run_k2g and garmin_adapter is not None:
-                res = yield from self._run_kinetiqo_to_garmin(
-                    adapter=garmin_adapter,
-                    settings=settings,
-                    profile_id=profile_id,
-                    dry_run=dry_run,
-                    should_stop=should_stop,
-                )
-                results["directions"]["kinetiqo_to_garmin"] = res
-                results["warnings"].extend(res.get("warnings", []))
-                if res.get("stopped") or (should_stop and should_stop()):
-                    results["stopped"] = True
-                    return results
+            raw_order = getattr(settings, "sync_order", None)
+            sync_order = list(raw_order) if raw_order is not None else list(DEFAULT_SYNC_ORDER)
+            for dir_key in sync_order:
+                if dir_key == "garmin_to_kinetiqo" and run_g2k and garmin_adapter is not None:
+                    res = yield from self._ingest_provider(
+                        adapter=garmin_adapter,
+                        provider="garmin",
+                        direction_settings=settings.directions.garmin_to_kinetiqo,
+                        settings=settings,
+                        profile_id=profile_id,
+                        after_epoch=eff_after,
+                        before_epoch=before_epoch,
+                        dry_run=dry_run,
+                        pace_seconds=float(settings.providers.garmin.request_pacing_seconds or 0.0),
+                        should_stop=should_stop,
+                    )
+                    results["directions"]["garmin_to_kinetiqo"] = res
+                    results["warnings"].extend(res.get("warnings", []))
+                    if res.get("stopped") or (should_stop and should_stop()):
+                        results["stopped"] = True
+                        return results
+                elif dir_key == "strava_to_kinetiqo" and run_s2k and self.strava_adapter is not None:
+                    s_after = after_epoch
+                    if s_after is None and not full_sync:
+                        days = int(settings.providers.strava.full_reconciliation_days or 30)
+                        s_after = int((datetime.now(timezone.utc) - timedelta(days=days)).timestamp())
+                    res = yield from self._ingest_provider(
+                        adapter=self.strava_adapter,
+                        provider="strava",
+                        direction_settings=settings.directions.strava_to_kinetiqo,
+                        settings=settings,
+                        profile_id=profile_id,
+                        after_epoch=s_after,
+                        before_epoch=before_epoch,
+                        dry_run=dry_run,
+                        pace_seconds=float(settings.providers.strava.request_pacing_seconds or 0.0),
+                        should_stop=should_stop,
+                    )
+                    results["directions"]["strava_to_kinetiqo"] = res
+                    results["warnings"].extend(res.get("warnings", []))
+                    if res.get("stopped") or (should_stop and should_stop()):
+                        results["stopped"] = True
+                        return results
+                elif dir_key == "kinetiqo_to_garmin" and run_k2g and garmin_adapter is not None:
+                    res = yield from self._run_kinetiqo_to_garmin(
+                        adapter=garmin_adapter,
+                        settings=settings,
+                        profile_id=profile_id,
+                        dry_run=dry_run,
+                        after_epoch=after_epoch,
+                        before_epoch=before_epoch,
+                        should_stop=should_stop,
+                    )
+                    results["directions"]["kinetiqo_to_garmin"] = res
+                    results["warnings"].extend(res.get("warnings", []))
+                    if res.get("stopped") or (should_stop and should_stop()):
+                        results["stopped"] = True
+                        return results
 
             return results
         finally:

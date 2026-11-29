@@ -317,6 +317,229 @@ class TestMultiProviderCoordinatorAndScheduler(unittest.TestCase):
         sql_executed = cur.execute.call_args_list[-1][0][0]
         self.assertIn("provider_activity_associations", sql_executed)
         self.assertIn("retry_count", sql_executed)
+        self.assertIn("ORDER BY start_date DESC", sql_executed)
+
+        # Windowed missing Garmin query applies start_after & start_before SQL bounds
+        dt_start = datetime(2026, 11, 20, 0, 0, 0, tzinfo=timezone.utc)
+        dt_end = datetime(2026, 11, 29, 23, 59, 59, tzinfo=timezone.utc)
+        self.assertEqual(repo.list_activities_missing_garmin(1, max_retries=5, start_after=dt_start, start_before=dt_end), [])
+        sql_window = cur.execute.call_args_list[-1][0][0]
+        self.assertIn("start_date >=", sql_window)
+        self.assertIn("start_date <=", sql_window)
+
+        # Bogus placeholder IDs are rejected cleanly and cleaned up on demand
+        with self.assertRaises(ValueError):
+            repo.set_activity_garmin_link(1, 55, "Duplicate Activity.")
+        repo.clear_invalid_garmin_duplicate_links(1)
+        cleanup_sqls = [call[0][0] for call in cur.execute.call_args_list[-2:]]
+        self.assertTrue(any("garmin_activity_id = NULL" in s.replace('"', "") or "garmin_activity_id" in s for s in cleanup_sqls))
+
+    def test_kinetiqo_to_garmin_uploads_latest_to_earliest_and_respects_custom_direction_order(self):
+        t_old = datetime(2026, 7, 1, 8, 0, 0, tzinfo=timezone.utc)
+        t_mid = datetime(2026, 7, 5, 8, 0, 0, tzinfo=timezone.utc)
+        t_new = datetime(2026, 7, 10, 8, 0, 0, tzinfo=timezone.utc)
+
+        uploaded_ids: list[int] = []
+        call_order: list[str] = []
+
+        garmin_adapter = MagicMock()
+        garmin_adapter.capabilities = MagicMock(can_upload_fit=True, can_update_metadata=False)
+        garmin_adapter.list_activities.side_effect = lambda **kw: (call_order.append("garmin_in") or [])
+
+        def fake_upload(act, streams):
+            uploaded_ids.append(int(act["id"]))
+            return UploadResult(external_id=f"g-{act['id']}", status="uploaded")
+
+        garmin_adapter.upload_activity.side_effect = lambda act, streams: (
+            call_order.append(f"garmin_out:{act['id']}") or fake_upload(act, streams)
+        )
+
+        strava_adapter = MagicMock()
+        strava_adapter.list_activities.side_effect = lambda **kw: (call_order.append("strava_in") or [])
+
+        repo = MagicMock()
+        repo.get_profile.return_value = {"id": 1}
+        settings = default_sync_settings(strava_enabled=True)
+        settings.providers.garmin.enabled = True
+        settings.providers.garmin.upload_missing_activities = True
+        settings.providers.garmin.upload_delay_seconds = 0.0
+        settings.directions.kinetiqo_to_garmin.source_only_action = "upload"
+        settings.sync_order = ["strava_to_kinetiqo", "kinetiqo_to_garmin", "garmin_to_kinetiqo"]
+        repo.get_sync_settings.return_value = serialize_sync_settings(settings)
+        repo.acquire_named_lock.return_value = True
+        repo.list_activities_for_matching.return_value = []
+        repo.list_match_review_queue.return_value = []
+        repo.get_activity_stream_window.return_value = []
+        # Return deliberately unsorted rows to confirm defensive latest-first ordering
+        repo.list_activities_missing_garmin.return_value = [
+            {"id": 10, "name": "Oldest", "sport": "Ride", "start_date": t_old, "distance": 10000.0, "moving_time": 1000, "elapsed_time": 1000},
+            {"id": 30, "name": "Newest", "sport": "Ride", "start_date": t_new, "distance": 10000.0, "moving_time": 1000, "elapsed_time": 1000},
+            {"id": 20, "name": "Middle", "sport": "Ride", "start_date": t_mid, "distance": 10000.0, "moving_time": 1000, "elapsed_time": 1000},
+        ]
+
+        coord = MultiProviderSyncCoordinator(
+            MagicMock(),
+            repo,
+            garmin_adapter=garmin_adapter,
+            strava_adapter=strava_adapter,
+            sleep_fn=lambda _: None,
+        )
+        res = coord.run(source="all", direction="all", dry_run=False)
+        self.assertEqual(uploaded_ids, [30, 20, 10])
+        self.assertEqual(
+            call_order,
+            ["strava_in", "garmin_out:30", "garmin_out:20", "garmin_out:10", "garmin_in"],
+        )
+        self.assertEqual(res["directions"]["kinetiqo_to_garmin"]["uploaded"], 3)
+
+        # Scheduler also respects custom direction order when both providers are due
+        dt = datetime(2026, 7, 10, 12, 30, 0, tzinfo=timezone.utc)
+        dispatched_calls: list[str] = []
+        with patch("kinetiqo.scheduler.create_repository", return_value=repo):
+            sched = SyncScheduler(
+                MagicMock(),
+                sync_runner=lambda cfg, source: dispatched_calls.append(source),
+            )
+            self.assertEqual(sched.evaluate_once(now=dt), ["strava", "garmin"])
+            self.assertEqual(dispatched_calls, ["strava", "garmin"])
+
+    def test_sync_service_respects_custom_direction_order(self):
+        from kinetiqo.sync import SyncService
+
+        settings = default_sync_settings(strava_enabled=True)
+        settings.providers.garmin.enabled = True
+        settings.sync_order = ["strava_to_kinetiqo", "kinetiqo_to_garmin", "garmin_to_kinetiqo"]
+
+        execution_seq: list[str] = []
+        with patch("kinetiqo.sync.create_repository") as mock_create_repo, patch("kinetiqo.sync.StravaClient") as mock_strava_cls:
+            svc_repo = MagicMock()
+            svc_repo.get_profile.return_value = {"id": 1}
+            svc_repo.get_sync_settings.return_value = settings
+            svc_repo.get_synced_strava_id_map.return_value = {}
+            svc_repo.get_active_provider_account.return_value = {"id": 9, "provider": "garmin", "status": "connected"}
+            svc_repo.acquire_sync_lease.return_value = True
+            svc_repo.renew_sync_lease.return_value = True
+            mock_create_repo.return_value = svc_repo
+
+            strava_client = mock_strava_cls.return_value
+            strava_client.get_activities.side_effect = lambda container, after=None: (
+                execution_seq.append("strava_to_kinetiqo") or iter([])
+            )
+            strava_client.get_athlete.return_value = {}
+
+            cfg = MagicMock(
+                strava_client_id="cid",
+                strava_client_secret="csec",
+                strava_refresh_token="rtok",
+                database_type="postgresql",
+                visual_crossing_api_key="",
+            )
+            svc = SyncService(cfg)
+
+            def fake_iter_multi(*, source="all", direction="all", **kwargs):
+                execution_seq.append(direction)
+                key = direction.replace("-", "_")
+                yield f"Ran {direction}"
+                return {"directions": {key: {"added": 0, "updated": 0, "uploaded": 0}}, "warnings": [], "stopped": False}
+
+            with patch.object(svc, "_iter_multi_sync", side_effect=fake_iter_multi):
+                list(svc.sync(full_sync=False, trigger="web", user="jarda"))
+
+        self.assertEqual(
+            execution_seq,
+            ["strava_to_kinetiqo", "kinetiqo-to-garmin", "garmin-to-kinetiqo"],
+        )
+
+    @patch("kinetiqo.sync.build_activity_weather")
+    def test_sync_service_runs_independent_weather_and_agent_steps_without_strava(self, mock_build_weather):
+        from kinetiqo.sync import SyncService
+
+        settings = default_sync_settings(strava_enabled=False)
+        settings.providers.garmin.enabled = True
+        settings.sync_order = ["garmin_to_kinetiqo", "add_weather_info", "run_agent"]
+
+        mock_build_weather.return_value = {
+            "status": "complete",
+            "activity": {"sport_type": "Ride"},
+            "samples": [{
+                "interval_seconds": 3600,
+                "conditions": "Clear",
+                "temperature_c": 20,
+                "apparent_temperature_c": 20,
+                "precipitation_mm": 0,
+                "snowfall_cm": 0,
+                "precipitation_types": [],
+                "wind_speed_ms": 2,
+                "wind_direction_deg": 180,
+                "wind_gusts_ms": 3,
+                "headwind_component_ms": 1,
+            }],
+        }
+
+        step_order: list[str] = []
+        with (
+            patch("kinetiqo.sync.create_repository") as mock_create_repo,
+            patch("kinetiqo.sync.StravaClient"),
+            patch("kinetiqo.chat.agent_runner.run_agent_prompt") as mock_run_agent,
+            patch("kinetiqo.chat.repository.ChatRepository") as mock_chat_repo_cls,
+            patch("kinetiqo.chat.service.ChatService"),
+        ):
+            mock_chat_repo_cls.return_value.resolve_athlete_id.return_value = "1"
+            mock_run_agent.side_effect = lambda *args, **kw: (
+                step_order.append("run_agent") or ("Great ride!", "generated")
+            )
+
+            svc_repo = MagicMock()
+            svc_repo.get_profile.return_value = {
+                "id": 1,
+                "enable_weather_data": True,
+                "strava_agents_config": '{"enabled":true,"agents":[{"name":"coach","prompt":"Analyze"}]}',
+            }
+            svc_repo.get_sync_settings.return_value = settings
+            svc_repo.get_synced_strava_id_map.return_value = {}
+            svc_repo.get_active_provider_account.return_value = {"id": 9, "provider": "garmin", "status": "connected"}
+            svc_repo.acquire_sync_lease.return_value = True
+            svc_repo.renew_sync_lease.return_value = True
+            svc_repo.get_latest_activity_time.return_value = 1783600000
+            svc_repo.list_activities_for_matching.return_value = [
+                {
+                    "id": 44,
+                    "name": "Garmin Morning Ride",
+                    "sport": "Ride",
+                    "start_date": "2026-07-10T08:00:00+00:00",
+                    "trainer": False,
+                }
+            ]
+            svc_repo.get_activity_weather.return_value = None
+            svc_repo.get_activity_stream_window.return_value = [
+                {"ts": "2026-07-10T08:00:00+00:00", "lat": 50.0, "lng": 14.0, "distance": 0.0}
+            ]
+            svc_repo.get_activity_ai_responses.return_value = {}
+            svc_repo.upsert_activity_weather.side_effect = lambda aid, payload: step_order.append("add_weather_info")
+            mock_create_repo.return_value = svc_repo
+
+            cfg = MagicMock(
+                strava_client_id="",
+                strava_client_secret="",
+                strava_refresh_token="",
+                database_type="postgresql",
+                visual_crossing_api_key="vc-key",
+                secret_key="sec-key",
+            )
+            svc = SyncService(cfg)
+
+            def fake_iter_multi(*, source="all", direction="all", **kwargs):
+                step_order.append(direction)
+                yield f"Ran {direction}"
+                return {"directions": {"garmin_to_kinetiqo": {"added": 1}}, "warnings": [], "stopped": False}
+
+            with patch.object(svc, "_iter_multi_sync", side_effect=fake_iter_multi):
+                events = list(svc.sync(full_sync=False, trigger="web", user="jarda", update_weather=True))
+
+        self.assertEqual(step_order, ["garmin-to-kinetiqo", "add_weather_info", "run_agent"])
+        svc_repo.update_activity_ai_responses.assert_called_once_with(44, {"agent-ai-coach": "Great ride!"})
+        self.assertIn("Add weather info: processed 1 activity(ies).", "".join(events))
+        self.assertIn("Run agent: enriched 1 activity(ies).", "".join(events))
 
     def test_multi_provider_coordinator_and_sync_service_honor_stop_signal(self):
         settings = default_sync_settings(strava_enabled=True)
@@ -405,6 +628,200 @@ class TestMultiProviderCoordinatorAndScheduler(unittest.TestCase):
         self.assertIn("Garmin [1/2] added: Ride 1", joined)
         self.assertIn("Sync stopped by user.", joined)
         strava_client.get_activities.assert_not_called()
+
+    def test_kinetiqo_to_garmin_respects_time_window_and_surfaces_inline_failure(self):
+        from kinetiqo.garmin.personal_api import GarminApiError
+        from kinetiqo.sync import SyncService
+
+        t_old = datetime(2026, 10, 1, 8, 0, 0, tzinfo=timezone.utc)
+        t_recent = datetime(2026, 11, 28, 8, 0, 0, tzinfo=timezone.utc)
+        after_ep = int(datetime(2026, 11, 27, 0, 0, 0, tzinfo=timezone.utc).timestamp())
+
+        sleep_calls: list[float] = []
+        garmin_adapter = MagicMock()
+        garmin_adapter.capabilities = MagicMock(can_upload_fit=True, can_update_metadata=False)
+        garmin_adapter.upload_activity.side_effect = GarminApiError(
+            "Garmin Connect FIT upload failed (400): Invalid FIT sport.",
+            status_code=400,
+        )
+
+        repo = MagicMock()
+        repo.get_profile.return_value = {"id": 1}
+        settings = default_sync_settings(strava_enabled=False)
+        settings.providers.garmin.enabled = True
+        settings.providers.garmin.upload_missing_activities = True
+        settings.providers.garmin.retry_limit = 5
+        settings.directions.kinetiqo_to_garmin.source_only_action = "upload"
+        repo.get_sync_settings.return_value = serialize_sync_settings(settings)
+        repo.get_active_provider_account.return_value = {"id": 9, "provider": "garmin", "status": "connected"}
+        repo.acquire_named_lock.return_value = True
+        repo.list_match_review_queue.return_value = []
+        repo.list_activities_for_matching.return_value = []
+        repo.get_activity_stream_window.return_value = []
+        repo.get_provider_activity_association.return_value = None
+        repo.list_activities_missing_garmin.return_value = [
+            {"id": 100, "name": "Recent Ride", "sport": "Ride", "start_date": t_recent, "distance": 10000.0, "moving_time": 1200, "elapsed_time": 1200},
+            {"id": 50, "name": "Old Ride", "sport": "Ride", "start_date": t_old, "distance": 10000.0, "moving_time": 1200, "elapsed_time": 1200},
+        ]
+
+        coord = MultiProviderSyncCoordinator(
+            MagicMock(),
+            repo,
+            garmin_adapter=garmin_adapter,
+            sleep_fn=sleep_calls.append,
+        )
+        gen = coord.iter_run(source="garmin", direction="kinetiqo-to-garmin", after_epoch=after_ep, dry_run=False)
+        logs: list[str] = []
+        try:
+            while True:
+                logs.append(next(gen))
+        except StopIteration as done:
+            res = done.value
+
+        # Old Ride outside window was skipped; deterministic 400 did NOT burn retries/sleeps; error is inline
+        self.assertEqual(res["directions"]["kinetiqo_to_garmin"]["failed"], 1)
+        garmin_adapter.upload_activity.assert_called_once()
+        self.assertEqual(sleep_calls, [])
+        self.assertTrue(
+            any("failed (Garmin Connect FIT upload failed (400): Invalid FIT sport.)" in line for line in logs)
+        )
+        call_kwargs = repo.list_activities_missing_garmin.call_args[1]
+        self.assertEqual(call_kwargs["start_after"], datetime.fromtimestamp(after_ep, tz=timezone.utc))
+
+        # SyncService Fast Sync passes identical after_epoch window to both Strava and Garmin
+        captured_afters: dict[str, int | None] = {}
+        settings_both = default_sync_settings(strava_enabled=True)
+        settings_both.providers.garmin.enabled = True
+        settings_both.sync_order = ["strava_to_kinetiqo", "kinetiqo_to_garmin"]
+        latest_ts = int(datetime(2026, 11, 29, 10, 0, 0, tzinfo=timezone.utc).timestamp())
+
+        with patch("kinetiqo.sync.create_repository") as mock_create_repo, patch("kinetiqo.sync.StravaClient") as mock_strava_cls:
+            svc_repo = MagicMock()
+            svc_repo.get_profile.return_value = {"id": 1}
+            svc_repo.get_sync_settings.return_value = settings_both
+            svc_repo.get_synced_strava_id_map.return_value = {}
+            svc_repo.get_active_provider_account.return_value = {"id": 9, "provider": "garmin", "status": "connected"}
+            svc_repo.acquire_sync_lease.return_value = True
+            svc_repo.renew_sync_lease.return_value = True
+            svc_repo.get_latest_activity_time.return_value = latest_ts
+            mock_create_repo.return_value = svc_repo
+
+            strava_client = mock_strava_cls.return_value
+            strava_client.get_activities.side_effect = lambda container, after=None: (
+                captured_afters.__setitem__("strava", after) or iter([])
+            )
+            strava_client.get_athlete.return_value = {}
+
+            cfg = MagicMock(
+                strava_client_id="cid",
+                strava_client_secret="csec",
+                strava_refresh_token="rtok",
+                database_type="postgresql",
+                visual_crossing_api_key="",
+            )
+            svc = SyncService(cfg)
+
+            def capture_multi(*, source="all", direction="all", after_epoch=None, **kwargs):
+                captured_afters["garmin"] = after_epoch
+                yield "done"
+                return {"directions": {"kinetiqo_to_garmin": {"uploaded": 0}}, "warnings": [], "stopped": False}
+
+            with patch.object(svc, "_iter_multi_sync", side_effect=capture_multi):
+                list(svc.sync(full_sync=False, trigger="web", user="jarda"))
+
+        expected_after = int(datetime(2026, 11, 27, 0, 0, 0, tzinfo=timezone.utc).timestamp())
+        self.assertEqual(captured_afters["strava"], expected_after)
+        self.assertEqual(captured_afters["garmin"], expected_after)
+
+    def test_kinetiqo_to_garmin_resolves_duplicate_without_id_and_handles_existing_owner(self):
+        t_act = datetime(2026, 11, 28, 8, 0, 0, tzinfo=timezone.utc)
+        garmin_adapter = MagicMock()
+        garmin_adapter.capabilities = MagicMock(can_upload_fit=True, can_update_metadata=True)
+        garmin_adapter.unofficial_client = MagicMock()
+        garmin_adapter.unofficial_client.get_activity_summary.return_value = {
+            "activityId": 999001,
+            "activityName": "Generic MyWhoosh",
+            "activityTypeDTO": {"typeKey": "virtual_ride"},
+        }
+        garmin_adapter.list_activities.return_value = [
+            ProviderActivity(
+                provider="garmin",
+                external_id="999001",
+                start_date=t_act,
+                sport="VirtualRide",
+                name="Generic MyWhoosh",
+                distance=20000.0,
+                moving_time=1800,
+                elapsed_time=1800,
+            )
+        ]
+        # First upload: HTTP 409 without duplicate_existing_id -> resolved via lookup -> links #100 -> updates metadata!
+        # Second upload: HTTP 409 returning duplicate_existing_id="999001", already owned by #100 -> marks duplicate_at_target cleanly!
+        garmin_adapter.upload_activity.side_effect = [
+            UploadResult(external_id=None, duplicate_existing_id=None, status="duplicate_linked"),
+            UploadResult(external_id="999001", duplicate_existing_id="999001", status="duplicate_linked"),
+        ]
+
+        act_100 = {
+            "id": 100,
+            "name": "MyWhoosh - Custom Title",
+            "sport": "VirtualRide",
+            "start_date": t_act,
+            "distance": 20000.0,
+            "moving_time": 1800,
+            "elapsed_time": 1800,
+        }
+        act_101 = {
+            "id": 101,
+            "name": "MyWhoosh - Strava Dup Row",
+            "sport": "VirtualRide",
+            "start_date": t_act,
+            "distance": 20000.0,
+            "moving_time": 1800,
+            "elapsed_time": 1800,
+        }
+
+        owner_map: dict[str, int] = {}
+
+        def fake_set_link(pid, aid, gid, sync_state="linked"):
+            if gid:
+                owner_map[str(gid)] = int(aid)
+
+        repo = MagicMock()
+        repo.get_profile.return_value = {"id": 1}
+        settings = default_sync_settings(strava_enabled=False)
+        settings.providers.garmin.enabled = True
+        settings.providers.garmin.upload_missing_activities = True
+        settings.providers.garmin.upload_delay_seconds = 0.0
+        settings.directions.kinetiqo_to_garmin.source_only_action = "upload"
+        repo.get_sync_settings.return_value = serialize_sync_settings(settings)
+        repo.get_active_provider_account.return_value = {"id": 9, "provider": "garmin", "status": "connected"}
+        repo.acquire_named_lock.return_value = True
+        repo.clear_invalid_garmin_duplicate_links.return_value = 1
+        repo.list_match_review_queue.return_value = []
+        repo.get_activity_stream_window.return_value = []
+        repo.get_provider_activity_association.return_value = None
+        repo.list_activities_missing_garmin.return_value = [act_100, act_101]
+        repo.get_activity_id_by_garmin_id.side_effect = lambda pid, gid: owner_map.get(str(gid))
+        repo.set_activity_garmin_link.side_effect = fake_set_link
+        repo.list_activities_for_matching.side_effect = lambda pid, **kw: [
+            {**act_100, "garmin_activity_id": "999001"}
+        ] if "999001" in owner_map else []
+
+        coord = MultiProviderSyncCoordinator(
+            MagicMock(),
+            repo,
+            garmin_adapter=garmin_adapter,
+            sleep_fn=lambda _: None,
+        )
+        res = coord.run(source="garmin", direction="kinetiqo-to-garmin", dry_run=False)
+        k2g_stats = res["directions"]["kinetiqo_to_garmin"]
+        self.assertEqual(k2g_stats["failed"], 0)
+        self.assertEqual(k2g_stats["duplicate_linked"], 2)
+        self.assertEqual(k2g_stats["metadata_updated"], 1)
+        repo.set_activity_garmin_link.assert_any_call(1, 100, "999001", sync_state="synced")
+        repo.set_activity_garmin_link.assert_any_call(1, 101, None, sync_state="duplicate_at_target")
+        garmin_adapter.update_metadata.assert_called_once()
 
 
 if __name__ == "__main__":

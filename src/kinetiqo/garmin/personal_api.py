@@ -15,6 +15,10 @@ logger = logging.getLogger("kinetiqo")
 class GarminApiError(RuntimeError):
     """Base error raised by Garmin clients."""
 
+    def __init__(self, message: str = "", *, status_code: int | None = None) -> None:
+        super().__init__(message)
+        self.status_code = status_code
+
 
 class GarminAuthError(GarminApiError):
     """Raised on HTTP 401/403 authentication/authorization failures."""

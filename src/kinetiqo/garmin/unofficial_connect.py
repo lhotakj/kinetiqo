@@ -136,6 +136,37 @@ def _extract_html_error_summary(html_text: str) -> str:
     return " — ".join(parts)[:200]
 
 
+def _extract_upload_failure_detail(resp: requests.Response) -> str:
+    """Extract a concise sanitized error summary from a Garmin upload response."""
+    messages: list[str] = []
+    try:
+        body = resp.json() or {}
+    except Exception:
+        body = {}
+    if isinstance(body, dict):
+        import_res = body.get("detailedImportResult") or {}
+        if isinstance(import_res, dict):
+            for failure in import_res.get("failures") or []:
+                if not isinstance(failure, dict):
+                    continue
+                for msg in failure.get("messages") or []:
+                    if isinstance(msg, dict) and msg.get("content"):
+                        messages.append(str(msg["content"]).strip())
+                    elif isinstance(msg, str) and msg.strip():
+                        messages.append(msg.strip())
+                if not (failure.get("messages")) and failure.get("message"):
+                    messages.append(str(failure["message"]).strip())
+        for key in ("message", "error", "errorMessage"):
+            if body.get(key):
+                messages.append(str(body[key]).strip())
+    if not messages:
+        raw_text = re.sub(r"\s+", " ", str(getattr(resp, "text", "") or "")).strip()
+        if raw_text:
+            messages.append(raw_text[:200])
+    detail = "; ".join(dict.fromkeys(m for m in messages if m))
+    return redact_secrets(detail[:300]) if detail else ""
+
+
 class GarminMfaRequiredError(GarminApiError):
     """Raised when Garmin Connect login challenges for MFA code."""
 
@@ -604,21 +635,40 @@ class GarminUnofficialClient:
                 body = resp.json() or {}
                 failures = (body.get("detailedImportResult") or {}).get("failures") or []
                 for f in failures:
-                    msgs = f.get("messages") or []
-                    for m in msgs:
-                        if m.get("content"):
-                            existing_id = str(m["content"])
+                    if not isinstance(f, dict):
+                        continue
+                    for key in ("internalId", "externalId", "activityId"):
+                        raw_val = f.get(key)
+                        if raw_val is not None and re.fullmatch(r"\d+", str(raw_val).strip()):
+                            existing_id = str(raw_val).strip()
                             break
-                if not existing_id and body.get("activityId"):
-                    existing_id = str(body["activityId"])
+                    if existing_id:
+                        break
+                    for m in f.get("messages") or []:
+                        if isinstance(m, dict) and m.get("content") is not None:
+                            txt = str(m["content"]).strip()
+                            if re.fullmatch(r"\d+", txt):
+                                existing_id = txt
+                                break
+                    if existing_id:
+                        break
+                if not existing_id and body.get("activityId") is not None:
+                    txt = str(body["activityId"]).strip()
+                    if re.fullmatch(r"\d+", txt):
+                        existing_id = txt
             except Exception:
                 pass
             raise GarminDuplicateError(
-                f"Garmin Connect reported duplicate FIT upload (HTTP 409).",
+                "Garmin Connect reported duplicate FIT upload (HTTP 409).",
                 existing_garmin_id=existing_id,
             )
         if resp.status_code >= 400:
-            raise GarminApiError(f"Garmin Connect FIT upload failed ({resp.status_code}).")
+            detail = _extract_upload_failure_detail(resp)
+            suffix = f": {detail}" if detail else ""
+            raise GarminApiError(
+                f"Garmin Connect FIT upload failed ({resp.status_code}){suffix}.",
+                status_code=resp.status_code,
+            )
 
         body = resp.json() or {}
         import_res = body.get("detailedImportResult") or {}
@@ -629,7 +679,16 @@ class GarminUnofficialClient:
                 return str(ext_id)
         if body.get("activityId"):
             return str(body["activityId"])
-        raise GarminApiError("Garmin Connect FIT upload succeeded without returning activity ID.")
+        detail = _extract_upload_failure_detail(resp)
+        if detail:
+            raise GarminApiError(
+                f"Garmin Connect FIT upload rejected ({resp.status_code}): {detail}.",
+                status_code=resp.status_code,
+            )
+        raise GarminApiError(
+            "Garmin Connect FIT upload succeeded without returning activity ID.",
+            status_code=resp.status_code,
+        )
 
     def update_activity_metadata(self, garmin_activity_id: str, patch: dict[str, Any]) -> dict[str, Any]:
         """Update Garmin Connect metadata fields only (never replaces FIT stream data)."""

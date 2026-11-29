@@ -368,6 +368,82 @@ class TestGarminAndStravaAdapters(unittest.TestCase):
         personal.get_activity_detail.assert_not_called()
         personal.download_fit.assert_not_called()
 
+    def test_unofficial_upload_fit_surfaces_http_and_import_failure_details(self):
+        from kinetiqo.garmin.personal_api import GarminApiError
+
+        t0 = datetime(2026, 7, 15, 7, 30, 0, tzinfo=timezone.utc)
+        fit_bytes = encode_fit(
+            {"id": 99, "name": "Spin", "sport": "VirtualRide", "start_date": t0, "distance": 5000.0, "moving_time": 600, "elapsed_time": 600},
+            streams=None,
+            garmin_sport=2,
+            garmin_sub_sport=58,
+        )
+
+        # 1. HTTP 400 with detailedImportResult.failures includes exact message and status_code
+        sess = MagicMock()
+        r_400 = MagicMock(status_code=400, text='{"detailedImportResult":{"failures":[{"messages":[{"content":"Invalid FIT field"}]}]}}')
+        r_400.json.return_value = {"detailedImportResult": {"failures": [{"messages": [{"content": "Invalid FIT field"}]}]}}
+        sess.request.return_value = r_400
+        client = GarminUnofficialClient(tokens={"oauth2_token": {"access_token": "tok"}}, session=sess)
+        with self.assertRaises(GarminApiError) as ctx_400:
+            client.upload_fit(fit_bytes, filename="test.fit")
+        self.assertEqual(ctx_400.exception.status_code, 400)
+        self.assertIn("Invalid FIT field", str(ctx_400.exception))
+
+        # 2. HTTP 202 with failures and empty successes surfaces rejection message
+        r_202 = MagicMock(status_code=202, text="")
+        r_202.json.return_value = {
+            "detailedImportResult": {
+                "successes": [],
+                "failures": [{"messages": [{"content": "Corrupt activity timestamp"}]}],
+            }
+        }
+        sess.request.return_value = r_202
+        with self.assertRaises(GarminApiError) as ctx_202:
+            client.upload_fit(fit_bytes, filename="test.fit")
+        self.assertEqual(ctx_202.exception.status_code, 202)
+        self.assertIn("Corrupt activity timestamp", str(ctx_202.exception))
+
+    def test_unofficial_upload_fit_409_ignores_message_text_and_prefers_internal_id(self):
+        t0 = datetime(2026, 7, 15, 7, 30, 0, tzinfo=timezone.utc)
+        fit_bytes = encode_fit(
+            {"id": 99, "name": "Spin", "sport": "VirtualRide", "start_date": t0, "distance": 5000.0, "moving_time": 600, "elapsed_time": 600},
+            streams=None,
+            garmin_sport=2,
+            garmin_sub_sport=58,
+        )
+
+        # 1. internalId present alongside "Duplicate Activity." message text -> picks numeric internalId
+        sess = MagicMock()
+        r_409_id = MagicMock(status_code=409, text="")
+        r_409_id.json.return_value = {
+            "detailedImportResult": {
+                "failures": [{
+                    "internalId": 123456789,
+                    "messages": [{"code": 202, "content": "Duplicate Activity."}],
+                }]
+            }
+        }
+        sess.request.return_value = r_409_id
+        client = GarminUnofficialClient(tokens={"oauth2_token": {"access_token": "tok"}}, session=sess)
+        with self.assertRaises(GarminDuplicateError) as ctx_with_id:
+            client.upload_fit(fit_bytes, filename="test.fit")
+        self.assertEqual(ctx_with_id.exception.existing_garmin_id, "123456789")
+
+        # 2. Only text "Duplicate Activity." (no numeric internalId) -> existing_garmin_id stays None
+        r_409_text_only = MagicMock(status_code=409, text="")
+        r_409_text_only.json.return_value = {
+            "detailedImportResult": {
+                "failures": [{
+                    "messages": [{"code": 202, "content": "Duplicate Activity."}],
+                }]
+            }
+        }
+        sess.request.return_value = r_409_text_only
+        with self.assertRaises(GarminDuplicateError) as ctx_text_only:
+            client.upload_fit(fit_bytes, filename="test.fit")
+        self.assertIsNone(ctx_text_only.exception.existing_garmin_id)
+
 
 if __name__ == "__main__":
     unittest.main()

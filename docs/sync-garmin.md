@@ -24,11 +24,12 @@
 
 ## 2. Technical Details & Architecture
 
-### 2.1 Execution Order & Provider Precedence
-1. When an active Garmin account is connected (`provider_accounts.status == 'connected'`) and `providers.garmin.enabled` is `True`:
-   - `SyncService.sync()` runs `Garmin -> Kinetiqo` **before** Strava ingestion so native FIT telemetry establishes baseline activity identity, streams, and metrics first.
-   - `SyncService.sync()` runs `Kinetiqo -> Garmin` **after** Strava ingestion completes so newly imported or historical Strava workouts missing `garmin_activity_id` can be backported to Garmin Connect.
-2. `MultiProviderSyncCoordinator.run()` acquires a named lease (`lock_key="sync_execution"`) in `sync_execution_lock` and enforces `garmin-to-kinetiqo` → `strava-to-kinetiqo` → `kinetiqo-to-garmin` ordering.
+### 2.1 Execution Order, Time Frame & Provider Precedence
+1. `SyncSettings.sync_order` (persisted in `profile.sync_settings_json`, default `["garmin_to_kinetiqo", "strava_to_kinetiqo", "kinetiqo_to_garmin", "add_weather_info", "run_agent"]`) controls the exact top-to-bottom execution order of active steps across `SyncService.sync()` (Web UI, CLI, MCP), `MultiProviderSyncCoordinator.iter_run()`, and `SyncScheduler`.
+   - Default precedence runs `Garmin -> Kinetiqo` before Strava ingestion so native FIT telemetry establishes baseline activity identity, streams, and metrics first, followed by `Kinetiqo -> Garmin` backporting, `Add weather info` (Visual Crossing), and `Run agent` (AI enrichment).
+   - **Shared Sync Window**: `SyncService.sync()` computes `sync_after_epoch` once up front (`_compute_sync_after_window()`) and passes `after_epoch=sync_after_epoch` to Garmin inbound (`garmin_to_kinetiqo`) and outbound (`kinetiqo_to_garmin`) steps, ensuring **Fast Sync** (~2–3 days from latest activity) and scoped **Full Sync** (`limit_days`) filter missing-activity uploads (`list_activities_missing_garmin(start_after=...)`) and outbound metadata pushes (`list_activities_for_matching(start_after=...)`) to the exact same window as Strava. (Standalone incremental scheduler runs without `after_epoch` fall back to `full_reconciliation_days` for inbound reads, and unlimited Full Sync scans all history.)
+   - Outbound `Kinetiqo -> Garmin` FIT uploads (`list_activities_missing_garmin()`) and metadata updates always process eligible activities from **latest to earliest** (`ORDER BY start_date DESC`).
+2. `MultiProviderSyncCoordinator.run()` acquires a named lease (`lock_key="sync_execution"`) in `sync_execution_lock` and executes enabled provider sync directions in `settings.sync_order`.
 
 ### 2.2 Credential Security & Token Lifecycle
 - Credentials, OAuth1/OAuth2 bundles, and Personal API tokens are encrypted at rest in `provider_accounts` using **AES-256-GCM** (`derive_aes_key()` via PBKDF2-HMAC-SHA256, 120,000 iterations, salt `kinetiqo-garmin-credential-kdf-v1`, 96-bit `secrets` nonce, context AAD `kinetiqo:garmin:<profile_id>:<account_id>`).
@@ -38,7 +39,7 @@
 
 ### 2.3 FIT Parsing, Encoding & 1 Hz Normalization
 - **Inbound FIT Parsing (`fit/parser.py`, `fit/resampler.py`)**: Extracts FIT summary fields (`sport`, `total_distance`, `total_timer_time`, `total_elapsed_time`, `total_ascent`, `avg_heartrate`, `avg_watts`, `normalized_power`, etc.), converts semicircles to WGS84 degrees, and resamples record messages onto a 1 Hz grid. FIT values take precedence over JSON summary values for physiological and telemetry fields.
-- **Outbound FIT Encoding (`fit/encoder.py`, `fit/validator.py`)**: Builds valid binary FIT activity payloads (FileId, Event start/stop, Record streams, Lap, Session, Activity) mapped via `kinetiqo_to_garmin_fit_sport()`, validates headers/CRCs via `validate_fit_bytes()`, and uploads to Garmin Connect with configurable pacing delay (`upload_delay_seconds`), batch cap (`max_uploads_per_run`), and retry limit (`retry_limit`). HTTP 409 duplicates cleanly extract the existing Garmin ID and link via `set_activity_garmin_link()`.
+- **Outbound FIT Encoding (`fit/encoder.py`, `fit/validator.py`)**: Builds valid binary FIT activity payloads (FileId, Event start/stop, Record streams, Lap, Session, Activity) mapped via `kinetiqo_to_garmin_fit_sport()`, validates headers/CRCs via `validate_fit_bytes()`, and uploads to Garmin Connect with configurable pacing delay (`upload_delay_seconds`), batch cap (`max_uploads_per_run`), and retry limit (`retry_limit`). HTTP 409 duplicates strictly validate numeric Garmin IDs from `internalId`/`externalId`/`activityId` (never treating message text such as `"Duplicate Activity."` as an ID), fall back to matching remote Connect activities when no numeric ID is returned in the 409 body, self-heal legacy `'Duplicate Activity.'` placeholders via `clear_invalid_garmin_duplicate_links()`, mark already-owned duplicate local rows as `duplicate_at_target`, and link clean matches via `set_activity_garmin_link()` so outbound metadata pushes run automatically in the same pass. Deterministic upload errors (`GarminAuthError`, `FitValidationError`, `ValueError`/`TypeError`, or client HTTP 4xx status codes on `GarminApiError`) fail fast without exponential retry sleeps; `_extract_upload_failure_detail()` captures Garmin `detailedImportResult.failures` messages or response bodies, `_run_kinetiqo_to_garmin()` streams the error inline (`-> failed (<reason>)`), and `provider_activity_associations.last_error` is displayed in **Sync Options → Failed Garmin Uploads**.
 
 ### 2.4 Matching & Conflict Resolution
 - **Cross-Provider Matching (`matching.py`)**: Supports `canonical_group` (using `_SPORT_FAMILY`), `exact_sport`, and `any` sport matching modes alongside `start_tolerance_seconds` (default `60s`), `end_tolerance_seconds` (default `120s`), `confidence_threshold` (default `0.85`), and `minimum_candidate_margin` (default `0.15`).
@@ -54,13 +55,13 @@
 | Component | Path | Key Symbols |
 |---|---|---|
 | Adapter & Capabilities | `src/kinetiqo/garmin/adapter.py` | `GarminAdapter`, `list_activities()`, `fetch_activity()`, `upload_activity()`, `update_metadata()` |
-| Connect SSO & MFA Client | `src/kinetiqo/garmin/unofficial_connect.py` | `GarminUnofficialClient`, `start_login()`, `submit_mfa()`, `upload_fit()`, `download_fit()`, `GarminDuplicateError` |
-| Personal API Client | `src/kinetiqo/garmin/personal_api.py` | `GarminPersonalApiClient` |
+| Connect SSO & MFA Client | `src/kinetiqo/garmin/unofficial_connect.py` | `GarminUnofficialClient`, `start_login()`, `submit_mfa()`, `upload_fit()`, `_extract_upload_failure_detail()`, `download_fit()`, `GarminDuplicateError` |
+| Personal API Client | `src/kinetiqo/garmin/personal_api.py` | `GarminPersonalApiClient`, `GarminApiError`, `GarminAuthError`, `GarminRateLimitError` |
 | AES-256-GCM Crypto & Redaction | `src/kinetiqo/garmin/crypto.py` | `resolve_garmin_key_material()`, `encrypt_garmin_secret()`, `decrypt_garmin_secret()`, `redact_secrets()` |
 | GARMINTOKENS MCP Bridge | `src/kinetiqo/garmin/mcp_bridge.py` | `materialize_garmintokens()`, `writeback_refreshed_garmintokens()`, `wipe_garmintokens_dir()` |
 | FIT Pipeline & Validator | `src/kinetiqo/fit/` | `parse_fit()`, `resample_fit_1hz()`, `encode_fit()`, `validate_fit_bytes()` |
 | Sport Mapping | `src/kinetiqo/providers/sport_mapping.py` | `garmin_to_kinetiqo_sport()`, `kinetiqo_to_garmin_fit_sport()` |
-| Sync Coordinator | `src/kinetiqo/multi_sync.py` | `MultiProviderSyncCoordinator`, `build_garmin_adapter_from_account()`, `_run_kinetiqo_to_garmin()` |
+| Sync Coordinator | `src/kinetiqo/multi_sync.py`, `src/kinetiqo/db/repository.py` | `MultiProviderSyncCoordinator`, `build_garmin_adapter_from_account()`, `_run_kinetiqo_to_garmin()`, `_is_non_retryable_upload_error()`, `clear_invalid_garmin_duplicate_links()` |
 | Matcher & Conflicts | `src/kinetiqo/matching.py`, `src/kinetiqo/conflict.py` | `find_activity_match()`, `merge_activity_metadata_and_metrics()`, `build_garmin_metadata_patch()` |
 | Settings Schema | `src/kinetiqo/sync_settings.py` | `SyncSettings`, `GarminProviderSettings`, `KinetiqoToGarminDirectionSettings` |
 | DB Scheduler | `src/kinetiqo/scheduler.py` | `SyncScheduler`, `cron_matches()`, `evaluate_once()` |
@@ -88,7 +89,9 @@
 
 ### Web UI Controls (`/sync-options` & `/fastsync` / `/fullsync`)
 - **Header Enable Toggle**: Top-left checkbox `#garmin-enabled` on the **Garmin Connection** card visually dims `#garmin-card-body` when disabled and updates `#garmin-enabled-pill` (`Sync Enabled` / `Sync Disabled`).
-- **Sync Direction Summary (`/fastsync`, `/fullsync`)**: `#sync-directions-summary` renders visual **Garmin ↔ Kinetiqo** arrows and status pills (`Garmin → Kinetiqo`, `Kinetiqo → Garmin (FIT/Meta)`).
+- **Two-Column Sync Order Workflow (`/sync-options`)**: `#sync-order-active-list` (left, top-to-bottom) and `#sync-order-available-list` (right) let users drag-and-drop (`cursor: move` on hover for active cards) or reorder `Garmin → Kinetiqo`, `Strava → Kinetiqo`, `Kinetiqo → Garmin`, `Add weather info` (with `img/visual_crossing_logo.png`), and `Run agent` with Up/Down arrows and automatic deactivation placement, persisted via `PUT /api/sync-options/order` and `PUT /api/sync-options`. Step cards use theme-aware surfaces (`#1A1A1A` dark / `#f3f4f6` light), matching colored step badges/arrows, and harmonized `Active` / `Active (FIT + Meta)` status pills.
+- **Two-Column Sync UI (`/fastsync`, `/fullsync`)**: `#sync-directions-summary` (left) renders the matching read-only top-to-bottom **Sync Order** workflow beside `#sync-controls-panel` (right).
+- **Failed Garmin Uploads Panel (`/sync-options`)**: `#failed-uploads-list` surfaces each failed outbound activity ID, retry counter, `sync_status`, stored `last_error` reason, and a **Reset Retry** button.
 - **Activities Column**: `"Link to Garmin"` (index `27`, hidden by default, persisted in `localStorage` under `activities_schema_v8`) links each synced row directly to `https://connect.garmin.com/modern/activity/<garmin_activity_id>`.
 
 ### CLI Commands

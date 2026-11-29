@@ -74,7 +74,7 @@
 | `/strava/reconnect` | GET | Initiate Strava OAuth flow (`profile:read_all`, `activity:write`) |
 | `/strava/callback` | GET | Exchange OAuth authorization code and persist refreshed tokens |
 | `/api/profile/sync` | POST | Manually refresh athlete name/weight from Strava API |
-| `/fastsync`, `/fullsync` | GET | Render sync UI with visual **Strava → Kinetiqo (Read-Only)** flow status |
+| `/fastsync`, `/fullsync` | GET | Render sync UI with visual **Strava → Kinetiqo** (`Active` — one-way download) flow status |
 | `/sync/start/<type>` | POST | Trigger asynchronous SSE sync job (`fast` or `full`) |
 
 ### CLI Commands

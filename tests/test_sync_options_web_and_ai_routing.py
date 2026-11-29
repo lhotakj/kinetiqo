@@ -309,6 +309,16 @@ class TestSyncOptionsWebAndApi(unittest.TestCase):
         self.assertIn('id="strava-enabled"', opt_html)
         self.assertIn('id="strava-enabled-pill"', opt_html)
         self.assertIn("updateProviderCardVisualState", opt_html)
+        self.assertIn('id="sync-order-active-list"', opt_html)
+        self.assertIn('id="sync-order-available-list"', opt_html)
+        self.assertIn("sync-order-move-up", opt_html)
+        self.assertIn("sync-order-move-down", opt_html)
+        self.assertIn("add_weather_info", opt_html)
+        self.assertIn("run_agent", opt_html)
+        self.assertIn("visual_crossing_logo.png", opt_html)
+        self.assertIn("cursor-move", opt_html)
+        self.assertIn("item.last_error", opt_html)
+        self.assertIn("sortable-1.15.7.min.js", opt_html)
         self.assertIn('id="btn-sync-profile"', opt_html)
         self.assertIn('bg-white/20', opt_html)
         self.assertIn('Reconnect with Strava', opt_html)
@@ -316,22 +326,78 @@ class TestSyncOptionsWebAndApi(unittest.TestCase):
         self.assertIn('Edit profile and FTP', opt_html)
         self.assertIn('/api/profile/sync', opt_html)
 
-        # 2. Fast Sync & Full Sync display visual source/direction icons and status badges
+        # 2. Fast Sync & Full Sync display two-column layout: read-only Sync Order on left, controls on right
+        settings.sync_order = ["strava_to_kinetiqo", "add_weather_info", "kinetiqo_to_garmin", "garmin_to_kinetiqo"]
+        mock_repo.get_profile.return_value = {
+            "id": 1,
+            "enable_weather_data": False,
+            "strava_agents_config": '{"enabled":true,"agents":[{"name":"coach","prompt":"Review"}]}',
+        }
         with patch("kinetiqo.web.app.config") as mock_cfg:
             mock_cfg.strava_client_id = "cid"
             mock_cfg.strava_client_secret = "csec"
             mock_cfg.strava_refresh_token = "rtok"
-            mock_cfg.visual_crossing_api_key = ""
+            mock_cfg.visual_crossing_api_key = ""  # Weather API key removed -> add_weather_info auto-moves to inactive
             for path in ("/fastsync", "/fullsync"):
                 resp = self.client.get(path)
                 self.assertEqual(resp.status_code, 200)
                 html = resp.get_data(as_text=True)
                 self.assertIn('id="sync-directions-summary"', html)
+                self.assertIn('id="sync-controls-panel"', html)
+                self.assertIn("Sync Order", html)
+                self.assertIn("Active", html)
                 self.assertIn("icons/garmin.svg", html)
                 self.assertIn("icons/strava.svg", html)
                 self.assertIn("img/kinetiqo_logo.png", html)
-                self.assertIn("Bidirectional sync active", html)
-                self.assertIn("One-way read-only ingestion active", html)
+                self.assertIn("Downloads activities &amp; streams into Kinetiqo", html)
+                pos_s2k = html.index('data-direction="strava_to_kinetiqo"')
+                pos_k2g = html.index('data-direction="kinetiqo_to_garmin"')
+                pos_g2k = html.index('data-direction="garmin_to_kinetiqo"')
+                self.assertLess(pos_s2k, pos_k2g)
+                self.assertLess(pos_k2g, pos_g2k)
+                # Deactivated weather & omitted run_agent appear in inactive list
+                self.assertIn('data-inactive-direction="add_weather_info"', html)
+                self.assertIn('data-inactive-direction="run_agent"', html)
+
+            # When Weather API key is configured, active add_weather_info card displays Visual Crossing logo
+            mock_cfg.visual_crossing_api_key = "vckey"
+            weather_resp = self.client.get("/fastsync")
+            self.assertEqual(weather_resp.status_code, 200)
+            weather_html = weather_resp.get_data(as_text=True)
+            self.assertIn('data-direction="add_weather_info"', weather_html)
+            self.assertIn("img/visual_crossing_logo.png", weather_html)
+
+    @patch("flask_login.utils._get_user")
+    @patch("kinetiqo.web.app.get_db")
+    def test_sync_options_api_persists_and_validates_sync_order(self, mock_get_db, mock_get_user):
+        mock_get_user.return_value = MagicMock(is_authenticated=True)
+        mock_repo = MagicMock()
+        mock_repo.get_profile.return_value = {"id": 1, "strava_sync_acknowledged_version": None}
+        mock_repo.get_sync_settings.return_value = serialize_sync_settings(default_sync_settings(strava_enabled=False))
+        mock_repo.get_active_provider_account.return_value = None
+        mock_get_db.return_value = mock_repo
+
+        draft = default_sync_settings(strava_enabled=False).model_dump(mode="json")
+        draft["sync_order"] = ["kinetiqo_to_garmin", "add_weather_info", "garmin_to_kinetiqo"]
+        ok_res = self.client.put("/api/sync-options", json={"settings": draft})
+        self.assertEqual(ok_res.status_code, 200)
+        saved_json = mock_repo.save_sync_settings.call_args[0][1]
+        self.assertIn('"sync_order":["kinetiqo_to_garmin","add_weather_info","garmin_to_kinetiqo"]', saved_json)
+
+        # Quick order endpoint persists sync_order directly to DB
+        order_res = self.client.put(
+            "/api/sync-options/order",
+            json={"sync_order": ["garmin_to_kinetiqo", "run_agent"]},
+        )
+        self.assertEqual(order_res.status_code, 200)
+        saved_order_json = mock_repo.save_sync_settings.call_args[0][1]
+        self.assertIn('"sync_order":["garmin_to_kinetiqo","run_agent"]', saved_order_json)
+
+        bad_res = self.client.put(
+            "/api/sync-options/order",
+            json={"sync_order": ["kinetiqo_to_garmin", "kinetiqo_to_garmin"]},
+        )
+        self.assertEqual(bad_res.status_code, 422)
 
 
 class TestCliAndAiSourceRouting(unittest.TestCase):

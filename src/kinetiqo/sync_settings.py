@@ -69,6 +69,30 @@ MetricRule = Literal["source", "target", "higher", "lower"]
 StreamRule = Literal["import_if_missing", "always_overwrite", "keep_target", "skip"]
 DeletionRule = Literal["keep", "delete"]
 AiDataSource = Literal["garmin_mcp", "kinetiqo_mcp"]
+SyncDirectionKey = Literal["garmin_to_kinetiqo", "strava_to_kinetiqo", "kinetiqo_to_garmin"]
+SyncStepKey = Literal[
+    "garmin_to_kinetiqo",
+    "strava_to_kinetiqo",
+    "kinetiqo_to_garmin",
+    "add_weather_info",
+    "run_agent",
+]
+
+DEFAULT_SYNC_DIRECTION_ORDER: tuple[SyncDirectionKey, ...] = (
+    "garmin_to_kinetiqo",
+    "strava_to_kinetiqo",
+    "kinetiqo_to_garmin",
+)
+
+ALL_SYNC_STEPS: tuple[SyncStepKey, ...] = (
+    "garmin_to_kinetiqo",
+    "strava_to_kinetiqo",
+    "kinetiqo_to_garmin",
+    "add_weather_info",
+    "run_agent",
+)
+
+DEFAULT_SYNC_ORDER: tuple[SyncStepKey, ...] = ALL_SYNC_STEPS
 
 _CRON_RE = re.compile(r"^\s*(\S+\s+){4}\S+\s*$")
 
@@ -252,9 +276,47 @@ class SyncSettings(BaseModel):
     schema_version: int = Field(default=SYNC_SETTINGS_SCHEMA_VERSION, ge=1)
     ai_data_source: AiDataSource = "garmin_mcp"
     garmin_mcp_unlock_all_tools: bool = False
+    sync_order: list[SyncStepKey] = Field(
+        default_factory=lambda: list(DEFAULT_SYNC_ORDER)
+    )
     providers: ProvidersSettings = Field(default_factory=ProvidersSettings)
     matching: MatchingSettings = Field(default_factory=MatchingSettings)
     directions: DirectionsSettings = Field(default_factory=DirectionsSettings)
+
+    @model_validator(mode="before")
+    @classmethod
+    def _migrate_legacy_direction_order(cls, data: Any) -> Any:
+        if isinstance(data, dict) and "direction_order" in data:
+            copied = dict(data)
+            legacy = copied.pop("direction_order")
+            if "sync_order" not in copied and isinstance(legacy, (list, tuple)):
+                merged: list[str] = [str(v) for v in legacy]
+                for extra_step in ("add_weather_info", "run_agent"):
+                    if extra_step not in merged:
+                        merged.append(extra_step)
+                copied["sync_order"] = merged
+            return copied
+        return data
+
+    @field_validator("sync_order", mode="before")
+    @classmethod
+    def check_sync_order(cls, value: Any) -> list[SyncStepKey]:
+        if value is None:
+            return list(DEFAULT_SYNC_ORDER)
+        if not isinstance(value, (list, tuple)):
+            raise ValueError("sync_order must be a list of sync step keys.")
+        allowed = set(ALL_SYNC_STEPS)
+        seen: set[str] = set()
+        items: list[str] = []
+        for raw_item in value:
+            key = str(raw_item)
+            if key not in allowed:
+                raise ValueError(f"Unsupported sync_order step: {key!r}")
+            if key in seen:
+                raise ValueError(f"Duplicate sync_order step: {key!r}")
+            seen.add(key)
+            items.append(key)
+        return items  # type: ignore[return-value]
 
 
 def default_sync_settings(*, strava_enabled: bool = False) -> SyncSettings:

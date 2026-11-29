@@ -1833,6 +1833,8 @@ class DatabaseRepository(ABC):
         self,
         profile_id: int,
         max_retries: int | None = None,
+        start_after: datetime | None = None,
+        start_before: datetime | None = None,
     ) -> List[Dict[str, Any]]:
         """List activities without garmin_activity_id that were NOT marked deleted_at_target."""
         self._ensure_connected()
@@ -1853,9 +1855,17 @@ class DatabaseRepository(ABC):
             f"WHERE {self._weather_ident('profile_id')} = {ph} "
             f"AND {self._weather_ident('garmin_activity_id')} IS NULL "
             f"AND ({self._weather_ident('garmin_sync_state')} IS NULL "
-            f"OR {self._weather_ident('garmin_sync_state')} != {ph})"
+            f"OR {self._weather_ident('garmin_sync_state')} NOT IN ({ph}, {ph}))"
         )
-        params: list[Any] = [int(profile_id), "deleted_at_target"]
+        params: list[Any] = [int(profile_id), "deleted_at_target", "duplicate_at_target"]
+        if start_after is not None:
+            dt = start_after.replace(tzinfo=None) if self.db_type in ("firebird", "mysql") and start_after.tzinfo else start_after
+            sql += f" AND {self._weather_ident('start_date')} >= {ph}"
+            params.append(dt)
+        if start_before is not None:
+            dt = start_before.replace(tzinfo=None) if self.db_type in ("firebird", "mysql") and start_before.tzinfo else start_before
+            sql += f" AND {self._weather_ident('start_date')} <= {ph}"
+            params.append(dt)
         if max_retries is not None:
             paa_tbl = self._weather_ident("provider_activity_associations")
             sql += (
@@ -1869,7 +1879,7 @@ class DatabaseRepository(ABC):
                 f")"
             )
             params.extend(["garmin", "failed", int(max_retries)])
-        sql += f" ORDER BY {self._weather_ident('start_date')} ASC"
+        sql += f" ORDER BY {self._weather_ident('start_date')} DESC"
         with self.conn.cursor() as cur:
             cur.execute(sql, tuple(params))
             rows = [self._weather_row_dict(cur, r) for r in cur.fetchall()]
@@ -1897,6 +1907,47 @@ class DatabaseRepository(ABC):
             )
         self.conn.commit()
 
+    def get_activity_id_by_garmin_id(self, profile_id: int, garmin_activity_id: str) -> Optional[int]:
+        """Return internal activity ID already linked to *garmin_activity_id* for *profile_id*, if any."""
+        if not garmin_activity_id:
+            return None
+        self._ensure_connected()
+        ph = "?" if self.db_type == "firebird" else "%s"
+        with self.conn.cursor() as cur:
+            cur.execute(
+                f"SELECT {self._weather_ident('id')} FROM {self._weather_ident('activities')} "
+                f"WHERE {self._weather_ident('profile_id')} = {ph} "
+                f"AND {self._weather_ident('garmin_activity_id')} = {ph}",
+                (int(profile_id), str(garmin_activity_id)),
+            )
+            row = cur.fetchone()
+        return int(row[0]) if row and row[0] is not None else None
+
+    def clear_invalid_garmin_duplicate_links(self, profile_id: int) -> int:
+        """Clear bogus placeholder Garmin IDs such as ``Duplicate Activity.`` written by legacy 409 parsing."""
+        self._ensure_connected()
+        ph = "?" if self.db_type == "firebird" else "%s"
+        bogus_val = "Duplicate Activity."
+        with self.conn.cursor() as cur:
+            cur.execute(
+                f"UPDATE {self._weather_ident('activities')} SET "
+                f"{self._weather_ident('garmin_activity_id')} = NULL, "
+                f"{self._weather_ident('garmin_sync_state')} = NULL "
+                f"WHERE {self._weather_ident('profile_id')} = {ph} "
+                f"AND {self._weather_ident('garmin_activity_id')} = {ph}",
+                (int(profile_id), bogus_val),
+            )
+            cleared = cur.rowcount or 0
+            cur.execute(
+                f"DELETE FROM {self._weather_ident('provider_activity_associations')} "
+                f"WHERE {self._weather_ident('profile_id')} = {ph} "
+                f"AND {self._weather_ident('provider')} = {ph} "
+                f"AND {self._weather_ident('external_activity_id')} = {ph}",
+                (int(profile_id), "garmin", bogus_val),
+            )
+        self.conn.commit()
+        return int(cleared)
+
     def set_activity_garmin_link(
         self,
         profile_id: int,
@@ -1905,17 +1956,29 @@ class DatabaseRepository(ABC):
         sync_state: str = "linked",
     ) -> None:
         """Attach or update ``garmin_activity_id`` and ``garmin_sync_state`` on an activity."""
+        if garmin_activity_id is not None and (
+            not str(garmin_activity_id).strip()
+            or any(ch.isspace() for ch in str(garmin_activity_id))
+        ):
+            raise ValueError(f"Invalid Garmin activity ID: {garmin_activity_id!r}")
         self._ensure_connected()
         ph = "?" if self.db_type == "firebird" else "%s"
-        with self.conn.cursor() as cur:
-            cur.execute(
-                f"UPDATE {self._weather_ident('activities')} SET "
-                f"{self._weather_ident('garmin_activity_id')} = {ph}, "
-                f"{self._weather_ident('garmin_sync_state')} = {ph} "
-                f"WHERE {self._weather_ident('id')} = {ph} AND {self._weather_ident('profile_id')} = {ph}",
-                (garmin_activity_id, sync_state, int(activity_id), int(profile_id)),
-            )
-        self.conn.commit()
+        try:
+            with self.conn.cursor() as cur:
+                cur.execute(
+                    f"UPDATE {self._weather_ident('activities')} SET "
+                    f"{self._weather_ident('garmin_activity_id')} = {ph}, "
+                    f"{self._weather_ident('garmin_sync_state')} = {ph} "
+                    f"WHERE {self._weather_ident('id')} = {ph} AND {self._weather_ident('profile_id')} = {ph}",
+                    (garmin_activity_id, sync_state, int(activity_id), int(profile_id)),
+                )
+            self.conn.commit()
+        except Exception:
+            try:
+                self.conn.rollback()
+            except Exception:
+                pass
+            raise
 
     def list_failed_garmin_uploads(self, profile_id: int) -> List[Dict[str, Any]]:
         """Return failed Garmin upload records and tombstone-excluded activities for UI retry."""

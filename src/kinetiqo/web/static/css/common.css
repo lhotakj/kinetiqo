@@ -1077,5 +1077,96 @@ html.dark img[src*="icons/ai_"] {
     filter: brightness(0) invert(85%);
 }
 
+/* ---------------------------------------------------------------
+   21. Sync Order Workflow Cards & Dropzones (Sync Options + Sync)
+   --------------------------------------------------------------- */
+.sync-order-panel {
+    background-color: #ffffff;
+    border-color: #e5e7eb;
+}
+
+body.dark .sync-order-panel,
+html.dark .sync-order-panel {
+    background-color: #1a1a1a;
+    border-color: #404040;
+}
+
+.sync-order-dropzone {
+    background-color: #f9fafb;
+    border-color: #d1d5db;
+}
+
+body.dark .sync-order-dropzone,
+html.dark .sync-order-dropzone {
+    background-color: #242426;
+    border-color: #3f3f46;
+}
+
+.sync-order-item {
+    background-color: #f3f4f6;
+    border-color: #9ca3af;
+    color: #111827;
+}
+
+.sync-order-item:hover {
+    border-color: #6b7280;
+}
+
+#sync-order-card .sync-order-item:not(.sync-order-locked),
+#sync-order-card .sync-order-item:not(.sync-order-locked):hover {
+    cursor: move;
+}
+
+body.dark .sync-order-item,
+html.dark .sync-order-item {
+    background-color: #1A1A1A;
+    border-color: #52525b;
+    color: #f4f4f5;
+}
+
+body.dark .sync-order-item:hover,
+html.dark .sync-order-item:hover {
+    border-color: #71717a;
+}
+
+.sync-order-item.sync-order-locked {
+    background-color: #f3f4f6;
+    border-color: #9ca3af;
+    border-style: dashed;
+    opacity: 0.65;
+    cursor: not-allowed;
+}
+
+body.dark .sync-order-item.sync-order-locked,
+html.dark .sync-order-item.sync-order-locked {
+    background-color: #1A1A1A;
+    border-color: #3f3f46;
+    opacity: 0.65;
+}
+
+.sync-order-action-btn {
+    background-color: #ffffff;
+    border-color: #d1d5db;
+    color: #4b5563;
+}
+
+.sync-order-action-btn:hover:not(:disabled) {
+    background-color: #e5e7eb;
+    color: #111827;
+}
+
+body.dark .sync-order-action-btn,
+html.dark .sync-order-action-btn {
+    background-color: #27272a;
+    border-color: #52525b;
+    color: #e4e4e7;
+}
+
+body.dark .sync-order-action-btn:hover:not(:disabled),
+html.dark .sync-order-action-btn:hover:not(:disabled) {
+    background-color: #52525b;
+    color: #ffffff;
+}
+
 
 

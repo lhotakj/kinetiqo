@@ -9,7 +9,7 @@
 
 ## 1. Functional Overview
 
-- **True Historical Conditions**: Enriches eligible outdoor GPS activities during enabled syncs with hourly observations matching exact workout hours and route midpoints.
+- **True Historical Conditions**: Enriches eligible outdoor GPS activities during enabled syncs via the independent `Add weather info` workflow step (`add_weather_info` in **Sync Order**, displaying the Visual Crossing logo across Settings, Sync Options, and Sync pages) with hourly observations matching exact workout hours and route midpoints.
 - **Monochromatic Skin-Adaptive Weather Column (`/activities`)**: Displays thermometer icon, min-max/steady temperature (`14-20°C` / `18°C`), condition icon (duration-weighted with severe condition promotion), rotated wind direction arrow, gusts (`>= 10 m/s` or `>= spd + 3 m/s`), and precipitation accumulations (`Rain (1.8mm)`).
 - **Route-Relative Headwind Calculation**: Computes travel bearing from GPS track coordinates vs. wind vector direction to report headwind percentage.
 - **Privacy-First Zero Coordinate Persistence**: Coordinates are transmitted transiently to Visual Crossing in UTC and never stored in weather JSON documents, logs, or MCP/AI payloads.
@@ -38,7 +38,8 @@
 | Component | Path | Key Symbols |
 |---|---|---|
 | Weather Core & Headwind Math | `src/kinetiqo/weather.py` | `build_activity_weather()`, `extract_weather_summary()`, `fetch_visual_crossing_hour()`, `WEATHER_RATE_LIMIT_STATE` |
-| Sync Phase 4 Hook | `src/kinetiqo/sync.py` | `enrich_activity_weather()` |
+| Sync Workflow Step | `src/kinetiqo/sync.py` | `_run_weather_step()`, `enrich_activity_weather()` |
+| Settings & Sync Templates | `src/kinetiqo/web/templates/settings.html`, `sync_options.html`, `sync.html` | `img/visual_crossing_logo.png`, `#weather-info`, `add_weather_info` |
 | Repository Cache & Summaries | `src/kinetiqo/db/repository.py`, `postgresql.py`, `mysql.py`, `firebird.py` | `load_weather_cache()`, `upsert_activity_weather()`, `update_activity_weather_summary()` |
 | MCP Weather Tool | `src/kinetiqo/mcp/tools/weather.py` | `kinetiqo_get_activity_weather` |
 

@@ -9,12 +9,12 @@
 
 ## 1. Functional Overview
 
-- **Multi-Provider Execution Pipeline**: Coordinates `Garmin → Kinetiqo` ingestion first (establishing native FIT streams), `Strava → Kinetiqo` read-only ingestion second, and `Kinetiqo → Garmin` outbound FIT/metadata backporting last.
-- **Visual Sync Direction Summary**: Both `/fastsync` and `/fullsync` display `#sync-directions-summary` showing live enabled/disabled/connected indicators and directional icons (`Garmin ↔ Kinetiqo`, `Strava → Kinetiqo (Read-Only)`).
-- **Fast Sync vs. Full Sync**:
-  - **Fast Sync**: Incremental pass inspecting recent workouts since `day prior to latest` (bounded by configured reconciliation windows).
-  - **Full Sync**: Full-history or `--period` reconciliation updating metadata, missing streams, trophies, and database statistics.
-- **Real-Time SSE Streaming & Cancellation**: Live single-line structured log output pushed over Server-Sent Events (`/api/sync/stream/<job_id>`), with safe mid-run cancellation (`/api/sync/stop/<job_id>`) and PostgreSQL/MySQL/Firebird execution locking (`sync_execution_lock`).
+- **Multi-Provider Execution Pipeline**: Coordinates 5 independent steps — `Garmin → Kinetiqo`, `Strava → Kinetiqo` (one-way download), `Kinetiqo → Garmin` (latest-to-earliest outbound FIT/metadata backport), `Add weather info`, and `Run agent` (AI enrichment) — in the user-configured `sync_order` persisted under `profile.sync_settings_json` and respected across Web UI, CLI, MCP, and Scheduler runs.
+- **Two-Column Sync Page & Read-Only Sync Order**: Both `/fastsync` and `/fullsync` split the top panel into a read-only **Sync Order** workflow card (`#sync-directions-summary`, stacked top-to-bottom with Visual Crossing logo, matching colored step badges/arrows, and harmonized `Active` status pills) on the left and **Sync Controls** (`#sync-controls-panel`) on the right.
+- **Fast Sync vs. Full Sync (Unified Time Window)**:
+  - **Fast Sync**: Computes a single pre-sync time window (`_compute_sync_after_window()`, starting at `day prior to latest` minus midnight rounding) and applies it uniformly across Strava ingestion, Garmin inbound/outbound (`garmin_to_kinetiqo` and `kinetiqo_to_garmin`), `Add weather info`, and `Run agent`.
+  - **Full Sync**: Full-history or `--period` / `limit_days` reconciliation updating metadata, missing streams, trophies, and database statistics across the same shared window (`No Limit` runs full history).
+- **Real-Time SSE Streaming & Cancellation**: Live single-line structured log output pushed over Server-Sent Events (`/api/sync/stream/<job_id>`), including inline failure reasons on outbound Garmin uploads (`-> failed (<reason>)`), safe mid-run cancellation (`/api/sync/stop/<job_id>`), and PostgreSQL/MySQL/Firebird execution locking (`sync_execution_lock`).
 
 ---
 
@@ -42,11 +42,11 @@ Per-activity progress output uses normalized status tags:
 
 | Component | Path | Key Symbols |
 |---|---|---|
-| Unified Sync Service | `src/kinetiqo/sync.py` | `SyncService`, `sync()`, `run_multi_sync()` |
-| Bidirectional Coordinator | `src/kinetiqo/multi_sync.py` | `MultiProviderSyncCoordinator`, `_ingest_provider()`, `_run_kinetiqo_to_garmin()` |
+| Unified Sync Service | `src/kinetiqo/sync.py` | `SyncService`, `sync()`, `_compute_sync_after_window()`, `_run_garmin_direction_step()`, `_run_weather_step()`, `_run_agent_step()` |
+| Bidirectional Coordinator | `src/kinetiqo/multi_sync.py` | `MultiProviderSyncCoordinator`, `_ingest_provider()`, `_run_kinetiqo_to_garmin()`, `_is_non_retryable_upload_error()` |
 | DB-Locked Scheduler | `src/kinetiqo/scheduler.py` | `SyncScheduler`, `evaluate_once()`, `cron_matches()` |
 | SSE Progress & Job Store | `src/kinetiqo/web/progress.py`, `src/kinetiqo/web/app.py` | `sync_execution_lock`, `_build_sync_flow_summary()`, `/sync/start/<type>` |
-| Sync & Options Templates | `src/kinetiqo/web/templates/sync.html`, `src/kinetiqo/web/templates/sync_options.html` | `#sync-directions-summary`, SSE stream viewer, provider header toggles |
+| Sync & Options Templates | `src/kinetiqo/web/templates/sync.html`, `src/kinetiqo/web/templates/sync_options.html` | `#sync-directions-summary`, SSE stream viewer, two-column Sync Order & header toggles |
 
 ---
 

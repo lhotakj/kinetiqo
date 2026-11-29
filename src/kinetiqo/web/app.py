@@ -4343,8 +4343,14 @@ def sync_page():
 
 
 def _build_sync_flow_summary(repo, profile=None) -> dict:
-    """Summarize enabled sync providers and per-direction flows for Fast/Full Sync UI."""
-    from kinetiqo.sync_settings import SyncSettings, default_sync_settings, parse_sync_settings
+    """Summarize enabled sync providers and per-step workflow order for Fast/Full Sync UI."""
+    from kinetiqo.sync_settings import (
+        ALL_SYNC_STEPS,
+        DEFAULT_SYNC_ORDER,
+        SyncSettings,
+        default_sync_settings,
+        parse_sync_settings,
+    )
 
     prof = profile if isinstance(profile, dict) else {}
     pid = _profile_id(prof) or 1
@@ -4360,7 +4366,7 @@ def _build_sync_flow_summary(repo, profile=None) -> dict:
             raw = repo.get_sync_settings(pid, strava_enabled_fallback=strava_configured)
             if isinstance(raw, SyncSettings):
                 settings = raw
-            elif isinstance(raw, dict):
+            elif isinstance(raw, (dict, str)):
                 settings = parse_sync_settings(raw, strava_enabled_fallback=strava_configured)
         except Exception:
             pass
@@ -4393,14 +4399,21 @@ def _build_sync_flow_summary(repo, profile=None) -> dict:
         garmin_enabled
         and garmin_connected
         and garmin_unofficial
-        and any(r != 'target' for r in settings.directions.kinetiqo_to_garmin.metadata.values())
+        and any(r not in ('target', 'skip') for r in settings.directions.kinetiqo_to_garmin.metadata.values())
     )
+    garmin_outbound = bool(garmin_outbound_fit or garmin_outbound_meta)
     strava_enabled = bool(settings.providers.strava.enabled)
     strava_inbound = bool(
         strava_enabled
         and strava_configured
         and settings.directions.strava_to_kinetiqo.source_only_action == 'import'
     )
+    weather_configured = _is_weather_configured()
+    agents_cfg = _strava_agents_config(prof) if prof else {'enabled': True, 'agents': []}
+    ai_agents_enabled = bool(agents_cfg.get('enabled', True))
+    ai_agents_count = len(agents_cfg.get('agents', []))
+    ai_agents_active = bool(ai_agents_enabled and ai_agents_count > 0)
+
     garmin_label = ''
     if garmin_acct:
         garmin_label = str(
@@ -4410,6 +4423,137 @@ def _build_sync_flow_summary(repo, profile=None) -> dict:
             or ''
         )
 
+    sync_order = list(getattr(settings, 'sync_order', None) or DEFAULT_SYNC_ORDER)
+
+    if not garmin_enabled:
+        g2k_label, g2k_detail = 'Disabled', 'Disabled in Sync Options'
+    elif not garmin_connected:
+        g2k_label, g2k_detail = 'Not connected', 'Garmin account not connected'
+    elif garmin_inbound:
+        g2k_label, g2k_detail = 'Active', 'Imports activities & FIT streams'
+    else:
+        g2k_label, g2k_detail = 'Paused', 'Inbound paused in Sync Options'
+
+    if not strava_configured:
+        s2k_label, s2k_detail = 'Not configured', 'Strava API credentials not configured'
+    elif not strava_enabled:
+        s2k_label, s2k_detail = 'Disabled', 'Disabled in Sync Options'
+    elif strava_inbound:
+        s2k_label, s2k_detail = 'Active', 'Downloads activities & streams into Kinetiqo'
+    else:
+        s2k_label, s2k_detail = 'Paused', 'Ingestion paused'
+
+    if not garmin_enabled:
+        k2g_label, k2g_detail = 'Disabled', 'Disabled in Sync Options'
+    elif not garmin_connected:
+        k2g_label, k2g_detail = 'Not connected', 'Garmin account not connected'
+    elif not garmin_unofficial:
+        k2g_label, k2g_detail = 'Needs Unofficial', 'Requires Unofficial Connect API'
+    elif garmin_outbound_fit and garmin_outbound_meta:
+        k2g_label, k2g_detail = 'Active (FIT + Meta)', 'Uploads missing (latest first) & metadata'
+    elif garmin_outbound_fit:
+        k2g_label, k2g_detail = 'Active (FIT)', 'Uploads missing activities (latest first)'
+    elif garmin_outbound_meta:
+        k2g_label, k2g_detail = 'Active (Meta)', 'Pushes local metadata updates'
+    else:
+        k2g_label, k2g_detail = 'Paused', 'Outbound upload & metadata paused'
+
+    if weather_configured:
+        w_label, w_detail = 'Active', 'Fetches historical weather for outdoor activities'
+    else:
+        w_label, w_detail = 'API Key Missing', 'Set VISUAL_CROSSING_API_KEY to enable'
+
+    if not ai_agents_enabled:
+        a_label, a_detail = 'Disabled', 'AI agents disabled in Settings'
+    elif ai_agents_count == 0:
+        a_label, a_detail = 'No Agents', 'Configure AI agents in Settings'
+    else:
+        a_label, a_detail = 'Active', f'Triggers AI enrichment ({ai_agents_count} agent{"s" if ai_agents_count != 1 else ""})'
+
+    step_cards = {
+        'garmin_to_kinetiqo': {
+            'key': 'garmin_to_kinetiqo',
+            'title': 'Garmin → Kinetiqo',
+            'kind': 'direction',
+            'source_icon': 'icons/garmin.svg',
+            'target_icon': 'img/kinetiqo_logo.png',
+            'source_alt': 'Garmin logo',
+            'target_alt': 'Kinetiqo logo',
+            'active': garmin_inbound,
+            'accent': 'emerald',
+            'status_label': g2k_label,
+            'status_detail': g2k_detail,
+        },
+        'strava_to_kinetiqo': {
+            'key': 'strava_to_kinetiqo',
+            'title': 'Strava → Kinetiqo',
+            'kind': 'direction',
+            'source_icon': 'icons/strava.svg',
+            'target_icon': 'img/kinetiqo_logo.png',
+            'source_alt': 'Strava logo',
+            'target_alt': 'Kinetiqo logo',
+            'active': strava_inbound,
+            'accent': 'orange',
+            'status_label': s2k_label,
+            'status_detail': s2k_detail,
+        },
+        'kinetiqo_to_garmin': {
+            'key': 'kinetiqo_to_garmin',
+            'title': 'Kinetiqo → Garmin',
+            'kind': 'direction',
+            'source_icon': 'img/kinetiqo_logo.png',
+            'target_icon': 'icons/garmin.svg',
+            'source_alt': 'Kinetiqo logo',
+            'target_alt': 'Garmin logo',
+            'active': garmin_outbound,
+            'accent': 'sky',
+            'status_label': k2g_label,
+            'status_detail': k2g_detail,
+        },
+        'add_weather_info': {
+            'key': 'add_weather_info',
+            'title': 'Add weather info',
+            'kind': 'weather',
+            'source_icon': 'img/visual_crossing_logo.png',
+            'target_icon': 'img/kinetiqo_logo.png',
+            'source_alt': 'Visual Crossing logo',
+            'target_alt': 'Kinetiqo logo',
+            'active': weather_configured,
+            'accent': 'amber',
+            'status_label': w_label,
+            'status_detail': w_detail,
+        },
+        'run_agent': {
+            'key': 'run_agent',
+            'title': 'Run agent',
+            'kind': 'agent',
+            'source_icon': '',
+            'target_icon': 'img/kinetiqo_logo.png',
+            'source_alt': 'AI agent icon',
+            'target_alt': 'Kinetiqo logo',
+            'active': ai_agents_active,
+            'accent': 'purple',
+            'status_label': a_label,
+            'status_detail': a_detail,
+        },
+    }
+
+    active_steps = []
+    active_keys = set()
+    for key in sync_order:
+        card = step_cards.get(key)
+        if card and card['active']:
+            active_steps.append({'step': len(active_steps) + 1, **card})
+            active_keys.add(key)
+
+    inactive_steps = []
+    for key in ALL_SYNC_STEPS:
+        if key not in active_keys:
+            card = dict(step_cards[key])
+            if card['active']:
+                card['status_label'] = 'Not in workflow'
+            inactive_steps.append(card)
+
     return {
         'garmin_enabled': garmin_enabled,
         'garmin_connected': garmin_connected,
@@ -4417,10 +4561,15 @@ def _build_sync_flow_summary(repo, profile=None) -> dict:
         'garmin_inbound': garmin_inbound,
         'garmin_outbound_fit': garmin_outbound_fit,
         'garmin_outbound_meta': garmin_outbound_meta,
-        'garmin_outbound': bool(garmin_outbound_fit or garmin_outbound_meta),
+        'garmin_outbound': garmin_outbound,
         'strava_configured': strava_configured,
         'strava_enabled': strava_enabled,
         'strava_inbound': strava_inbound,
+        'weather_configured': weather_configured,
+        'ai_agents_active': ai_agents_active,
+        'sync_order': sync_order,
+        'ordered_directions': active_steps,
+        'inactive_steps': inactive_steps,
     }
 
 
@@ -6474,10 +6623,18 @@ def _sync_options_payload(repo, profile: Optional[dict]) -> dict:
             'token_status': token_status,
         }
 
+    agents_cfg = _strava_agents_config(profile) if profile else {'enabled': True, 'agents': []}
+    ai_agents_enabled = bool(agents_cfg.get('enabled', True))
+    ai_agents_count = len(agents_cfg.get('agents', []))
+
     return {
         'settings': settings.model_dump(mode='json'),
         'garmin_account': safe_garmin,
         'strava_configured': strava_configured,
+        'weather_configured': _is_weather_configured(),
+        'ai_agents_configured': bool(ai_agents_enabled and ai_agents_count > 0),
+        'ai_agents_enabled': ai_agents_enabled,
+        'ai_agents_count': ai_agents_count,
         'strava_acknowledged': bool(
             profile and profile.get('strava_sync_acknowledged_version') == STRAVA_RISK_POLICY_VERSION
         ),
@@ -6530,6 +6687,43 @@ def sync_options_api():
         if ack_requested and not already_ack:
             repo.record_strava_sync_acknowledgement(profile_id, STRAVA_RISK_POLICY_VERSION)
 
+    repo.save_sync_settings(profile_id, serialize_sync_settings(validated))
+    updated_profile = repo.get_profile() or profile
+    return jsonify(_sync_options_payload(repo, updated_profile))
+
+
+@app.route('/api/sync-options/order', methods=['PUT'])
+@login_required
+def sync_options_order_api():
+    """Update only sync_order in profile.sync_settings_json."""
+    from kinetiqo.profile_sync import ensure_default_profile
+    from kinetiqo.sync_settings import (
+        SyncSettings,
+        parse_sync_settings,
+        serialize_sync_settings,
+    )
+
+    repo = get_db()
+    profile = repo.get_profile() or ensure_default_profile(config, repo)
+    profile_id = _profile_id(profile) or 1
+    strava_configured = bool(
+        getattr(config, 'strava_client_id', '')
+        and getattr(config, 'strava_client_secret', '')
+        and (getattr(config, 'strava_refresh_token', '') or (profile or {}).get('refresh_token'))
+    )
+    current = parse_sync_settings(
+        repo.get_sync_settings(profile_id),
+        strava_enabled_fallback=strava_configured,
+    )
+    data = request.get_json(silent=True) or {}
+    if 'sync_order' not in data:
+        return jsonify({'error': 'sync_order is required.', 'field': 'sync_order'}), 422
+    merged = current.model_dump(mode='json')
+    merged['sync_order'] = data.get('sync_order')
+    try:
+        validated = SyncSettings.model_validate(merged)
+    except Exception as exc:
+        return jsonify({'error': f'Invalid sync order: {exc}', 'field': 'sync_order'}), 422
     repo.save_sync_settings(profile_id, serialize_sync_settings(validated))
     updated_profile = repo.get_profile() or profile
     return jsonify(_sync_options_payload(repo, updated_profile))

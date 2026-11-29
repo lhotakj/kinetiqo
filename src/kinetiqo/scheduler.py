@@ -143,6 +143,15 @@ class SyncScheduler:
                     self._last_minute_key["strava"] = minute_key
 
             if due_sources:
+                raw_order = getattr(settings, "sync_order", None)
+                order = list(raw_order) if raw_order is not None else []
+                if order:
+                    def _source_rank(src_name: str) -> int:
+                        keys = ("garmin_to_kinetiqo", "kinetiqo_to_garmin") if src_name == "garmin" else ("strava_to_kinetiqo",)
+                        indices = [order.index(k) for k in keys if k in order]
+                        return min(indices) if indices else len(order)
+
+                    due_sources.sort(key=_source_rank)
                 runner = self.sync_runner or self._default_run_sync
                 for src in due_sources:
                     runner(self.config, source=src)
