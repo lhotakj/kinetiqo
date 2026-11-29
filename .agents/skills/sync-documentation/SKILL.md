@@ -1,123 +1,110 @@
 ---
 name: sync-documentation
-description: Automatically audits and synchronizes Kinetiqo documentation across docs/, docs/concepts/, docs/usage.md, and README.md whenever features, routes, CLI commands, or schemas are added or modified.
+description: Automatically audits and synchronizes Kinetiqo documentation across docs/, docs/usage.md, and README.md after every functional change, enforcing the standardized 6-section template and separating active docs from historical plans in docs/concepts/.
 ---
 
-# Kinetiqo Documentation Synchronization Skill
+# Kinetiqo Automatic Documentation Synchronization Skill
 
-This skill enforces strict, automatic synchronization between Kinetiqo codebase changes and the project's documentation hierarchy across `docs/`, `docs/concepts/`, `docs/usage.md`, and `README.md`.
+This skill enforces strict, automatic synchronization between Kinetiqo codebase changes and the project's live documentation across `docs/*.md` and `README.md`.
 
-Whenever an AI coding agent or developer creates, modifies, or deprecates any feature, route, CLI command, configuration parameter, or database schema in Kinetiqo, it **MUST automatically execute this synchronization protocol before concluding the turn**.
+Whenever an AI coding agent implements, modifies, moves, or fixes any user-facing feature, UI control, web route, API endpoint, CLI command/flag, configuration variable, database schema, or known operational constraint, it **MUST automatically update the matching `docs/<feature>.md` (and `README.md` if needed) BEFORE completing the task**.
 
 ---
 
-## 1. Documentation Architecture & Rules
-
-The Kinetiqo documentation follows a strict 4-tier hierarchy:
+## 1. Documentation Hierarchy & Rules
 
 1. **`README.md` (Landing Hub & Showcase)**:
-   - Must remain **concise** (~150–250 lines).
-   - Serves as the landing page, visual showcase, and navigation hub.
-   - Summarizes features in 1–2 sentences and links directly to `docs/<feature>.md`.
-   - Never embed hundreds of lines of environment variables or verbose deployment templates into `README.md`.
+   - Remains concise (~150–250 lines) as the landing hub and navigation table.
+   - Summarizes features briefly and links directly to `docs/<feature>.md`.
 
-2. **`docs/<feature>.md` (Authoritative Feature Guides)**:
-   - Every single feature has its own dedicated, comprehensive markdown document.
-   - Must adhere to the **Standardized Feature Structure** (see Section 3 below) to serve as a reliable source for regenerating the marketing website (`site/`).
+2. **`docs/*.md` (Authoritative Live Product Documentation)**:
+   - Documents the **latest implemented codebase**, never stale designs.
+   - Must strictly adhere to the **Standardized 6-Section Template** in Section 3 below (matching metadata header, `1. Functional Overview` first, `2. Technical Details & Architecture`, `3. Implementation Details & Code Map`, `4. Web UI, Routes, CLI & Configuration`, `5. Known Issues, Limitations & Operational Notes`, `6. Visual Artifacts & Related Docs`).
 
-3. **`docs/concepts/<concept>-concept.md` (Technical Specifications & Math)**:
-   - **All architectural plans, mathematical derivations, algorithms, and deep concepts belong strictly in `docs/concepts/`**.
-   - Under no circumstances should loose concept or plan files (`*-concept.md`, `*-plan.md`, `AI-try-*.md`) reside in the root repository directory or the root of `docs/`.
+3. **`docs/concepts/*.md` (Design Origins & Historical Plans Only)**:
+   - `docs/concepts/` holds original design specs, plans, mathematical notes, and interrogation archives used as **input sources** for implementation — **never** treat `docs/concepts/` as live end-user documentation, and never place active feature guides there.
+   - Link back to relevant `docs/concepts/<name>.md` in the `Concepts Source` metadata header and Section 6.
 
-4. **`docs/usage.md` (Central Deployment & Configuration Guide)**:
-   - Single authoritative source for running Kinetiqo across Docker, Docker Compose, and native Python.
-   - Contains the complete `.env` environment variables reference table and production reverse-proxy configurations.
-
-5. **Eliminate Duplications**:
-   - Never duplicate feature content across multiple files.
-   - If a concept exists in `docs/concepts/`, the feature guide in `docs/` must link to it rather than duplicating its content.
+4. **`docs/usage.md` (Central Deployment & Environment Reference)**:
+   - Single authoritative guide for Docker, Docker Compose, native Python execution, reverse proxies, and `.env` variables.
 
 ---
 
-## 2. Triggers for Automatic Synchronization
+## 2. Automatic Code-to-Doc Triggers
 
-Apply this skill whenever a change touches:
-
-| Code Area Modified | Documentation Target to Update |
+| Code Area Modified | Documentation Target(s) to Synchronize |
 |---|---|
-| **Web UI Routes & Templates** (`src/kinetiqo/web/`) | Corresponding `docs/<feature>.md` (e.g. `docs/activities.md`, `docs/maps.md`, `docs/poster.md`, `docs/mega-stats.md`, `docs/FONDO_O_METER.md`) |
-| **CLI Commands** (`src/kinetiqo/cli.py`) | `docs/cli.md` (update options, commands, and examples) |
-| **Environment Variables** (`src/kinetiqo/config.py`) | `docs/usage.md` (table in Section 5) and relevant `docs/<feature>.md` |
-| **Database Schemas & Repositories** (`src/kinetiqo/db/`) | `docs/DATABASE.md` and feature docs relying on table schema changes |
-| **Sync Engine & Worker Logic** (`src/kinetiqo/sync.py`) | `docs/sync.md` (update phases, rate limits, or options) |
-| **Weather Enrichment** (`src/kinetiqo/weather.py`) | `docs/weather.md` and `docs/concepts/weather-concept.md` |
-| **Model Context Protocol (MCP)** (`src/kinetiqo/mcp/`) | `docs/MCP.md` and `docs/concepts/mcp-concept.md` |
-| **AI Chat & Providers** (`src/kinetiqo/chat/`) | `docs/AI.md` and `docs/concepts/ai-concept.md` |
-| **Dockerfiles & Compose** (`Dockerfile*`, `docker-compose.yml`) | `docs/usage.md` |
+| `src/kinetiqo/garmin/`, `fit/`, `multi_sync.py`, `matching.py`, `conflict.py`, `sync_settings.py`, `scheduler.py` | `docs/sync-garmin.md` and `docs/sync.md` |
+| `src/kinetiqo/strava.py`, `providers/strava_adapter.py`, `profile_sync.py`, `koms.py` | `docs/sync-strava.md` and `docs/sync.md` |
+| `src/kinetiqo/sync.py`, `web/progress.py`, `web/templates/sync.html`, `sync_options.html` | `docs/sync.md`, `docs/sync-garmin.md`, and `docs/sync-strava.md` |
+| `src/kinetiqo/strava_description.py`, `workout_summary.py`, template/AI agent settings | `docs/UPDATE_STRAVA.md` and `docs/AI.md` |
+| `src/kinetiqo/web/templates/activities.html`, `db/search_builder.py` | `docs/activities.md` |
+| `src/kinetiqo/web/templates/activity_detail.html`, `analytics/activity_summary.py` | `docs/activity-detail.md` |
+| `src/kinetiqo/web/templates/map.html`, `gps_simplify.py` | `docs/maps.md` |
+| `src/kinetiqo/web/templates/poster.html`, `poster_filters.py`, `renderers/poster_renderer.py` | `docs/poster.md` |
+| `src/kinetiqo/web/templates/stats.html`, `stats.py`, `renderers/stats_renderer.py` | `docs/mega-stats.md` |
+| `src/kinetiqo/web/templates/fondo_o_meter.html`, `fondo_o_meter.py`, `renderers/fondo_renderer.py` | `docs/FONDO_O_METER.md` |
+| `src/kinetiqo/analytics/fitness.py`, `web/fitness.py`, `fitness.html` | `docs/fitness.md` |
+| `src/kinetiqo/analytics/power.py`, `vo2max.py`, `powerskills.html`, `ftp.html`, `vo2max.html` | `docs/power.md` and `docs/ftp-vo2max.md` |
+| `src/kinetiqo/web/templates/profile.html`, goal APIs/tables | `docs/goals.md` |
+| `src/kinetiqo/weather.py` | `docs/weather.md` |
+| `src/kinetiqo/chat/` | `docs/AI.md` (and run `sync-ai-documentation`) |
+| `src/kinetiqo/mcp/` | `docs/MCP.md` |
+| `src/kinetiqo/cli.py` | `docs/cli.md` |
+| `src/kinetiqo/config.py`, `Dockerfile*`, `docker-compose.yml` | `docs/usage.md` (plus feature docs) |
+| `src/kinetiqo/db/` | `docs/DATABASE.md` |
 
 ---
 
-## 3. Standardized Feature Documentation Template
+## 3. Standardized `docs/*.md` Template (Mandatory)
 
-To ensure all feature documents serve as structured, machine-parsable sources for generating the marketing website, every file in `docs/<feature>.md` must follow this structure:
+Every file in `docs/*.md` MUST use this exact header and section hierarchy:
 
 ```markdown
-# [Feature Name]
+# <Feature / Document Title>
 
-[One-sentence elevator pitch describing the feature and its value.]
-
----
-
-## 1. Overview & Capabilities
-- Bulleted list of key user-facing capabilities, highlights, and unique strengths.
+> **Document Path**: `docs/<filename>.md`  
+> **Code Scope**: `<primary src paths and templates>`  
+> **Concepts Source**: [docs/concepts/<spec>.md](concepts/<spec>.md) *(or `None — implemented directly`)*  
+> **Summary**: <One-sentence summary of the live implementation.>
 
 ---
 
-## 2. Technical Details / Algorithms / Under the Hood
-- Physiological models, mathematical formulas, algorithms, or ETL workflows.
-- Link to `docs/concepts/<feature>-concept.md` if deep specification exists.
+## 1. Functional Overview
+- User-facing capabilities, workflows, and behaviors matching the latest code.
 
 ---
 
-## 3. Web UI & Interactive Controls
-- Page routes, controls, sliders, color pickers, modals, or shortcuts.
-- `localStorage` state persistence keys and defaults.
+## 2. Technical Details & Architecture
+- Algorithms, state/caching, schema, security, conflict rules, or equations.
 
 ---
 
-## 4. Web Routes & API Endpoints
-| URL Route / Endpoint | Method | Purpose |
-|---|---|---|
-| ... | ... | ... |
+## 3. Implementation Details & Code Map
+- Table of concrete Python modules, classes, functions, Jinja2 templates, and JS helpers.
 
 ---
 
-## 5. Configuration & Environment Variables
-| Variable | Type | Default | Description |
-|---|---|---|---|
-| ... | ... | ... | ... |
+## 4. Web UI, Routes, CLI & Configuration
+- Web routes / API endpoints table (`URL Route / Endpoint | Method | Purpose`).
+- UI controls, `localStorage` keys, CLI commands, and environment variables.
 
 ---
 
-## 6. MCP & AI Integration
-- Model Context Protocol tools exposed for AI assistants.
+## 5. Known Issues, Limitations & Operational Notes
+- Documented constraints, provider rate limits, non-goals, and operational caveats verified against code.
 
 ---
 
-## 7. Visual Artifacts
-- List of related screenshot assets (`docs/*.webp`).
+## 6. Visual Artifacts & Related Docs
+- Screenshot assets (`docs/*.webp`) and links to related `docs/*.md` / `docs/concepts/*.md`.
 ```
 
 ---
 
-## 4. Synchronization Verification Checklist
+## 4. Verification Checklist (Execute Before Completing Any Functional Change)
 
-Before finishing any task, run through this mental checklist:
-
-- [ ] **Did I add/modify an environment variable?** If yes, update `docs/usage.md` Section 5.
-- [ ] **Did I add/modify a CLI command or flag?** If yes, update `docs/cli.md`.
-- [ ] **Did I modify a web route, API endpoint, or UI control?** If yes, update the matching `docs/<feature>.md`.
-- [ ] **Did I create a new concept, design, or architecture plan?** If yes, place it strictly in `docs/concepts/`.
-- [ ] **Is `README.md` still concise and referencing the updated docs?**
-- [ ] **Are there any duplicated markdown files in the repository?** If yes, delete the obsolete duplicates.
-
+1. Confirm every modified behavior, UI panel relocation, route, CLI flag, or env var is reflected accurately in the corresponding `docs/*.md` file(s).
+2. Confirm no new `docs/*.md` file omits the metadata header or any of Sections 1–6.
+3. Confirm `README.md` links cleanly to any newly added `docs/<feature>.md` guide.
+4. Ensure all updated markdown files use Unix LF (`\n`) line endings and cite only verified file paths, routes, symbols, and flags observed in the codebase.

@@ -35,8 +35,6 @@ echo ""
 info " Starting Kinetiqo v.${VERSION} ..."
 info " Gunicorn log level: ${GUNICORN_LOG_LEVEL}"
 
-CRON_ADDED=0
-CRONFILE=/tmp/crontab
 PYTHON_PATH="/usr/local/bin/python"
 
 info "Check Python version"
@@ -48,62 +46,18 @@ $PYTHON_PATH /app/kinetiqo.py version
 info "Flight check"
 $PYTHON_PATH /app/kinetiqo.py flightcheck
 
-# shellcheck disable=SC2188
-> $CRONFILE
+info "Running pre-migration backup verification and database migrations..."
+$PYTHON_PATH /app/kinetiqo.py migrate
 
 # ---------------------------------------------------------------------------
-# Write ALL current environment variables to the crontab header BEFORE any
-# job entries. BusyBox crond (Alpine) does not inherit the Docker container
-# environment, so we snapshot it here. Any new variable added to the
-# container is picked up automatically — no manual list to maintain.
+# Background in-app DB-locked sync scheduler (replaces OS cron)
 # ---------------------------------------------------------------------------
-{
-  echo "SHELL=/bin/sh"
-  echo "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
-  echo ""
-  # Loop through every variable present at container startup.
-  # `printenv` outputs NAME=VALUE, one per line.
-  # We split on the first `=` only, then double-quote the value so that
-  # entries containing spaces are handled correctly by BusyBox crond.
-  printenv | while IFS= read -r line; do
-    var_name="${line%%=*}"
-    var_value="${line#*=}"
-    # Skip the shell's internal `_` variable (last-command path) — it changes
-    # with every command and has no meaning inside a cron job.
-    [[ "$var_name" == "_" ]] && continue
-    # Escape any embedded double-quotes so the crontab line stays valid.
-    var_value=$(printf '%s' "$var_value" | sed 's/"/\\"/g')
-    printf '%s="%s"\n' "$var_name" "$var_value"
-  done
-  echo ""
-} >> $CRONFILE
-
-# ---------------------------------------------------------------------------
-# Append cron job entries AFTER the environment variable block
-# ---------------------------------------------------------------------------
-if [[ "$FULL_SYNC" != "" ]]; then
-  echo "$FULL_SYNC $PYTHON_PATH /app/kinetiqo.py sync --full-sync >> /proc/1/fd/1 2>&1" >> $CRONFILE
-  info "Adding full sync to cron: $FULL_SYNC"
-  CRON_ADDED=1
+if [[ "${ENABLE_SCHEDULER:-1}" =~ ^(1|true|yes)$ ]]; then
+  info "Starting Kinetiqo in-app sync scheduler in background..."
+  $PYTHON_PATH /app/kinetiqo.py scheduler &
+  info "In-app sync scheduler started (PID $!)"
 else
-  warn "No full sync schedule set (FULL_SYNC is empty)"
-fi
-
-if [[ "$FAST_SYNC" != "" ]]; then
-  echo "$FAST_SYNC $PYTHON_PATH /app/kinetiqo.py sync --fast-sync >> /proc/1/fd/1 2>&1" >> $CRONFILE
-  info "Adding fast sync to cron: ${FAST_SYNC}"
-  CRON_ADDED=1
-else
-  warn "No fast sync schedule set (FAST_SYNC is empty)"
-fi
-
-if [[ $CRON_ADDED -eq 1 ]]; then
-  crontab $CRONFILE
-  # Start Debian cron daemon in foreground mode, backgrounded so exec "$@"
-  # can proceed. `-f` keeps it in the foreground (no double-fork) so the
-  # process is visible and its output goes to docker logs.
-  cron -f &
-  info "Cron daemon started (PID $!)"
+  debug "In-app sync scheduler disabled (ENABLE_SCHEDULER is 0)"
 fi
 
 # ---------------------------------------------------------------------------
@@ -118,6 +72,15 @@ if [[ "${ENABLE_MCP:-0}" =~ ^(1|true|yes)$ ]]; then
   info "Kinetiqo MCP server started (PID $!)"
 else
   debug "MCP server disabled (ENABLE_MCP is 0 or unset)"
+fi
+
+export GARMINTOKENS="${GARMINTOKENS:-/tmp/kinetiqo-garmintokens}"
+mkdir -p "$GARMINTOKENS"
+chmod 700 "$GARMINTOKENS"
+
+if [[ -z "${GARMIN_MCP_HTTP_TOKEN:-}" ]]; then
+  GARMIN_MCP_HTTP_TOKEN=$($PYTHON_PATH -c "import secrets; print(secrets.token_urlsafe(32))")
+  export GARMIN_MCP_HTTP_TOKEN
 fi
 
 if [[ "${1:-}" == "gunicorn" ]]; then

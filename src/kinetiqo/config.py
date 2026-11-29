@@ -21,6 +21,65 @@ UPDATE_STRAVA_AI_PREFIX = "✨ Kinetiqo AI:"
 VALID_DATABASE_TYPES = ("postgresql", "mysql", "firebird")
 
 
+def is_running_in_docker() -> bool:
+    """Return True when running inside a Docker or OCI container."""
+    env_override = (os.getenv("KINETIQO_IN_DOCKER") or "").strip().lower()
+    if env_override in ("1", "true", "yes"):
+        return True
+    if env_override in ("0", "false", "no"):
+        return False
+
+    if Path("/.dockerenv").exists() or Path("/run/.containerenv").exists():
+        return True
+
+    cgroup_path = Path("/proc/1/cgroup")
+    try:
+        if cgroup_path.exists():
+            content = cgroup_path.read_text(encoding="utf-8", errors="ignore").lower()
+            if any(marker in content for marker in ("docker", "containerd", "kubepods", "lxc")):
+                return True
+    except OSError:
+        pass
+    return False
+
+
+def get_local_data_root() -> Path:
+    """Resolve a writable local directory for runtime data when outside Docker."""
+    env_dir = (os.getenv("KINETIQO_DATA_DIR") or "").strip()
+    if env_dir:
+        return Path(env_dir).expanduser().resolve()
+
+    here = Path(__file__).resolve()
+    if len(here.parents) >= 3 and here.parents[1].name == "src":
+        repo_root = here.parents[2]
+        if repo_root.exists() and os.access(repo_root, os.W_OK):
+            return (repo_root / ".cache").resolve()
+
+    cwd = Path.cwd()
+    if os.access(cwd, os.W_OK):
+        return (cwd / ".cache").resolve()
+
+    return (Path.home() / ".kinetiqo").resolve()
+
+
+def get_default_migration_backup_dir() -> Path:
+    """Resolve the default migration backup directory for container or local runtime."""
+    if is_running_in_docker():
+        if Path("/data").exists() or os.access("/", os.W_OK):
+            return Path("/data/backups/migrations")
+        if Path("/app/data").exists() and os.access("/app/data", os.W_OK):
+            return Path("/app/data/backups/migrations")
+        return Path("/data/backups/migrations")
+    return get_local_data_root() / "backups" / "migrations"
+
+
+def get_default_garmintokens_dir() -> Path:
+    """Resolve the default ephemeral GARMINTOKENS directory for container or local runtime."""
+    if is_running_in_docker():
+        return Path("/tmp/kinetiqo-garmintokens")
+    return get_local_data_root() / "garmin_mcp_tokens"
+
+
 def resolve_database_type(env_val: str | None) -> str:
     """Resolves and validates the database type.
 
@@ -141,6 +200,10 @@ class Config:
     mcp_port: int = 8000
     mcp_host: str = "0.0.0.0"
     mcp_transport: str = "sse"
+    migration_backup_dir: str | None = field(default_factory=lambda: os.getenv("KINETIQO_MIGRATION_BACKUP_DIR"))
+    skip_backup: bool = False
+    skip_backup_check: bool = False
+    test_restore_backup: bool = False
 
     def __post_init__(self):
         """Post-initialization to coerce and validate environment values.
@@ -263,6 +326,10 @@ class Config:
             self.mcp_port = 8000
         self.mcp_host = os.getenv("MCP_HOST", "0.0.0.0")
         self.mcp_transport = os.getenv("MCP_TRANSPORT", "sse")
+        self.migration_backup_dir = os.getenv("KINETIQO_MIGRATION_BACKUP_DIR")
+        self.skip_backup = (os.getenv("KINETIQO_SKIP_BACKUP") or "").strip().lower() in ("1", "true", "yes")
+        self.skip_backup_check = (os.getenv("KINETIQO_SKIP_BACKUP_CHECK") or "").strip().lower() in ("1", "true", "yes")
+        self.test_restore_backup = (os.getenv("KINETIQO_TEST_RESTORE_BACKUP") or "").strip().lower() in ("1", "true", "yes")
 
     def get_athlete_timezone(self, db_timezone: str | None = None) -> str:
         """Resolves athlete timezone via the 3-tier resolution hierarchy:

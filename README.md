@@ -46,7 +46,9 @@ Every capability in Kinetiqo is documented in detail in the [`docs/`](docs/) dir
 | **In-App AI Chat** | [docs/AI.md](docs/AI.md) | Conversational endurance coach supporting 10 providers: Google Gemini, OpenRouter AI, Vercel AI Gateway, Kilo AI Gateway, Poe, Ollama, Mistral AI, Anthropic Claude, PayPerQ, and MagnetAPI. |
 | **Model Context Protocol** | [docs/MCP.md](docs/MCP.md) | FastMCP server exposing 32+ evidence-based tools to Antigravity, Claude Desktop, Cursor, and OpenClaw. |
 | **Database Architecture** | [docs/DATABASE.md](docs/DATABASE.md) | Multi-DB zero-ORM repository pattern, driver benchmarks, and production tuning for PG, MySQL, and Firebird. |
-| **Sync Engine** | [docs/sync.md](docs/sync.md) | 4-phase ETL pipeline, Fast vs. Full sync, normalized status tags, HTMX + SSE progress, and rate-limit safety. |
+| **Sync Engine** | [docs/sync.md](docs/sync.md) | Multi-provider ETL orchestration, Fast vs. Full sync, normalized status tags, HTMX + SSE progress, and DB-locked cron scheduling. |
+| **Garmin Sync** | [docs/sync-garmin.md](docs/sync-garmin.md) | Bidirectional Garmin Connect (SSO + MFA) & Personal API FIT ingestion, 1 Hz resampling, matching, conflict rules, and FIT backporting. |
+| **Strava Sync** | [docs/sync-strava.md](docs/sync-strava.md) | Strict one-way Strava → Kinetiqo ingestion, OAuth reconnect/scopes, rate-limit protection, KOMs, and external-ID deduplication. |
 | **CLI Reference** | [docs/cli.md](docs/cli.md) | Command-line interface reference for `web`, `sync`, `backfill-weather`, `mcp`, `benchmark`, `flightcheck`, `scan-trophies`, and `version`. |
 | **Usage & Deployment** | [docs/usage.md](docs/usage.md) | Production deployment guide for Docker, Docker Compose, native Python, and complete `.env` configuration. |
 
@@ -217,3 +219,7 @@ Map tiles and cartography are provided by:
 
 Historical activity weather data is provided by:
 - **Visual Crossing**: Powered by [Visual Crossing](https://www.visualcrossing.com/) Timeline Weather API. The free plan provides **1,000 free records per day** (resets daily at 00:00 UTC, no credit card required). Create your free API key at [visualcrossing.com/weather-api](https://www.visualcrossing.com/weather-api) and configure via `VISUAL_CROSSING_API_KEY`. See [docs/weather.md](docs/weather.md) for complete details.
+
+
+### Garmin & Multi-Provider Sync Support
+- **Bidirectional Garmin Sync & Optional Strava Read-Only Sync**: Connect Garmin Official Personal API and/or Garmin Connect (with MFA + AES-256-GCM DB token encryption) via `/sync-options`, match cross-provider workouts automatically, encode/validate binary `.fit` files in pure Python, run DB-locked scheduled syncs (`kinetiqo.py scheduler`), and route AI features between `garmin_mcp` and `kinetiqo_mcp`. Strava credentials are optional. See [docs/sync.md](docs/sync.md).

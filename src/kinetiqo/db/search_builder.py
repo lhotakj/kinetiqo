@@ -1,7 +1,8 @@
 """Parameterized keyset search query builder for activities across SQL backends.
 
 Provides dialect-aware SQL query construction, parameter extraction, and cursor
-handling for PostgreSQL, MySQL, and Firebird.
+handling for PostgreSQL, MySQL, and Firebird using internal ``activities.id``
+and ``activities.profile_id``.
 """
 
 from datetime import datetime, timezone
@@ -40,7 +41,9 @@ SORT_FIELD_MAP = {
 }
 
 COLUMNS = [
-    "activity_id", "name", "sport", "athlete_id", "distance", "moving_time", "elapsed_time",
+    "id", "profile_id", "garmin_activity_id", "strava_activity_id", "garmin_sync_state",
+    "name", "description", "sport", "commute", "visibility",
+    "distance", "moving_time", "elapsed_time",
     "total_elevation_gain", "start_date", "average_speed", "max_speed",
     "average_heartrate", "max_heartrate", "average_cadence", "average_watts",
     "max_watts", "weighted_average_watts", "device_watts", "calories",
@@ -49,7 +52,7 @@ COLUMNS = [
     "weather_temp_min", "weather_temp_max", "weather_temp_avg",
     "weather_condition", "weather_condition_icon",
     "weather_wind_deg", "weather_wind_speed", "weather_wind_gust_max",
-    "weather_precipitation"
+    "weather_precipitation",
 ]
 
 
@@ -59,15 +62,17 @@ def _quote(col: str, dialect: str) -> str:
 
 def build_search_activities_query(
     dialect: str,
-    athlete_id: Optional[int] = None,
+    profile_id: Optional[int] = None,
     filters: Optional[Dict[str, Any]] = None,
     limit: int = 50,
     cursor: Optional[str] = None,
+    *,
+    athlete_id: Optional[int] = None,
 ) -> Tuple[str, List[Any], str, int]:
     """Construct dialect-specific parameterized SQL query and arguments.
 
     :param dialect: 'postgresql', 'mysql', or 'firebird'.
-    :param athlete_id: Athlete ID filter.
+    :param profile_id: Internal Kinetiqo profile ID filter.
     :param filters: Search bounds, ranges, keyword, sport types, and sorting.
     :param limit: Page size (1 to 200).
     :param cursor: Keyset pagination cursor string.
@@ -78,6 +83,8 @@ def build_search_activities_query(
     fetch_limit = limit + 1
     ph = "?" if dialect == "firebird" else "%s"
 
+    effective_profile_id = profile_id if profile_id is not None else athlete_id
+
     sort_by = filters.get("sort_by", "date")
     sort_col = SORT_FIELD_MAP.get(sort_by, "start_date")
     sort_order = "ASC" if str(filters.get("sort_order", "desc")).lower() == "asc" else "DESC"
@@ -86,9 +93,9 @@ def build_search_activities_query(
     where_clauses: List[str] = []
     params: List[Any] = []
 
-    if athlete_id:
-        where_clauses.append(f"{_quote('athlete_id', dialect)} = {ph}")
-        params.append(athlete_id)
+    if effective_profile_id:
+        where_clauses.append(f"{_quote('profile_id', dialect)} = {ph}")
+        params.append(int(effective_profile_id))
 
     sport_types = filters.get("sport_types")
     if sport_types:
@@ -230,7 +237,7 @@ def build_search_activities_query(
             where_clauses.append(f"({w_cond} ILIKE %s OR {w_precip} ILIKE %s)")
         elif dialect == "mysql":
             where_clauses.append(f"({w_cond} LIKE %s OR {w_precip} LIKE %s)")
-        else:  # firebird
+        else:
             where_clauses.append(f"(LOWER({w_cond}) LIKE LOWER(?) OR LOWER({w_precip}) LIKE LOWER(?))")
         params.extend([f"%{cond}%", f"%{cond}%"])
 
@@ -280,41 +287,57 @@ def build_search_activities_query(
     keyword = filters.get("keyword") or filters.get("query")
     if keyword:
         name_col = _quote("name", dialect)
-        id_col = _quote("activity_id", dialect)
+        id_col = _quote("id", dialect)
+        garmin_col = _quote("garmin_activity_id", dialect)
+        strava_col = _quote("strava_activity_id", dialect)
         w_cond = _quote("weather_condition", dialect)
         w_precip = _quote("weather_precipitation", dialect)
         if dialect == "postgresql":
-            where_clauses.append(f"({name_col} ILIKE %s OR CAST({id_col} AS TEXT) LIKE %s OR {w_cond} ILIKE %s OR {w_precip} ILIKE %s)")
+            where_clauses.append(
+                f"({name_col} ILIKE %s OR CAST({id_col} AS TEXT) LIKE %s "
+                f"OR {garmin_col} LIKE %s OR CAST({strava_col} AS TEXT) LIKE %s "
+                f"OR {w_cond} ILIKE %s OR {w_precip} ILIKE %s)"
+            )
         elif dialect == "mysql":
-            where_clauses.append(f"({name_col} LIKE %s OR CAST({id_col} AS CHAR) LIKE %s OR {w_cond} LIKE %s OR {w_precip} LIKE %s)")
-        else:  # firebird
-            where_clauses.append(f"(LOWER({name_col}) LIKE LOWER(?) OR CAST({id_col} AS VARCHAR(20)) LIKE ? OR LOWER({w_cond}) LIKE LOWER(?) OR LOWER({w_precip}) LIKE LOWER(?))")
-        params.extend([f"%{keyword}%", f"%{keyword}%", f"%{keyword}%", f"%{keyword}%"])
+            where_clauses.append(
+                f"({name_col} LIKE %s OR CAST({id_col} AS CHAR) LIKE %s "
+                f"OR {garmin_col} LIKE %s OR CAST({strava_col} AS CHAR) LIKE %s "
+                f"OR {w_cond} LIKE %s OR {w_precip} LIKE %s)"
+            )
+        else:
+            where_clauses.append(
+                f"(LOWER({name_col}) LIKE LOWER(?) OR CAST({id_col} AS VARCHAR(20)) LIKE ? "
+                f"OR {garmin_col} LIKE ? OR CAST({strava_col} AS VARCHAR(20)) LIKE ? "
+                f"OR LOWER({w_cond}) LIKE LOWER(?) OR LOWER({w_precip}) LIKE LOWER(?))"
+            )
+        params.extend([f"%{keyword}%"] * 6)
 
     if cursor:
         decoded = decode_cursor(cursor)
         if decoded:
             c_val, c_date, c_id = decoded
             q_sd = _quote("start_date", dialect)
-            q_id = _quote("activity_id", dialect)
+            q_id = _quote("id", dialect)
             q_sc = _quote(sort_col, dialect)
             if sort_col == "start_date":
                 where_clauses.append(f"({q_sd} {op} {ph} OR ({q_sd} = {ph} AND {q_id} {op} {ph}))")
                 params.extend([c_date, c_date, c_id])
             else:
-                where_clauses.append(f"({q_sc} {op} {ph} OR ({q_sc} = {ph} AND ({q_sd} {op} {ph} OR ({q_sd} = {ph} AND {q_id} {op} {ph}))))")
+                where_clauses.append(
+                    f"({q_sc} {op} {ph} OR ({q_sc} = {ph} AND ({q_sd} {op} {ph} OR ({q_sd} = {ph} AND {q_id} {op} {ph}))))"
+                )
                 params.extend([c_val, c_val, c_date, c_date, c_id])
 
     where_sql = f"WHERE {' AND '.join(where_clauses)}" if where_clauses else ""
     q_sd = _quote("start_date", dialect)
-    q_id = _quote("activity_id", dialect)
+    q_id = _quote("id", dialect)
     q_sc = _quote(sort_col, dialect)
 
     if sort_col == "start_date":
         order_sql = f"ORDER BY {q_sd} {sort_order}, {q_id} {sort_order}"
     elif dialect == "mysql":
         order_sql = f"ORDER BY ({q_sc} IS NULL), {q_sc} {sort_order}, {q_sd} {sort_order}, {q_id} {sort_order}"
-    else:  # postgresql and firebird both support NULLS LAST
+    else:
         order_sql = f"ORDER BY {q_sc} {sort_order} NULLS LAST, {q_sd} {sort_order}, {q_id} {sort_order}"
 
     quoted_columns = [_quote(col, dialect) for col in COLUMNS]
@@ -351,11 +374,16 @@ def process_search_rows(
     processed = []
     for r in rows:
         act = dict(r)
+        if "id" not in act and "activity_id" in act:
+            act["id"] = act["activity_id"]
         if isinstance(act.get("start_date"), datetime):
             dt = act["start_date"]
             if dt.tzinfo is None:
                 dt = dt.replace(tzinfo=timezone.utc)
             act["start_date"] = dt.isoformat()
+        desc = act.get("description")
+        if hasattr(desc, "read"):
+            act["description"] = desc.read()
         if act.get("trophies") and isinstance(act["trophies"], str):
             try:
                 act["trophies"] = json.loads(act["trophies"])
@@ -367,7 +395,8 @@ def process_search_rows(
     if has_more:
         activities = processed[:limit]
         last = activities[-1]
-        next_cursor = encode_cursor(last.get(sort_col), last["start_date"], last["activity_id"])
+        cursor_id = int(last.get("id") or last.get("activity_id"))
+        next_cursor = encode_cursor(last.get(sort_col), last["start_date"], cursor_id)
     else:
         activities = processed
         next_cursor = None

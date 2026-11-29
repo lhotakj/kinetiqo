@@ -610,9 +610,9 @@ class DescriptionContext:
             self._goals_by_type = {}
             try:
                 profile = self.repo.get_profile()
-                athlete_id = profile.get("athlete_id") if profile else None
-                if athlete_id:
-                    for row in self.repo.get_goals(athlete_id):
+                profile_id = (profile.get("id") or profile.get("profile_id") or profile.get("athlete_id")) if profile else None
+                if profile_id:
+                    for row in self.repo.get_goals(profile_id):
                         self._goals_by_type[int(row["activity_type_id"])] = row
             except Exception as e:
                 logger.warning(f"UPDATE_STRAVA: failed to load activity goals: {e}")

@@ -23,8 +23,8 @@ class TestSearchBuilder(unittest.TestCase):
         query, params, sort_col, fetch_limit = build_search_activities_query("postgresql", athlete_id=123)
         self.assertEqual(sort_col, "start_date")
         self.assertEqual(fetch_limit, 51)
-        self.assertIn("athlete_id = %s", query)
-        self.assertIn("ORDER BY start_date DESC, activity_id DESC", query)
+        self.assertIn("profile_id = %s", query)
+        self.assertIn("ORDER BY start_date DESC, id DESC", query)
         self.assertIn("LIMIT %s", query)
         self.assertEqual(params, [123, 51])
 
@@ -48,7 +48,7 @@ class TestSearchBuilder(unittest.TestCase):
         self.assertEqual(sort_col, "start_date")
         self.assertEqual(fetch_limit, 21)
         self.assertIn('SELECT FIRST 21', query)
-        self.assertIn('"athlete_id" = ?', query)
+        self.assertIn('"profile_id" = ?', query)
         self.assertIn('"sport" IN (?, ?)', query)
         self.assertIn('LOWER("name") LIKE LOWER(?)', query)
         self.assertNotIn("%s", query)
@@ -60,7 +60,7 @@ class TestSearchBuilder(unittest.TestCase):
             filters={"sort_by": "watts", "sort_order": "desc"},
             cursor=cursor,
         )
-        self.assertIn("(average_watts < %s OR (average_watts = %s AND (start_date < %s OR (start_date = %s AND activity_id < %s))))", query)
+        self.assertIn("(average_watts < %s OR (average_watts = %s AND (start_date < %s OR (start_date = %s AND id < %s))))", query)
         self.assertEqual(params[:-1], [250.0, 250.0, "2026-05-01T10:00:00", "2026-05-01T10:00:00", 9999])
         self.assertEqual(params[-1], 51)
 

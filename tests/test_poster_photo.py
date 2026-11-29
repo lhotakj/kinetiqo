@@ -53,10 +53,15 @@ class TestPosterPhoto(unittest.TestCase):
         self.assertEqual(resp.mimetype, 'image/png')
         self.assertEqual(resp.data, png_bytes)
 
+    @patch('kinetiqo.web.app.get_db')
     @patch('kinetiqo.web.app._fetch_strava_activity_photo')
     @patch('kinetiqo.web.app._download_and_convert_to_png')
-    def test_poster_photo_get_from_strava(self, mock_download, mock_fetch):
+    def test_poster_photo_get_from_strava(self, mock_download, mock_fetch, mock_get_db):
         """GET /api/poster/photo/<activity_id> fetches from Strava when not cached."""
+        mock_get_db.return_value.get_activity_detail.return_value = {
+            'id': self.test_activity_id,
+            'strava_activity_id': 123456,
+        }
         mock_fetch.return_value = 'https://strava.com/photos/123.jpg'
         img = Image.new('RGB', (10, 10), color='blue')
         buf = io.BytesIO()

@@ -121,22 +121,48 @@ class DatabaseRepository(ABC):
 
     @abstractmethod
     def get_synced_activity_ids(self) -> Set[str]:
-        """Get all activity IDs already in the database."""
+        """Get all internal activity IDs already in the database."""
         pass
 
     @abstractmethod
     def get_synced_activity_ids_since(self, after_epoch: int) -> Set[str]:
-        """Get activity IDs whose start_date is at or after *after_epoch*.
-
-        Used by time-scoped syncs (fast sync, period-limited full sync) to
-        determine which database activities fall inside the fetched window so
-        that deletions are only applied to that window — not to older
-        activities that were never re-fetched from Strava.
+        """Get internal activity IDs whose start_date is at or after *after_epoch*.
 
         :param after_epoch: Unix epoch timestamp (seconds).
-        :return: Set of activity ID strings with ``start_date >= after_epoch``.
+        :return: Set of internal activity ID strings with ``start_date >= after_epoch``.
         """
         pass
+
+    def get_synced_strava_id_map(self, after_epoch: Optional[int] = None) -> Dict[str, str]:
+        """Map ``str(strava_activity_id) -> str(id)`` for synced Strava activities.
+
+        When *after_epoch* is given, restricts rows to ``start_date >= after_epoch``.
+        Only rows with ``strava_activity_id IS NOT NULL`` are returned so Garmin-only
+        activities are never treated as Strava activities.
+        """
+        self._ensure_connected()
+        ph = "?" if self.db_type == "firebird" else "%s"
+        id_col = self._weather_ident("id")
+        strava_col = self._weather_ident("strava_activity_id")
+        start_col = self._weather_ident("start_date")
+        table = self._weather_ident("activities")
+
+        sql = f"SELECT {id_col}, {strava_col} FROM {table} WHERE {strava_col} IS NOT NULL"
+        params: tuple[Any, ...] = ()
+        if after_epoch is not None:
+            dt = datetime.fromtimestamp(after_epoch, tz=timezone.utc)
+            if self.db_type in ("firebird", "mysql"):
+                dt = dt.replace(tzinfo=None)
+            sql += f" AND {start_col} >= {ph}"
+            params = (dt,)
+
+        with self.conn.cursor() as cur:
+            cur.execute(sql, params)
+            return {
+                str(row[1]): str(row[0])
+                for row in cur.fetchall()
+                if row and row[0] is not None and row[1] is not None
+            }
 
     @abstractmethod
     def get_activities(self, limit: int = 50) -> List[Dict[str, Any]]:
@@ -215,7 +241,7 @@ class DatabaseRepository(ABC):
         pass
 
     @abstractmethod
-    def write_activity_streams(self, activity: dict, streams: dict):
+    def write_activity_streams(self, activity: dict, streams: dict, internal_activity_id: Optional[int] = None):
         """Write activity streams to the database."""
         pass
 
@@ -401,48 +427,41 @@ class DatabaseRepository(ABC):
     def get_profile(self) -> Optional[Dict[str, Any]]:
         """Return the first athlete profile row, or ``None`` if the table is empty.
 
-        :return: Dict with ``athlete_id``, ``first_name``, ``last_name``, ``weight``,
-            the six ``UPDATE_STRAVA_FIELDS`` keys (the raw per activity-type/scope
-            description templates synced from their environment variables — see
-            docs/UPDATE_STRAVA.md), and ``refresh_token`` (the current Strava OAuth2
-            refresh token; see :mod:`kinetiqo.profile_sync`). Callers that expose
-            this dict over an API **must** strip ``refresh_token`` before returning
-            it to the client.
+        :return: Dict with ``id``, ``strava_athlete_id``, ``garmin_user_id``,
+            ``first_name``, ``last_name``, ``weight``, ``ftp``,
+            the six ``UPDATE_STRAVA_FIELDS`` keys, ``refresh_token``,
+            ``gps_simplification``, ``strava_agents_config``, ``enable_weather_data``,
+            ``sync_settings_json``, ``strava_sync_acknowledged_version``, and
+            ``strava_sync_acknowledged_at``. Callers that expose this dict over
+            an API **must** strip ``refresh_token`` before returning it.
         """
         pass
 
     @abstractmethod
-    def upsert_profile(self, athlete_id: int, first_name: str, last_name: str, weight: float,
-                       update_strava_cycling_indoor: str = "", update_strava_cycling_outdoor: str = "",
-                       update_strava_running_indoor: str = "", update_strava_running_outdoor: str = "",
-                       update_strava_walking: str = "", update_strava_swimming: str = "",
-                       refresh_token: str = "", ftp: Optional[float] = None,
-                       gps_simplification: Optional[int] = None,
-                       strava_agents_config: Optional[str] = None) -> None:
-        """Insert or update the athlete profile row.
-
-        :param athlete_id: Strava athlete ID (primary key).
-        :param first_name: Athlete first name.
-        :param last_name: Athlete last name.
-        :param weight: Athlete body weight in kilograms.
-        :param update_strava_cycling_indoor: Raw UPDATE_STRAVA_CYCLING_INDOOR template.
-        :param update_strava_cycling_outdoor: Raw UPDATE_STRAVA_CYCLING_OUTDOOR template.
-        :param update_strava_running_indoor: Raw UPDATE_STRAVA_RUNNING_INDOOR template.
-        :param update_strava_running_outdoor: Raw UPDATE_STRAVA_RUNNING_OUTDOOR template.
-        :param update_strava_walking: Raw UPDATE_STRAVA_WALKING template.
-        :param update_strava_swimming: Raw UPDATE_STRAVA_SWIMMING template.
-        :param refresh_token: The current Strava OAuth2 refresh token. Strava
-            rotates and invalidates the previous refresh token on every token
-            exchange, so this is the durable, authoritative copy — see
-            :mod:`kinetiqo.profile_sync`.
-
-        All six ``update_strava_*`` values and ``refresh_token`` are only
-        changed when the caller intends to change them. Callers that don't
-        want to change one of these fields should pass through its current
-        value (e.g. from a prior ``get_profile()`` call) rather than omitting
-        it, since omitting it would overwrite the stored value with an empty
-        string.
-        """
+    def upsert_profile(
+        self,
+        profile_id: Optional[int] = None,
+        first_name: str = "",
+        last_name: str = "",
+        weight: float = 0.0,
+        update_strava_cycling_indoor: str = "",
+        update_strava_cycling_outdoor: str = "",
+        update_strava_running_indoor: str = "",
+        update_strava_running_outdoor: str = "",
+        update_strava_walking: str = "",
+        update_strava_swimming: str = "",
+        refresh_token: str = "",
+        ftp: Optional[float] = None,
+        gps_simplification: Optional[int] = None,
+        strava_agents_config: Optional[str] = None,
+        enable_weather_data: Optional[bool] = None,
+        strava_athlete_id: Optional[int] = None,
+        garmin_user_id: Optional[str] = None,
+        sync_settings_json: Optional[str] = None,
+        strava_sync_acknowledged_version: Optional[str] = None,
+        strava_sync_acknowledged_at: Optional[datetime] = None,
+    ) -> int:
+        """Insert or update the athlete profile row and return ``profile.id``."""
         pass
 
     # ------------------------------------------------------------------
@@ -450,8 +469,8 @@ class DatabaseRepository(ABC):
     # ------------------------------------------------------------------
 
     @abstractmethod
-    def get_goals(self, athlete_id: int) -> List[Dict[str, Any]]:
-        """Return all goal rows for *athlete_id*, ordered by activity_type_id.
+    def get_goals(self, profile_id: int) -> List[Dict[str, Any]]:
+        """Return all goal rows for *profile_id*, ordered by activity_type_id.
 
         Each dict has the keys:
           activity_type_id, weekly_distance_goal, monthly_distance_goal,
@@ -465,7 +484,7 @@ class DatabaseRepository(ABC):
     @abstractmethod
     def upsert_goal(
         self,
-        athlete_id: int,
+        profile_id: int,
         activity_type_id: int,
         weekly_distance_goal: Optional[float],
         monthly_distance_goal: Optional[float],
@@ -474,7 +493,7 @@ class DatabaseRepository(ABC):
         monthly_elevation_goal: Optional[float],
         yearly_elevation_goal: Optional[float],
     ) -> None:
-        """Insert or update a single activity-type goal row for *athlete_id*.
+        """Insert or update a single activity-type goal row for *profile_id*.
 
         Pass ``None`` for any goal that should be cleared / left unset.
         """
@@ -499,7 +518,7 @@ class DatabaseRepository(ABC):
     @abstractmethod
     def search_activities(
         self,
-        athlete_id: Optional[int] = None,
+        profile_id: Optional[int] = None,
         filters: Optional[Dict[str, Any]] = None,
         limit: int = 50,
         cursor: Optional[str] = None,
@@ -1194,3 +1213,966 @@ class DatabaseRepository(ABC):
             released = cur.rowcount == 1
         self.conn.commit()
         return released
+
+    # ------------------------------------------------------------------
+    # Named locks (scheduler / migration)
+    # ------------------------------------------------------------------
+
+    def acquire_named_lock(
+        self,
+        lock_key: str,
+        owner_token: str,
+        job_id: str | None = None,
+        now_utc: datetime | None = None,
+        expires_at: datetime | None = None,
+        *,
+        lease_seconds: int = 3600,
+    ) -> bool:
+        """Acquire a lease on a named row in ``sync_execution_lock``."""
+        self._ensure_connected()
+        now_utc = now_utc or datetime.now(timezone.utc)
+        expires_at = expires_at or (now_utc + timedelta(seconds=max(1, int(lease_seconds))))
+        ph = "?" if self.db_type == "firebird" else "%s"
+        table = self._weather_ident("sync_execution_lock")
+        now = now_utc.replace(tzinfo=None) if self.db_type in ("firebird", "mysql") else now_utc
+        expiry = expires_at.replace(tzinfo=None) if self.db_type in ("firebird", "mysql") else expires_at
+        k_col = self._weather_ident("lock_key")
+        try:
+            with self.conn.cursor() as cur:
+                if self.db_type == "firebird":
+                    cur.execute(f"UPDATE OR INSERT INTO {table} ({k_col}) VALUES (?) MATCHING ({k_col})", (lock_key,))
+                elif self.db_type == "mysql":
+                    cur.execute(
+                        f"INSERT INTO {table} ({k_col}) VALUES (%s) ON DUPLICATE KEY UPDATE {k_col}={k_col}",
+                        (lock_key,),
+                    )
+                else:
+                    cur.execute(
+                        f"INSERT INTO {table} ({k_col}) VALUES (%s) ON CONFLICT ({k_col}) DO NOTHING",
+                        (lock_key,),
+                    )
+                cur.execute(
+                    f"UPDATE {table} SET {self._weather_ident('owner_token')} = {ph}, "
+                    f"{self._weather_ident('job_id')} = {ph}, "
+                    f"{self._weather_ident('lease_expires_at')} = {ph} "
+                    f"WHERE {k_col} = {ph} "
+                    f"AND ({self._weather_ident('lease_expires_at')} IS NULL OR "
+                    f"{self._weather_ident('lease_expires_at')} < {ph})",
+                    (owner_token, job_id, expiry, lock_key, now),
+                )
+                acquired = cur.rowcount == 1
+            self.conn.commit()
+            return acquired
+        except Exception:
+            self.conn.rollback()
+            raise
+
+    def release_named_lock(self, lock_key: str, owner_token: str) -> bool:
+        """Release a named lease in ``sync_execution_lock``."""
+        self._ensure_connected()
+        ph = "?" if self.db_type == "firebird" else "%s"
+        table = self._weather_ident("sync_execution_lock")
+        with self.conn.cursor() as cur:
+            cur.execute(
+                f"UPDATE {table} SET {self._weather_ident('owner_token')} = NULL, "
+                f"{self._weather_ident('job_id')} = NULL, {self._weather_ident('lease_expires_at')} = NULL "
+                f"WHERE {self._weather_ident('lock_key')} = {ph} "
+                f"AND {self._weather_ident('owner_token')} = {ph}",
+                (lock_key, owner_token),
+            )
+            released = cur.rowcount == 1
+        self.conn.commit()
+        return released
+
+    # ------------------------------------------------------------------
+    # Sync settings, provider accounts, associations & match review
+    # ------------------------------------------------------------------
+
+    def get_sync_settings(
+        self,
+        profile_id: int | None = None,
+        *,
+        strava_enabled_fallback: bool | None = None,
+    ):
+        """Load and validate ``SyncSettings`` for *profile_id* (or active profile)."""
+        from kinetiqo.sync_settings import parse_sync_settings
+
+        profile = self.get_profile() or {}
+        if profile_id is not None and profile.get("id") not in (None, profile_id):
+            # Look up explicit profile row
+            self._ensure_connected()
+            ph = "?" if self.db_type == "firebird" else "%s"
+            with self.conn.cursor() as cur:
+                cur.execute(
+                    f"SELECT {self._weather_ident('sync_settings_json')}, "
+                    f"{self._weather_ident('strava_athlete_id')} "
+                    f"FROM {self._weather_ident('profile')} WHERE {self._weather_ident('id')} = {ph}",
+                    (int(profile_id),),
+                )
+                row = cur.fetchone()
+            raw = row[0] if row else None
+            if hasattr(raw, "read"):
+                raw = raw.read()
+            has_strava = (
+                bool(strava_enabled_fallback)
+                if strava_enabled_fallback is not None
+                else bool(row and row[1] is not None)
+            )
+            return parse_sync_settings(raw, strava_enabled_fallback=has_strava)
+
+        raw = profile.get("sync_settings_json")
+        if hasattr(raw, "read"):
+            raw = raw.read()
+        has_strava = (
+            bool(strava_enabled_fallback)
+            if strava_enabled_fallback is not None
+            else bool(profile.get("strava_athlete_id") or profile.get("refresh_token"))
+        )
+        return parse_sync_settings(raw, strava_enabled_fallback=has_strava)
+
+    def save_sync_settings(self, profile_id: int, settings: Any) -> None:
+        """Persist validated ``SyncSettings`` to ``profile.sync_settings_json``."""
+        from kinetiqo.sync_settings import parse_sync_settings, serialize_sync_settings
+
+        validated = parse_sync_settings(settings)
+        payload = serialize_sync_settings(validated)
+        self._ensure_connected()
+        ph = "?" if self.db_type == "firebird" else "%s"
+        with self.conn.cursor() as cur:
+            cur.execute(
+                f"UPDATE {self._weather_ident('profile')} "
+                f"SET {self._weather_ident('sync_settings_json')} = {ph} "
+                f"WHERE {self._weather_ident('id')} = {ph}",
+                (payload, int(profile_id)),
+            )
+        self.conn.commit()
+
+    def record_strava_sync_acknowledgement(
+        self, profile_id: int, policy_version: str, acknowledged_at: datetime | None = None
+    ) -> None:
+        """Record the user's Strava API policy-risk acknowledgement."""
+        self._ensure_connected()
+        ph = "?" if self.db_type == "firebird" else "%s"
+        ts = acknowledged_at or datetime.now(timezone.utc)
+        if self.db_type in ("firebird", "mysql"):
+            ts = ts.replace(tzinfo=None)
+        with self.conn.cursor() as cur:
+            cur.execute(
+                f"UPDATE {self._weather_ident('profile')} SET "
+                f"{self._weather_ident('strava_sync_acknowledged_version')} = {ph}, "
+                f"{self._weather_ident('strava_sync_acknowledged_at')} = {ph} "
+                f"WHERE {self._weather_ident('id')} = {ph}",
+                (policy_version, ts, int(profile_id)),
+            )
+        self.conn.commit()
+
+    def get_active_provider_account(self, profile_id: int, provider: str) -> Optional[Dict[str, Any]]:
+        """Return the active ``provider_accounts`` row for *(profile_id, provider)*."""
+        self._ensure_connected()
+        ph = "?" if self.db_type == "firebird" else "%s"
+        true_val = 1 if self.db_type == "firebird" else True
+        cols = (
+            "id", "profile_id", "provider", "external_account_id", "display_name",
+            "status", "is_active", "personal_api_key_enc", "personal_api_region",
+            "username_enc", "password_enc", "oauth_tokens_enc", "checkpoint_json",
+            "last_sync_at", "last_full_reconciliation_at", "next_incremental_at",
+            "next_full_reconciliation_at", "last_error", "created_at", "updated_at", "archived_at",
+        )
+        col_sql = ", ".join(self._weather_ident(c) for c in cols)
+        table = self._weather_ident("provider_accounts")
+        with self.conn.cursor() as cur:
+            cur.execute(
+                f"SELECT {col_sql} FROM {table} "
+                f"WHERE {self._weather_ident('profile_id')} = {ph} "
+                f"AND {self._weather_ident('provider')} = {ph} "
+                f"AND {self._weather_ident('is_active')} = {ph} "
+                f"ORDER BY {self._weather_ident('id')} DESC",
+                (int(profile_id), provider, true_val),
+            )
+            row = self._weather_row_dict(cur, cur.fetchone())
+        if not row:
+            return None
+        for blob_col in (
+            "personal_api_key_enc", "username_enc", "password_enc",
+            "oauth_tokens_enc", "checkpoint_json",
+        ):
+            v = row.get(blob_col)
+            if hasattr(v, "read"):
+                row[blob_col] = v.read()
+        row["is_active"] = bool(row.get("is_active"))
+        region = str(row.get("personal_api_region") or "com").strip().lower()
+        row.setdefault("domain", "garmin.cn" if region == "cn" else "garmin.com")
+        row.setdefault("external_user_id", row.get("external_account_id"))
+        row.setdefault(
+            "auth_mode",
+            "official_personal_api"
+            if (row.get("personal_api_key_enc") and not row.get("oauth_tokens_enc"))
+            else "unofficial_connect",
+        )
+        return row
+
+    def list_provider_accounts(self, profile_id: int, provider: str | None = None) -> List[Dict[str, Any]]:
+        """List active and archived provider accounts for *profile_id*."""
+        self._ensure_connected()
+        ph = "?" if self.db_type == "firebird" else "%s"
+        cols = (
+            "id", "profile_id", "provider", "external_account_id", "display_name",
+            "status", "is_active", "personal_api_region", "checkpoint_json",
+            "last_sync_at", "last_full_reconciliation_at", "next_incremental_at",
+            "next_full_reconciliation_at", "last_error", "created_at", "updated_at", "archived_at",
+        )
+        col_sql = ", ".join(self._weather_ident(c) for c in cols)
+        table = self._weather_ident("provider_accounts")
+        sql = f"SELECT {col_sql} FROM {table} WHERE {self._weather_ident('profile_id')} = {ph}"
+        params: list[Any] = [int(profile_id)]
+        if provider:
+            sql += f" AND {self._weather_ident('provider')} = {ph}"
+            params.append(provider)
+        sql += f" ORDER BY {self._weather_ident('is_active')} DESC, {self._weather_ident('id')} DESC"
+        with self.conn.cursor() as cur:
+            cur.execute(sql, tuple(params))
+            rows = [self._weather_row_dict(cur, r) for r in cur.fetchall()]
+        for row in rows:
+            if hasattr(row.get("checkpoint_json"), "read"):
+                row["checkpoint_json"] = row["checkpoint_json"].read()
+            row["is_active"] = bool(row.get("is_active"))
+        return rows
+
+    def upsert_provider_account(
+        self,
+        profile_id: int,
+        provider: str,
+        *,
+        external_account_id: str | None = None,
+        external_user_id: str | None = None,
+        display_name: str | None = None,
+        status: str = "active",
+        auth_mode: str | None = None,
+        domain: str | None = None,
+        personal_api_key_enc: str | None = None,
+        personal_api_region: str | None = None,
+        username_enc: str | None = None,
+        password_enc: str | None = None,
+        oauth_tokens_enc: str | None = None,
+        credentials_enc: str | None = None,
+        last_error: str | None = None,
+        archive_previous: bool = False,
+    ) -> int:
+        """Create or update the active provider account for *(profile_id, provider)*."""
+        if external_account_id is None and external_user_id is not None:
+            external_account_id = str(external_user_id)
+        if personal_api_region is None and domain:
+            personal_api_region = "cn" if str(domain).strip().lower() in ("cn", "garmin.cn") else "com"
+        if password_enc is None and credentials_enc is not None:
+            password_enc = credentials_enc
+        self._ensure_connected()
+        ph = "?" if self.db_type == "firebird" else "%s"
+        now = datetime.now(timezone.utc)
+        db_now = now.replace(tzinfo=None) if self.db_type in ("firebird", "mysql") else now
+        true_val = 1 if self.db_type == "firebird" else True
+        false_val = 0 if self.db_type == "firebird" else False
+        table = self._weather_ident("provider_accounts")
+
+        existing = self.get_active_provider_account(profile_id, provider)
+        if existing and archive_previous and external_account_id and existing.get("external_account_id") and str(existing["external_account_id"]) != str(external_account_id):
+            self.archive_provider_account(profile_id, int(existing["id"]))
+            existing = None
+
+        if existing:
+            acc_id = int(existing["id"])
+            updates: dict[str, Any] = {
+                "status": status,
+                "is_active": true_val,
+                "updated_at": db_now,
+                "last_error": last_error,
+            }
+            if external_account_id is not None:
+                updates["external_account_id"] = external_account_id
+            if display_name is not None:
+                updates["display_name"] = display_name
+            if personal_api_key_enc is not None:
+                updates["personal_api_key_enc"] = personal_api_key_enc
+            if personal_api_region is not None:
+                updates["personal_api_region"] = personal_api_region
+            if username_enc is not None:
+                updates["username_enc"] = username_enc
+            if password_enc is not None:
+                updates["password_enc"] = password_enc
+            if oauth_tokens_enc is not None:
+                updates["oauth_tokens_enc"] = oauth_tokens_enc
+
+            assigns = ", ".join(f"{self._weather_ident(k)} = {ph}" for k in updates)
+            with self.conn.cursor() as cur:
+                cur.execute(
+                    f"UPDATE {table} SET {assigns} WHERE {self._weather_ident('id')} = {ph}",
+                    (*updates.values(), acc_id),
+                )
+            self.conn.commit()
+            return acc_id
+
+        cols = (
+            "profile_id", "provider", "external_account_id", "display_name",
+            "status", "is_active", "personal_api_key_enc", "personal_api_region",
+            "username_enc", "password_enc", "oauth_tokens_enc", "checkpoint_json",
+            "last_error", "created_at", "updated_at",
+        )
+        vals = (
+            int(profile_id), provider, external_account_id, display_name,
+            status, true_val, personal_api_key_enc, personal_api_region or "com",
+            username_enc, password_enc, oauth_tokens_enc, "{}",
+            last_error, db_now, db_now,
+        )
+        col_sql = ", ".join(self._weather_ident(c) for c in cols)
+        ph_sql = ", ".join([ph] * len(cols))
+        with self.conn.cursor() as cur:
+            if self.db_type == "postgresql":
+                cur.execute(
+                    f"INSERT INTO {table} ({col_sql}) VALUES ({ph_sql}) RETURNING id",
+                    vals,
+                )
+                acc_id = int(cur.fetchone()[0])
+            elif self.db_type == "firebird":
+                cur.execute(
+                    f'INSERT INTO {table} ({col_sql}) VALUES ({ph_sql}) RETURNING "id"',
+                    vals,
+                )
+                acc_id = int(cur.fetchone()[0])
+            else:
+                cur.execute(f"INSERT INTO {table} ({col_sql}) VALUES ({ph_sql})", vals)
+                acc_id = int(cur.lastrowid)
+        self.conn.commit()
+        return acc_id
+
+    def archive_provider_account(self, profile_id: int, account_id: int) -> None:
+        """Archive an active provider account on account switch, clearing credentials but keeping history."""
+        self._ensure_connected()
+        ph = "?" if self.db_type == "firebird" else "%s"
+        now = datetime.now(timezone.utc)
+        db_now = now.replace(tzinfo=None) if self.db_type in ("firebird", "mysql") else now
+        false_val = 0 if self.db_type == "firebird" else False
+        table = self._weather_ident("provider_accounts")
+        with self.conn.cursor() as cur:
+            cur.execute(
+                f"UPDATE {table} SET "
+                f"{self._weather_ident('is_active')} = {ph}, "
+                f"{self._weather_ident('status')} = {ph}, "
+                f"{self._weather_ident('archived_at')} = {ph}, "
+                f"{self._weather_ident('updated_at')} = {ph}, "
+                f"{self._weather_ident('personal_api_key_enc')} = NULL, "
+                f"{self._weather_ident('username_enc')} = NULL, "
+                f"{self._weather_ident('password_enc')} = NULL, "
+                f"{self._weather_ident('oauth_tokens_enc')} = NULL "
+                f"WHERE {self._weather_ident('id')} = {ph} AND {self._weather_ident('profile_id')} = {ph}",
+                (false_val, "archived", db_now, db_now, int(account_id), int(profile_id)),
+            )
+        self.conn.commit()
+
+    def disconnect_provider_account(self, profile_id: int, provider: str, mode: str = "all") -> None:
+        """Remove stored credentials for *provider* while keeping all activities and associations."""
+        self._ensure_connected()
+        ph = "?" if self.db_type == "firebird" else "%s"
+        now = datetime.now(timezone.utc)
+        db_now = now.replace(tzinfo=None) if self.db_type in ("firebird", "mysql") else now
+        true_val = 1 if self.db_type == "firebird" else True
+        false_val = 0 if self.db_type == "firebird" else False
+        table = self._weather_ident("provider_accounts")
+        existing = self.get_active_provider_account(profile_id, provider)
+        if not existing:
+            return
+        with self.conn.cursor() as cur:
+            if mode == "personal_api":
+                cur.execute(
+                    f"UPDATE {table} SET {self._weather_ident('personal_api_key_enc')} = NULL, "
+                    f"{self._weather_ident('updated_at')} = {ph} "
+                    f"WHERE {self._weather_ident('id')} = {ph}",
+                    (db_now, int(existing["id"])),
+                )
+            elif mode == "unofficial_connect":
+                cur.execute(
+                    f"UPDATE {table} SET {self._weather_ident('username_enc')} = NULL, "
+                    f"{self._weather_ident('password_enc')} = NULL, "
+                    f"{self._weather_ident('oauth_tokens_enc')} = NULL, "
+                    f"{self._weather_ident('updated_at')} = {ph} "
+                    f"WHERE {self._weather_ident('id')} = {ph}",
+                    (db_now, int(existing["id"])),
+                )
+            else:
+                cur.execute(
+                    f"UPDATE {table} SET {self._weather_ident('is_active')} = {ph}, "
+                    f"{self._weather_ident('status')} = {ph}, "
+                    f"{self._weather_ident('personal_api_key_enc')} = NULL, "
+                    f"{self._weather_ident('username_enc')} = NULL, "
+                    f"{self._weather_ident('password_enc')} = NULL, "
+                    f"{self._weather_ident('oauth_tokens_enc')} = NULL, "
+                    f"{self._weather_ident('updated_at')} = {ph} "
+                    f"WHERE {self._weather_ident('profile_id')} = {ph} "
+                    f"AND {self._weather_ident('provider')} = {ph} "
+                    f"AND {self._weather_ident('is_active')} = {ph}",
+                    (false_val, "disconnected", db_now, int(profile_id), provider, true_val),
+                )
+        self.conn.commit()
+
+    def update_provider_checkpoint(
+        self,
+        account_id: int,
+        *,
+        checkpoint: dict[str, Any] | None = None,
+        last_sync_at: datetime | None = None,
+        last_full_reconciliation_at: datetime | None = None,
+        next_incremental_at: datetime | None = None,
+        next_full_reconciliation_at: datetime | None = None,
+        last_error: str | None = None,
+        clear_error: bool = False,
+    ) -> None:
+        """Persist provider checkpoint, schedule timestamps, and error state."""
+        self._ensure_connected()
+        ph = "?" if self.db_type == "firebird" else "%s"
+        now = datetime.now(timezone.utc)
+        db_now = now.replace(tzinfo=None) if self.db_type in ("firebird", "mysql") else now
+        updates: dict[str, Any] = {"updated_at": db_now}
+        if checkpoint is not None:
+            updates["checkpoint_json"] = json.dumps(checkpoint, separators=(",", ":"))
+        for key, val in (
+            ("last_sync_at", last_sync_at),
+            ("last_full_reconciliation_at", last_full_reconciliation_at),
+            ("next_incremental_at", next_incremental_at),
+            ("next_full_reconciliation_at", next_full_reconciliation_at),
+        ):
+            if val is not None:
+                updates[key] = val.replace(tzinfo=None) if self.db_type in ("firebird", "mysql") and val.tzinfo else val
+        if clear_error:
+            updates["last_error"] = None
+        elif last_error is not None:
+            updates["last_error"] = str(last_error)[:950]
+
+        assigns = ", ".join(f"{self._weather_ident(k)} = {ph}" for k in updates)
+        with self.conn.cursor() as cur:
+            cur.execute(
+                f"UPDATE {self._weather_ident('provider_accounts')} SET {assigns} "
+                f"WHERE {self._weather_ident('id')} = {ph}",
+                (*updates.values(), int(account_id)),
+            )
+        self.conn.commit()
+
+    def get_activity_by_external_id(
+        self, profile_id: int, provider: str, external_activity_id: str | int
+    ) -> Optional[Dict[str, Any]]:
+        """Look up an activity by active provider column or historical association."""
+        self._ensure_connected()
+        ph = "?" if self.db_type == "firebird" else "%s"
+        ext_str = str(external_activity_id).strip()
+        if not ext_str:
+            return None
+        col = "garmin_activity_id" if provider == "garmin" else "strava_activity_id"
+        param_val: Any = ext_str if provider == "garmin" else int(ext_str)
+        with self.conn.cursor() as cur:
+            cur.execute(
+                f"SELECT {self._weather_ident('id')} FROM {self._weather_ident('activities')} "
+                f"WHERE {self._weather_ident('profile_id')} = {ph} AND {self._weather_ident(col)} = {ph}",
+                (int(profile_id), param_val),
+            )
+            row = cur.fetchone()
+            if row:
+                return self.get_activity_detail(int(row[0]))
+
+            # Fallback to historical association table (for cross-account matching)
+            cur.execute(
+                f"SELECT {self._weather_ident('activity_id')} FROM {self._weather_ident('provider_activity_associations')} "
+                f"WHERE {self._weather_ident('profile_id')} = {ph} "
+                f"AND {self._weather_ident('provider')} = {ph} "
+                f"AND {self._weather_ident('external_activity_id')} = {ph} "
+                f"AND {self._weather_ident('activity_id')} IS NOT NULL",
+                (int(profile_id), provider, ext_str),
+            )
+            assoc_row = cur.fetchone()
+        if assoc_row and assoc_row[0] is not None:
+            return self.get_activity_detail(int(assoc_row[0]))
+        return None
+
+    def upsert_provider_activity_association(
+        self,
+        profile_id: int,
+        provider_account_id: int,
+        provider: str,
+        external_activity_id: str | int,
+        activity_id: Optional[int],
+        sync_status: str = "linked",
+        retry_count: int = 0,
+        last_error: Optional[str] = None,
+    ) -> None:
+        """Create or update a provider_activity_associations row."""
+        self._ensure_connected()
+        ph = "?" if self.db_type == "firebird" else "%s"
+        now = datetime.now(timezone.utc)
+        db_now = now.replace(tzinfo=None) if self.db_type in ("firebird", "mysql") else now
+        ext_str = str(external_activity_id).strip()
+        table = self._weather_ident("provider_activity_associations")
+        with self.conn.cursor() as cur:
+            cur.execute(
+                f"SELECT {self._weather_ident('id')} FROM {table} "
+                f"WHERE {self._weather_ident('provider_account_id')} = {ph} "
+                f"AND {self._weather_ident('external_activity_id')} = {ph}",
+                (int(provider_account_id), ext_str),
+            )
+            row = cur.fetchone()
+            if row:
+                cur.execute(
+                    f"UPDATE {table} SET "
+                    f"{self._weather_ident('activity_id')} = {ph}, "
+                    f"{self._weather_ident('sync_status')} = {ph}, "
+                    f"{self._weather_ident('retry_count')} = {ph}, "
+                    f"{self._weather_ident('last_error')} = {ph}, "
+                    f"{self._weather_ident('updated_at')} = {ph} "
+                    f"WHERE {self._weather_ident('id')} = {ph}",
+                    (activity_id, sync_status, int(retry_count), last_error, db_now, int(row[0])),
+                )
+            else:
+                cols = (
+                    "profile_id", "provider_account_id", "provider",
+                    "external_activity_id", "activity_id", "sync_status",
+                    "retry_count", "last_error", "created_at", "updated_at",
+                )
+                cur.execute(
+                    f"INSERT INTO {table} ({', '.join(self._weather_ident(c) for c in cols)}) "
+                    f"VALUES ({', '.join([ph] * len(cols))})",
+                    (
+                        int(profile_id), int(provider_account_id), provider,
+                        ext_str, activity_id, sync_status, int(retry_count),
+                        last_error, db_now, db_now,
+                    ),
+                )
+        self.conn.commit()
+
+    def get_provider_activity_association(
+        self, provider_account_id: int, external_activity_id: str | int
+    ) -> Optional[Dict[str, Any]]:
+        """Fetch an association row by provider_account_id and external_activity_id."""
+        self._ensure_connected()
+        ph = "?" if self.db_type == "firebird" else "%s"
+        cols = (
+            "id", "profile_id", "provider_account_id", "provider",
+            "external_activity_id", "activity_id", "sync_status",
+            "retry_count", "last_error", "created_at", "updated_at",
+        )
+        with self.conn.cursor() as cur:
+            cur.execute(
+                f"SELECT {', '.join(self._weather_ident(c) for c in cols)} "
+                f"FROM {self._weather_ident('provider_activity_associations')} "
+                f"WHERE {self._weather_ident('provider_account_id')} = {ph} "
+                f"AND {self._weather_ident('external_activity_id')} = {ph}",
+                (int(provider_account_id), str(external_activity_id).strip()),
+            )
+            row = self._weather_row_dict(cur, cur.fetchone())
+        return row or None
+
+    def list_associations_for_activity(self, activity_id: int) -> List[Dict[str, Any]]:
+        """Return all provider associations linked to *activity_id*."""
+        self._ensure_connected()
+        ph = "?" if self.db_type == "firebird" else "%s"
+        cols = (
+            "id", "profile_id", "provider_account_id", "provider",
+            "external_activity_id", "activity_id", "sync_status",
+            "retry_count", "last_error", "created_at", "updated_at",
+        )
+        with self.conn.cursor() as cur:
+            cur.execute(
+                f"SELECT {', '.join(self._weather_ident(c) for c in cols)} "
+                f"FROM {self._weather_ident('provider_activity_associations')} "
+                f"WHERE {self._weather_ident('activity_id')} = {ph}",
+                (int(activity_id),),
+            )
+            return [self._weather_row_dict(cur, r) for r in cur.fetchall()]
+
+    def list_activities_for_matching(
+        self,
+        profile_id: int,
+        start_after: datetime | None = None,
+        start_before: datetime | None = None,
+    ) -> List[Dict[str, Any]]:
+        """Fetch lightweight activity summaries for matching against incoming provider items."""
+        self._ensure_connected()
+        ph = "?" if self.db_type == "firebird" else "%s"
+        cols = (
+            "id", "profile_id", "garmin_activity_id", "strava_activity_id",
+            "garmin_sync_state", "name", "description", "sport", "commute",
+            "visibility", "start_date", "distance", "moving_time", "elapsed_time",
+            "total_elevation_gain", "average_speed", "max_speed",
+            "average_heartrate", "max_heartrate", "average_cadence",
+            "average_watts", "max_watts", "weighted_average_watts",
+            "calories", "kilojoules", "average_temp", "gear_id", "workout_type",
+        )
+        where = [f"{self._weather_ident('profile_id')} = {ph}"]
+        params: list[Any] = [int(profile_id)]
+        if start_after is not None:
+            dt = start_after.replace(tzinfo=None) if self.db_type in ("firebird", "mysql") and start_after.tzinfo else start_after
+            where.append(f"{self._weather_ident('start_date')} >= {ph}")
+            params.append(dt)
+        if start_before is not None:
+            dt = start_before.replace(tzinfo=None) if self.db_type in ("firebird", "mysql") and start_before.tzinfo else start_before
+            where.append(f"{self._weather_ident('start_date')} <= {ph}")
+            params.append(dt)
+        with self.conn.cursor() as cur:
+            cur.execute(
+                f"SELECT {', '.join(self._weather_ident(c) for c in cols)} "
+                f"FROM {self._weather_ident('activities')} "
+                f"WHERE {' AND '.join(where)} ORDER BY {self._weather_ident('start_date')} DESC",
+                tuple(params),
+            )
+            rows = [self._weather_row_dict(cur, r) for r in cur.fetchall()]
+        for row in rows:
+            if hasattr(row.get("description"), "read"):
+                row["description"] = row["description"].read()
+            if isinstance(row.get("start_date"), datetime):
+                dt = row["start_date"]
+                if dt.tzinfo is None:
+                    dt = dt.replace(tzinfo=timezone.utc)
+                row["start_date"] = dt.isoformat()
+        return rows
+
+    def list_activities_missing_garmin(
+        self,
+        profile_id: int,
+        max_retries: int | None = None,
+    ) -> List[Dict[str, Any]]:
+        """List activities without garmin_activity_id that were NOT marked deleted_at_target."""
+        self._ensure_connected()
+        ph = "?" if self.db_type == "firebird" else "%s"
+        cols = (
+            "id", "profile_id", "name", "description", "sport", "commute",
+            "visibility", "start_date", "distance", "moving_time", "elapsed_time",
+            "total_elevation_gain", "average_speed", "max_speed",
+            "average_heartrate", "max_heartrate", "average_cadence",
+            "average_watts", "max_watts", "weighted_average_watts",
+            "calories", "kilojoules", "average_temp", "gear_id", "workout_type",
+            "strava_activity_id", "garmin_sync_state",
+        )
+        act_tbl = self._weather_ident("activities")
+        sql = (
+            f"SELECT {', '.join(self._weather_ident(c) for c in cols)} "
+            f"FROM {act_tbl} "
+            f"WHERE {self._weather_ident('profile_id')} = {ph} "
+            f"AND {self._weather_ident('garmin_activity_id')} IS NULL "
+            f"AND ({self._weather_ident('garmin_sync_state')} IS NULL "
+            f"OR {self._weather_ident('garmin_sync_state')} != {ph})"
+        )
+        params: list[Any] = [int(profile_id), "deleted_at_target"]
+        if max_retries is not None:
+            paa_tbl = self._weather_ident("provider_activity_associations")
+            sql += (
+                f" AND NOT EXISTS ("
+                f"SELECT 1 FROM {paa_tbl} "
+                f"WHERE {paa_tbl}.{self._weather_ident('profile_id')} = {act_tbl}.{self._weather_ident('profile_id')} "
+                f"AND {paa_tbl}.{self._weather_ident('activity_id')} = {act_tbl}.{self._weather_ident('id')} "
+                f"AND {paa_tbl}.{self._weather_ident('provider')} = {ph} "
+                f"AND {paa_tbl}.{self._weather_ident('sync_status')} = {ph} "
+                f"AND {paa_tbl}.{self._weather_ident('retry_count')} > {ph}"
+                f")"
+            )
+            params.extend(["garmin", "failed", int(max_retries)])
+        sql += f" ORDER BY {self._weather_ident('start_date')} ASC"
+        with self.conn.cursor() as cur:
+            cur.execute(sql, tuple(params))
+            rows = [self._weather_row_dict(cur, r) for r in cur.fetchall()]
+        for row in rows:
+            if hasattr(row.get("description"), "read"):
+                row["description"] = row["description"].read()
+            if isinstance(row.get("start_date"), datetime):
+                dt = row["start_date"]
+                if dt.tzinfo is None:
+                    dt = dt.replace(tzinfo=timezone.utc)
+                row["start_date"] = dt.isoformat()
+        return rows
+
+    def mark_garmin_deleted_at_target(self, profile_id: int, activity_id: int) -> None:
+        """Unlink garmin_activity_id and set anti-reupload tombstone ``deleted_at_target``."""
+        self._ensure_connected()
+        ph = "?" if self.db_type == "firebird" else "%s"
+        with self.conn.cursor() as cur:
+            cur.execute(
+                f"UPDATE {self._weather_ident('activities')} SET "
+                f"{self._weather_ident('garmin_activity_id')} = NULL, "
+                f"{self._weather_ident('garmin_sync_state')} = {ph} "
+                f"WHERE {self._weather_ident('id')} = {ph} AND {self._weather_ident('profile_id')} = {ph}",
+                ("deleted_at_target", int(activity_id), int(profile_id)),
+            )
+        self.conn.commit()
+
+    def set_activity_garmin_link(
+        self,
+        profile_id: int,
+        activity_id: int,
+        garmin_activity_id: str | None,
+        sync_state: str = "linked",
+    ) -> None:
+        """Attach or update ``garmin_activity_id`` and ``garmin_sync_state`` on an activity."""
+        self._ensure_connected()
+        ph = "?" if self.db_type == "firebird" else "%s"
+        with self.conn.cursor() as cur:
+            cur.execute(
+                f"UPDATE {self._weather_ident('activities')} SET "
+                f"{self._weather_ident('garmin_activity_id')} = {ph}, "
+                f"{self._weather_ident('garmin_sync_state')} = {ph} "
+                f"WHERE {self._weather_ident('id')} = {ph} AND {self._weather_ident('profile_id')} = {ph}",
+                (garmin_activity_id, sync_state, int(activity_id), int(profile_id)),
+            )
+        self.conn.commit()
+
+    def list_failed_garmin_uploads(self, profile_id: int) -> List[Dict[str, Any]]:
+        """Return failed Garmin upload records and tombstone-excluded activities for UI retry."""
+        self._ensure_connected()
+        ph = "?" if self.db_type == "firebird" else "%s"
+        table = self._weather_ident("provider_activity_associations")
+        cols = (
+            "id", "profile_id", "provider_account_id", "provider",
+            "external_activity_id", "activity_id", "sync_status",
+            "retry_count", "last_error", "created_at", "updated_at",
+        )
+        with self.conn.cursor() as cur:
+            cur.execute(
+                f"SELECT {', '.join(self._weather_ident(c) for c in cols)} FROM {table} "
+                f"WHERE {self._weather_ident('profile_id')} = {ph} "
+                f"AND {self._weather_ident('provider')} = {ph} "
+                f"AND {self._weather_ident('sync_status')} IN ('failed', 'deleted_at_target') "
+                f"ORDER BY {self._weather_ident('updated_at')} DESC",
+                (int(profile_id), "garmin"),
+            )
+            return [self._weather_row_dict(cur, r) for r in cur.fetchall()]
+
+    def enqueue_match_review(
+        self,
+        profile_id: int,
+        provider: str,
+        provider_account_id: int | None,
+        external_activity_id: str,
+        candidate_activity_id: int | None,
+        conflict_type: str,
+        confidence_score: float,
+        incoming_summary: Dict[str, Any],
+        candidates: List[Dict[str, Any]],
+        reason: str,
+    ) -> int:
+        """Insert or update a pending manual match/conflict review item."""
+        self._ensure_connected()
+        ph = "?" if self.db_type == "firebird" else "%s"
+        now = datetime.now(timezone.utc)
+        db_now = now.replace(tzinfo=None) if self.db_type in ("firebird", "mysql") else now
+        table = self._weather_ident("sync_match_review_queue")
+        inc_json = json.dumps(incoming_summary, default=str, separators=(",", ":"))
+        cand_json = json.dumps(candidates, default=str, separators=(",", ":"))
+
+        with self.conn.cursor() as cur:
+            cur.execute(
+                f"SELECT {self._weather_ident('id')} FROM {table} "
+                f"WHERE {self._weather_ident('profile_id')} = {ph} "
+                f"AND {self._weather_ident('provider')} = {ph} "
+                f"AND {self._weather_ident('external_activity_id')} = {ph} "
+                f"AND {self._weather_ident('status')} = {ph}",
+                (int(profile_id), provider, str(external_activity_id), "pending"),
+            )
+            existing = cur.fetchone()
+            if existing:
+                item_id = int(existing[0])
+                cur.execute(
+                    f"UPDATE {table} SET "
+                    f"{self._weather_ident('candidate_activity_id')} = {ph}, "
+                    f"{self._weather_ident('conflict_type')} = {ph}, "
+                    f"{self._weather_ident('confidence_score')} = {ph}, "
+                    f"{self._weather_ident('incoming_summary_json')} = {ph}, "
+                    f"{self._weather_ident('candidates_json')} = {ph}, "
+                    f"{self._weather_ident('reason')} = {ph} "
+                    f"WHERE {self._weather_ident('id')} = {ph}",
+                    (candidate_activity_id, conflict_type, float(confidence_score), inc_json, cand_json, reason[:950], item_id),
+                )
+                self.conn.commit()
+                return item_id
+
+            cols = (
+                "profile_id", "provider", "provider_account_id", "external_activity_id",
+                "candidate_activity_id", "conflict_type", "confidence_score",
+                "incoming_summary_json", "candidates_json", "status", "reason", "created_at",
+            )
+            vals = (
+                int(profile_id), provider, provider_account_id, str(external_activity_id),
+                candidate_activity_id, conflict_type, float(confidence_score),
+                inc_json, cand_json, "pending", reason[:950], db_now,
+            )
+            col_sql = ", ".join(self._weather_ident(c) for c in cols)
+            ph_sql = ", ".join([ph] * len(cols))
+            if self.db_type == "postgresql":
+                cur.execute(f"INSERT INTO {table} ({col_sql}) VALUES ({ph_sql}) RETURNING id", vals)
+                item_id = int(cur.fetchone()[0])
+            elif self.db_type == "firebird":
+                cur.execute(f'INSERT INTO {table} ({col_sql}) VALUES ({ph_sql}) RETURNING "id"', vals)
+                item_id = int(cur.fetchone()[0])
+            else:
+                cur.execute(f"INSERT INTO {table} ({col_sql}) VALUES ({ph_sql})", vals)
+                item_id = int(cur.lastrowid)
+        self.conn.commit()
+        return item_id
+
+    def list_match_review_queue(self, profile_id: int, status: str = "pending") -> List[Dict[str, Any]]:
+        """List match-review and provider-conflict items for *profile_id*."""
+        self._ensure_connected()
+        ph = "?" if self.db_type == "firebird" else "%s"
+        cols = (
+            "id", "profile_id", "provider", "provider_account_id", "external_activity_id",
+            "candidate_activity_id", "conflict_type", "confidence_score",
+            "incoming_summary_json", "candidates_json", "status", "reason",
+            "created_at", "resolved_at",
+        )
+        with self.conn.cursor() as cur:
+            cur.execute(
+                f"SELECT {', '.join(self._weather_ident(c) for c in cols)} "
+                f"FROM {self._weather_ident('sync_match_review_queue')} "
+                f"WHERE {self._weather_ident('profile_id')} = {ph} "
+                f"AND {self._weather_ident('status')} = {ph} "
+                f"ORDER BY {self._weather_ident('created_at')} DESC",
+                (int(profile_id), status),
+            )
+            rows = [self._weather_row_dict(cur, r) for r in cur.fetchall()]
+        for row in rows:
+            for key, out_key in (("incoming_summary_json", "incoming_summary"), ("candidates_json", "candidates")):
+                raw = row.pop(key, None)
+                if hasattr(raw, "read"):
+                    raw = raw.read()
+                try:
+                    row[out_key] = json.loads(raw or ("[]" if out_key == "candidates" else "{}"))
+                except Exception:
+                    row[out_key] = [] if out_key == "candidates" else {}
+        return rows
+
+    def resolve_match_review_item(
+        self,
+        item_id: int,
+        profile_id: int,
+        status: str,
+        candidate_activity_id: int | None = None,
+    ) -> Optional[Dict[str, Any]]:
+        """Update a match review item's status and return the updated row."""
+        self._ensure_connected()
+        ph = "?" if self.db_type == "firebird" else "%s"
+        now = datetime.now(timezone.utc)
+        db_now = now.replace(tzinfo=None) if self.db_type in ("firebird", "mysql") else now
+        table = self._weather_ident("sync_match_review_queue")
+        with self.conn.cursor() as cur:
+            if candidate_activity_id is not None:
+                cur.execute(
+                    f"UPDATE {table} SET {self._weather_ident('status')} = {ph}, "
+                    f"{self._weather_ident('candidate_activity_id')} = {ph}, "
+                    f"{self._weather_ident('resolved_at')} = {ph} "
+                    f"WHERE {self._weather_ident('id')} = {ph} AND {self._weather_ident('profile_id')} = {ph}",
+                    (status, int(candidate_activity_id), db_now, int(item_id), int(profile_id)),
+                )
+            else:
+                cur.execute(
+                    f"UPDATE {table} SET {self._weather_ident('status')} = {ph}, "
+                    f"{self._weather_ident('resolved_at')} = {ph} "
+                    f"WHERE {self._weather_ident('id')} = {ph} AND {self._weather_ident('profile_id')} = {ph}",
+                    (status, db_now, int(item_id), int(profile_id)),
+                )
+        self.conn.commit()
+        items = self.list_match_review_queue(profile_id, status=status)
+        return next((item for item in items if int(item["id"]) == int(item_id)), None)
+
+    def merge_duplicate_activities(
+        self,
+        keep_id: int,
+        drop_id: int,
+        merged_fields: Dict[str, Any],
+        profile_id: int,
+    ) -> None:
+        """Merge *drop_id* into older *keep_id*, remapping all dependent tables before deletion."""
+        if int(keep_id) >= int(drop_id):
+            raise ValueError("Duplicate merge must keep the older (smaller) internal activity ID.")
+        self._ensure_connected()
+        ph = "?" if self.db_type == "firebird" else "%s"
+
+        allowed_fields = {
+            "name", "description", "sport", "commute", "visibility", "gear_id",
+            "workout_type", "distance", "moving_time", "elapsed_time",
+            "total_elevation_gain", "elev_high", "elev_low", "average_speed",
+            "max_speed", "average_heartrate", "max_heartrate", "average_watts",
+            "max_watts", "weighted_average_watts", "average_cadence",
+            "calories", "kilojoules", "average_temp", "garmin_activity_id",
+            "strava_activity_id", "garmin_sync_state",
+        }
+        updates = {k: v for k, v in merged_fields.items() if k in allowed_fields}
+        cur = conn_cur = self.conn.cursor()
+        try:
+            if updates:
+                assigns = ", ".join(f"{self._weather_ident(k)} = {ph}" for k in updates)
+                cur.execute(
+                    f"UPDATE {self._weather_ident('activities')} SET {assigns} "
+                    f"WHERE {self._weather_ident('id')} = {ph} AND {self._weather_ident('profile_id')} = {ph}",
+                    (*updates.values(), int(keep_id), int(profile_id)),
+                )
+
+            # Remap streams only if keep_id has no streams yet, otherwise drop duplicate streams
+            cur.execute(
+                f"SELECT COUNT(*) FROM {self._weather_ident('streams')} WHERE {self._weather_ident('activity_id')} = {ph}",
+                (int(keep_id),),
+            )
+            keep_stream_count = int(cur.fetchone()[0])
+            if keep_stream_count == 0:
+                cur.execute(
+                    f"UPDATE {self._weather_ident('streams')} SET {self._weather_ident('activity_id')} = {ph} "
+                    f"WHERE {self._weather_ident('activity_id')} = {ph}",
+                    (int(keep_id), int(drop_id)),
+                )
+            else:
+                cur.execute(
+                    f"DELETE FROM {self._weather_ident('streams')} WHERE {self._weather_ident('activity_id')} = {ph}",
+                    (int(drop_id),),
+                )
+
+            # Remap weather if keep_id lacks weather
+            cur.execute(
+                f"SELECT COUNT(*) FROM {self._weather_ident('weather')} WHERE {self._weather_ident('activity_id')} = {ph}",
+                (int(keep_id),),
+            )
+            if int(cur.fetchone()[0]) == 0:
+                cur.execute(
+                    f"UPDATE {self._weather_ident('weather')} SET {self._weather_ident('activity_id')} = {ph} "
+                    f"WHERE {self._weather_ident('activity_id')} = {ph}",
+                    (int(keep_id), int(drop_id)),
+                )
+            else:
+                cur.execute(
+                    f"DELETE FROM {self._weather_ident('weather')} WHERE {self._weather_ident('activity_id')} = {ph}",
+                    (int(drop_id),),
+                )
+
+            # Remap verified_segment_efforts and provider_activity_associations
+            cur.execute(
+                f"UPDATE {self._weather_ident('verified_segment_efforts')} SET {self._weather_ident('activity_id')} = {ph} "
+                f"WHERE {self._weather_ident('activity_id')} = {ph}",
+                (int(keep_id), int(drop_id)),
+            )
+            cur.execute(
+                f"UPDATE {self._weather_ident('provider_activity_associations')} SET {self._weather_ident('activity_id')} = {ph} "
+                f"WHERE {self._weather_ident('activity_id')} = {ph}",
+                (int(keep_id), int(drop_id)),
+            )
+
+            # Validate no dangling references remain
+            for tbl in ("streams", "weather", "verified_segment_efforts", "provider_activity_associations"):
+                cur.execute(
+                    f"SELECT COUNT(*) FROM {self._weather_ident(tbl)} WHERE {self._weather_ident('activity_id')} = {ph}",
+                    (int(drop_id),),
+                )
+                dangling = int(cur.fetchone()[0])
+                if dangling > 0:
+                    raise RuntimeError(f"Cannot delete duplicate activity {drop_id}: {dangling} dangling rows in {tbl}")
+
+            cur.execute(
+                f"DELETE FROM {self._weather_ident('activities')} "
+                f"WHERE {self._weather_ident('id')} = {ph} AND {self._weather_ident('profile_id')} = {ph}",
+                (int(drop_id), int(profile_id)),
+            )
+            self.conn.commit()
+        except Exception:
+            self.conn.rollback()
+            raise
+        finally:
+            conn_cur.close()
+

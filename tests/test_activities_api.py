@@ -35,6 +35,8 @@ class TestActivitiesAPI(unittest.TestCase):
         mock_repo.get_activities_web.return_value = [
             {
                 'id': 1001,
+                'strava_activity_id': 9001001,
+                'garmin_activity_id': '17171717',
                 'name': 'Afternoon Gravel Ride',
                 'type': 'Ride',
                 'start_date': '2026-06-10T14:30:00Z',
@@ -85,6 +87,8 @@ class TestActivitiesAPI(unittest.TestCase):
 
         row = data['data'][0]
         self.assertEqual(row['id'], 1001)
+        self.assertEqual(row['strava_activity_id'], 9001001)
+        self.assertEqual(row['garmin_activity_id'], '17171717')
         self.assertEqual(row['name'], 'Afternoon Gravel Ride')
         self.assertEqual(row['distance'], 35400.0)
         self.assertIn('display', row['date'])
@@ -457,6 +461,39 @@ class TestActivitiesAPI(unittest.TestCase):
             result = json.loads(res.stdout)
             self.assertEqual(result["asc"], [-5.0, -1.0, 5.0, 10.0, 28.0, None, None, None])
             self.assertEqual(result["desc"], [28.0, 10.0, 5.0, -1.0, -5.0, None, None, None])
+
+    @patch('kinetiqo.web.app.get_db')
+    def test_activities_page_includes_link_to_garmin_column_disabled_by_default(self, mock_get_db):
+        """Activities grid includes separate Link to Garmin column disabled by default with schema migration."""
+        mock_repo = MagicMock()
+        mock_get_db.return_value = mock_repo
+        mock_repo.get_distinct_activity_types.return_value = ['Ride', 'Run']
+
+        with self.client.session_transaction() as sess:
+            sess['_user_id'] = 'admin'
+
+        resp = self.client.get('/activities')
+        self.assertEqual(resp.status_code, 200)
+        html = resp.get_data(as_text=True)
+
+        self.assertIn('<th class="py-3 px-4 w-32">Link to Strava</th>', html)
+        self.assertIn('<th class="py-3 px-4 w-32">Link to Garmin</th>', html)
+        self.assertIn("const SCHEMA_VERSION_KEY = 'activities_schema_v8';", html)
+        self.assertIn(
+            "{ label: 'Link to Garmin', mandatory: false, selectable: true, visible: true, default: false, defaultOrder: 27, defaultSort: null }",
+            html,
+        )
+        self.assertIn('https://www.strava.com/activities/${row.strava_activity_id}', html)
+        self.assertIn('https://connect.garmin.com/modern/activity/${row.garmin_activity_id}', html)
+        self.assertIn('const SKIP_COLS = new Set([0, 28, 29]);', html)
+        self.assertIn(
+            "26: row => row.strava_activity_id ? ('https://www.strava.com/activities/' + row.strava_activity_id) : '',",
+            html,
+        )
+        self.assertIn(
+            "27: row => row.garmin_activity_id ? ('https://connect.garmin.com/modern/activity/' + row.garmin_activity_id) : ''",
+            html,
+        )
 
 
 if __name__ == '__main__':

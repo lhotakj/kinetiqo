@@ -50,14 +50,10 @@ def validate_db_config(config):
 
 
 def validate_config(config):
-    """Ensures all required environment variables are set."""
+    """Ensures all required configuration variables are set (Strava credentials are optional)."""
     from kinetiqo.config import VALID_DATABASE_TYPES
     if config.database_type not in VALID_DATABASE_TYPES:
         logger.error(f"Invalid database type {config.database_type!r}. Valid choices are: {', '.join(VALID_DATABASE_TYPES)}.")
-        sys.exit(1)
-
-    if not all([config.strava_client_id, config.strava_client_secret, config.strava_refresh_token]):
-        logger.error("STRAVA_CLIENT_ID, STRAVA_CLIENT_SECRET, and STRAVA_REFRESH_TOKEN are required.")
         sys.exit(1)
 
     validate_db_config(config)
@@ -205,10 +201,16 @@ def version():
 @cli.command(help="Start the web interface")
 @click.option('--port', default=4444, help='Port to run the web server on')
 @click.option('--host', default='0.0.0.0', help='Host to bind to')
+@click.option('--skip-backup', is_flag=True, help='Skip pre-migration backup archive creation.')
+@click.option('--skip-backup-check', is_flag=True, help='Skip pre-migration backup verification and test-restore checks.')
 @database_option
 @click.pass_context
-def web(ctx, port, host, database):
+def web(ctx, port, host, skip_backup, skip_backup_check, database):
     """Start the web interface."""
+    if skip_backup:
+        ctx.obj.config.skip_backup = True
+    if skip_backup_check:
+        ctx.obj.config.skip_backup_check = True
     _prepare_db(ctx.obj.config, database)
     logger.info(f"Starting web server on {host}:{port}")
 
@@ -216,6 +218,14 @@ def web(ctx, port, host, database):
     _sync_profile_from_env(ctx.obj.config)
 
     from kinetiqo.web.app import app, set_config
+    from kinetiqo.web.auth import get_auth_env_status
+    auth_status = get_auth_env_status()
+    logger.info(
+        "Web authentication configured: users=%s WEB_LOGIN=%s WEB_PASSWORD=%s",
+        auth_status["configured_users"],
+        auth_status["web_login_source"],
+        auth_status["web_password_source"],
+    )
     set_config(ctx.obj.config)
     app.run(debug=False, port=port, host=host, use_reloader=False)
 
@@ -346,6 +356,9 @@ def _parse_bool_option(value) -> bool:
 @click.option('--full-sync', '-f', is_flag=True, help='Perform a full sync.')
 @click.option('--fast-sync', '-q', is_flag=True, help='Perform a fast sync.')
 @click.option('--period', '-p', help="Limit sync scope (e.g., '7d', '2w', '1m').")
+@click.option('--source', type=click.Choice(['all', 'garmin', 'strava'], case_sensitive=False), default='all', show_default=True, help='Select sync provider source.')
+@click.option('--direction', type=click.Choice(['all', 'garmin-to-kinetiqo', 'strava-to-kinetiqo', 'kinetiqo-to-garmin'], case_sensitive=False), default='all', show_default=True, help='Select sync direction.')
+@click.option('--dry-run', is_flag=True, help='Preview planned sync changes without mutating database or remote providers.')
 @click.option('--enable-strava-cache', is_flag=True, help='Enable caching of Strava API responses.')
 @click.option('--cache-ttl', type=int, default=60, help='Cache TTL in minutes.')
 @click.option('--clear-cache', is_flag=True, help='Clear the cache before syncing.')
@@ -355,7 +368,7 @@ def _parse_bool_option(value) -> bool:
 @click.option('--resync-weather', is_flag=True, help='Replace stored weather data in this sync scope; uses the same rolling quota guard.')
 @database_option
 @click.pass_context
-def sync(ctx, full_sync, fast_sync, period, enable_strava_cache, cache_ttl, clear_cache, update_strava_description, retrigger_ai_agents, weather_data, resync_weather, database):
+def sync(ctx, full_sync, fast_sync, period, source, direction, dry_run, enable_strava_cache, cache_ttl, clear_cache, update_strava_description, retrigger_ai_agents, weather_data, resync_weather, database):
     """Synchronize activities with database."""
     _prepare_db(ctx.obj.config, database)
 
@@ -387,21 +400,56 @@ def sync(ctx, full_sync, fast_sync, period, enable_strava_cache, cache_ttl, clea
         # Using deque(..., maxlen=0) efficiently consumes the iterator without
         # storing items in memory. This keeps behavior identical to the
         # previous empty for-loop but avoids Sonar S108 (empty loop bodies).
-        deque(
-            sync_service.sync(
-                full_sync=is_full_sync,
-                trigger="cli",
-                user="-",
-                limit_days=limit_days,
-                update_strava=update_strava_flag,
-                retrigger_ai_agents=retrigger_ai_agents,
-                update_weather=weather_data,
-                resync_weather=resync_weather,
-            ),
-            maxlen=0,
+        sync_kwargs = dict(
+            full_sync=is_full_sync,
+            trigger="cli",
+            user="-",
+            limit_days=limit_days,
+            update_strava=update_strava_flag,
+            retrigger_ai_agents=retrigger_ai_agents,
+            update_weather=weather_data,
+            resync_weather=resync_weather,
         )
+        if str(source).lower() != 'all' or str(direction).lower() != 'all' or dry_run:
+            sync_kwargs['source'] = str(source).lower()
+            sync_kwargs['direction'] = str(direction).lower()
+            sync_kwargs['dry_run'] = bool(dry_run)
+        deque(sync_service.sync(**sync_kwargs), maxlen=0)
     finally:
         sync_service.close()
+
+
+@cli.command(name="migrate", help="Run pre-migration backup verification and schema migrations to latest version")
+@click.option('--skip-backup', is_flag=True, help='Skip pre-migration backup archive creation.')
+@click.option('--skip-backup-check', is_flag=True, help='Skip pre-migration backup verification and test-restore checks.')
+@database_option
+@click.pass_context
+def migrate_cmd(ctx, skip_backup, skip_backup_check, database):
+    """Execute startup database migrations safely."""
+    if skip_backup:
+        ctx.obj.config.skip_backup = True
+    if skip_backup_check:
+        ctx.obj.config.skip_backup_check = True
+    _prepare_db(ctx.obj.config, database)
+    click.echo("Database schema verification and startup migrations completed successfully.")
+
+
+@cli.command(name="scheduler", help="Run the in-app DB-locked synchronization scheduler")
+@click.option('--once', is_flag=True, help='Evaluate one scheduler tick and exit.')
+@click.option('--tick-seconds', type=float, default=30.0, show_default=True, help='Polling interval in seconds.')
+@database_option
+@click.pass_context
+def scheduler_cmd(ctx, once, tick_seconds, database):
+    """Run the in-app periodic sync scheduler (replaces OS cron)."""
+    from kinetiqo.scheduler import SyncScheduler
+
+    _prepare_db(ctx.obj.config, database)
+    sched = SyncScheduler(ctx.obj.config, tick_seconds=tick_seconds)
+    if once:
+        dispatched = sched.evaluate_once()
+        click.echo(f"Scheduler tick complete. Dispatched: {dispatched}")
+    else:
+        sched.run_forever()
 
 
 @cli.command(name="scan-trophies", help="Scan and backfill segment trophies (placements 1st-10th) from Strava")

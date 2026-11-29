@@ -13,7 +13,7 @@ def register_mcp_resources(mcp_server: Any, get_repo: Any) -> None:
         repo = get_repo()
         try:
             profile = repo.get_profile() or {}
-            athlete_id = profile.get("athlete_id") or profile.get("id")
+            athlete_id = profile.get("id") or profile.get("profile_id") or profile.get("athlete_id")
             first_name = profile.get("first_name", "") or ""
             last_name = profile.get("last_name", "") or ""
             full_name = f"{first_name} {last_name}".strip()

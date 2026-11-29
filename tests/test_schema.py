@@ -29,7 +29,7 @@ class TestSchemaDefinition(unittest.TestCase):
         self.assertTrue(expected_sync_cols.issubset(sync_cols))
 
         vse_cols = {col["name"] for col in SCHEMA_DEFINITION["verified_segment_efforts"]["columns"]}
-        expected_vse_cols = {"id", "athlete_id", "activity_id", "segment_id", "name", "rank", "elapsed_time", "moving_time", "start_date", "pr_rank"}
+        expected_vse_cols = {"id", "profile_id", "activity_id", "segment_id", "name", "rank", "elapsed_time", "moving_time", "start_date", "pr_rank"}
         self.assertTrue(expected_vse_cols.issubset(vse_cols))
 
     def test_weather_is_retained_when_activities_are_deleted(self):

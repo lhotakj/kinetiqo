@@ -414,7 +414,8 @@
                 </svg>
                 Poster
             </a>
-            <a href="https://www.strava.com/activities/{{ activity.id }}" target="_blank" rel="noopener noreferrer"
+            {% if activity.strava_activity_id %}
+            <a href="https://www.strava.com/activities/{{ activity.strava_activity_id }}" target="_blank" rel="noopener noreferrer"
                 class="px-3 py-1.5 bg-orange-600 hover:bg-orange-700 text-white rounded text-xs font-medium transition inline-flex items-center gap-1.5 shadow-sm"
                 title="Open in Strava">
                 <svg class="w-4 h-4 fill-current" viewBox="0 0 24 24" aria-hidden="true">
@@ -423,6 +424,14 @@
                 </svg>
                 View on Strava
             </a>
+            {% endif %}
+            {% if activity.garmin_activity_id %}
+            <a href="https://connect.garmin.com/modern/activity/{{ activity.garmin_activity_id }}" target="_blank" rel="noopener noreferrer"
+                class="px-3 py-1.5 bg-sky-600 hover:bg-sky-700 text-white rounded text-xs font-medium transition inline-flex items-center gap-1.5 shadow-sm"
+                title="Open in Garmin Connect">
+                View on Garmin
+            </a>
+            {% endif %}
         </div>
     </div>
 </div>

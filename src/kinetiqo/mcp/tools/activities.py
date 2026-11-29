@@ -492,7 +492,7 @@ def kinetiqo_find_similar_routes(
         # Search candidates with similar distance (+/- 20%)
         min_d = src_dist * 0.80
         max_d = src_dist * 1.20
-        src_aid = source.get("athlete_id")
+        src_aid = source.get("profile_id") if source.get("profile_id") is not None else source.get("athlete_id")
         cands, _, _ = repo.search_activities(
             athlete_id=int(src_aid) if src_aid is not None else None,
             filters={"min_distance": min_d, "max_distance": max_d, "sport_types": norm_sports},

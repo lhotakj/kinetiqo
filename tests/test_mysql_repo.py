@@ -277,7 +277,7 @@ def test_get_activities_by_ids():
     res = repo.get_activities_by_ids(["123", "456"])
     assert len(res) == 1
     assert res[0]["start_date"] == dt.isoformat()
-    assert "WHERE activity_id IN (%s, %s)" in cursor.executed[0][0]
+    assert "WHERE id IN (%s, %s)" in cursor.executed[0][0]
 
 
 def test_get_activities_totals():
@@ -322,13 +322,13 @@ def test_write_activity_normal():
     }
 
     repo.write_activity(activity)
-    assert len(cursor.executed) == 1
-    sql, params = cursor.executed[0]
+    assert len(cursor.executed) == 2
+    assert "strava_activity_id" in cursor.executed[0][0]
+    sql, params = cursor.executed[1]
     assert "INSERT INTO activities" in sql
-    assert "ON DUPLICATE KEY" in sql
     assert conn.committed is True
-    assert params[1] == 99999
-    assert json.loads(params[29]) == {"1": 1, "2": 2}
+    assert params[2] == 99999
+    assert json.loads(params[34]) == {"1": 1, "2": 2}
 
 
 def test_write_activity_epoch_fallback():
@@ -345,8 +345,8 @@ def test_write_activity_epoch_fallback():
     }
 
     repo.write_activity(activity)
-    sql, params = cursor.executed[0]
-    start_dt = params[0]
+    sql, params = cursor.executed[1]
+    start_dt = params[4]
     assert start_dt == datetime(1970, 1, 1, 0, 0, 1, tzinfo=timezone.utc)
 
 
@@ -357,7 +357,7 @@ def test_update_activity_trophies():
 
     repo.update_activity_trophies(12345, {"rank_1": 2})
     sql, params = cursor.executed[0]
-    assert "UPDATE activities SET trophies = %s WHERE activity_id = %s" in sql
+    assert "UPDATE activities SET trophies = %s WHERE id = %s" in sql
     assert json.loads(params[0]) == {"rank_1": 2}
     assert params[1] == 12345
     assert conn.committed is True
@@ -371,7 +371,7 @@ def test_get_activities_needing_trophies():
     res = repo.get_activities_needing_trophies(limit=25)
     assert len(res) == 1
     assert res[0]["start_date"] == dt.isoformat()
-    assert "WHERE achievement_count > 0" in cursor.executed[0][0]
+    assert "achievement_count > 0" in cursor.executed[0][0]
 
 
 def test_delete_activity():
@@ -381,7 +381,7 @@ def test_delete_activity():
 
     repo.delete_activity("54321")
     sql, params = cursor.executed[0]
-    assert "DELETE FROM activities WHERE activity_id = %s" in sql
+    assert "DELETE FROM activities WHERE id = %s" in sql
     assert params == (54321,)
     assert conn.committed is True
 
@@ -396,7 +396,7 @@ def test_delete_activities():
 
     repo.delete_activities(["101", "102"])
     sql, params = cursor.executed[0]
-    assert "DELETE FROM activities WHERE activity_id IN (%s, %s)" in sql
+    assert "DELETE FROM activities WHERE id IN (%s, %s)" in sql
     assert params == [101, 102]
     assert conn.committed is True
 
@@ -575,7 +575,8 @@ def test_get_activities_with_suffer_score():
 
 def test_profile_operations():
     cursor = DummyCursor(default_fetchone={
-        "athlete_id": 1234,
+        "id": 1,
+        "strava_athlete_id": 1234,
         "first_name": "Test",
         "last_name": "Rider",
         "weight": 70.5,
@@ -586,10 +587,11 @@ def test_profile_operations():
     repo = make_repo_with_conn(conn)
 
     profile = repo.get_profile()
-    assert profile["athlete_id"] == 1234
+    assert profile["id"] == 1
+    assert profile["strava_athlete_id"] == 1234
 
     repo.upsert_profile(
-        athlete_id=1234,
+        profile_id=1,
         first_name="Test",
         last_name="Rider",
         weight=71.0,
@@ -600,10 +602,10 @@ def test_profile_operations():
     sql, params = cursor.executed[-1]
     assert "INSERT INTO profile" in sql
     assert "ON DUPLICATE KEY UPDATE" in sql
-    assert params[0] == 1234
-    assert params[3] == 71.0
-    assert params[4] == 285.0
-    assert params[12] == 2
+    assert params[0] == 1
+    assert params[5] == 71.0
+    assert params[6] == 285.0
+    assert params[14] == 2
     assert conn.committed is True
 
 
@@ -620,12 +622,12 @@ def test_goals_operations():
     conn = DummyConn(cursor_obj=cursor)
     repo = make_repo_with_conn(conn)
 
-    goals = repo.get_goals(athlete_id=1234)
+    goals = repo.get_goals(profile_id=1)
     assert len(goals) == 1
     assert goals[0]["weekly_distance_goal"] == 200.0
 
     repo.upsert_goal(
-        athlete_id=1234,
+        profile_id=1,
         activity_type_id="Ride",
         weekly_distance_goal=250.0,
         monthly_distance_goal=1000.0,
@@ -636,7 +638,7 @@ def test_goals_operations():
     )
     sql, params = cursor.executed[-1]
     assert "INSERT INTO activity_goals" in sql
-    assert params[0] == 1234
+    assert params[0] == 1
     assert params[1] == "Ride"
     assert params[2] == 250.0
 
@@ -704,13 +706,11 @@ def test_create_database():
 
 def test_initialize_schema(monkeypatch):
     called = {}
-    class FakeSchemaManager:
-        def __init__(self, conn, db_type):
-            called["db_type"] = db_type
-        def ensure_schema(self):
-            called["ensured"] = True
+    def fake_migrate(conn, db_type, cfg):
+        called["db_type"] = db_type
+        called["ensured"] = True
 
-    monkeypatch.setattr("kinetiqo.db.mysql.SchemaManager", FakeSchemaManager)
+    monkeypatch.setattr("kinetiqo.db.mysql.run_startup_migrations", fake_migrate)
     repo = make_repo_with_conn(DummyConn())
     repo.initialize_schema()
     assert called["db_type"] == "mysql"

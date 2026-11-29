@@ -430,7 +430,7 @@ class TestWebAPIPurgeAndAgentPrompt(unittest.TestCase):
             'start_date': '2026-10-30T08:00:00Z',
         }])
         mock_repo.search_activities.assert_called_once_with(
-            athlete_id=12345,
+            profile_id=12345,
             filters={'keyword': 'mor', 'sort_by': 'start_date', 'sort_order': 'desc'},
             limit=10,
         )

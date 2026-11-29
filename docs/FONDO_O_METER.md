@@ -1,61 +1,75 @@
 # Fondo-o-meter Infographic
 
-**Fondo-o-meter** is a dedicated infographic feature in Kinetiqo designed to celebrate epic endurance efforts, distance milestones, King of the Mountains (KOMs), and Personal Records (PRs).
+> **Document Path**: `docs/FONDO_O_METER.md`  
+> **Code Scope**: `src/kinetiqo/web/fondo_o_meter.py`, `src/kinetiqo/web/renderers/fondo_renderer.py`, `src/kinetiqo/web/templates/fondo_o_meter.html`, `src/kinetiqo/koms.py`  
+> **Concepts Source**: None — implemented directly  
+> **Summary**: Dynamic endurance showcase infographic rendering harmonic concentric distance rings alongside verified KOM/QOM crowns, PRs, top-10 segment trophies, and Playwright PDF/PNG export.
 
 ---
 
-## 1. Overview & Capabilities
+## 1. Functional Overview
 
-- **Concentric Radial Gauge Chart**: Renders up to 8 harmonic concentric rings showcasing distance breakdown and endurance milestones for qualifying activities.
-  - **Outer Ring**: Dedicated to the single longest activity of the season with full 180° sweep, brightest lime hue, and bold distance label (e.g. **213.2 km**).
-  - **Inner Rings**: Dynamically binned distance tiers (smart binning) from sport threshold up to the maximum recorded distance with proportional arc lengths and harmonic inverse gradient.
-- **Badges & Hero Section Badges**: Features high-resolution 306px badge trophies (`fondo-o-meter-*.png`) top-aligned across all metric columns:
-  - **Gran Fondo Badge** (`fondo-o-meter-gf.png`): Paired with a hero-sized total Fondos completed counter styled with an adaptive color gradient matching the concentric arcs.
-  - **Crown Badge (KOM / QOM)** (`fondo-o-meter-kom.png` / `fondo-o-meter-qom.png`): User-selectable King vs. Queen of the Mountains switcher dynamically updating badges and headings.
-  - **Personal Records Trophy** (`fondo-o-meter-pr.png`): Highlighting segment PR achievements.
-  - **Thropies** (`fondo-o-meter-thropies.png`): Celebrates all top-10 segment achievements with rank breakdown: 1st place gold medal, 2nd place silver medal, 3rd place bronze medal, and 4th–10th place metallic gray medals with exact placement counts.
-- **Sport-Specific Baseline Thresholds**:
-  - **Cycling / Outdoor / Indoor**: ≥ 100 km (Century / Gran Fondo)
-  - **Running & Walking**: ≥ 42.195 km (Marathon)
-  - **Skiing**: ≥ 50 km
-  - **Swimming**: ≥ 10 km
-- **King of the Mountains (KOMs)**: Verified count of segment titles conquered across cycling activities, synchronized directly from Strava's athlete KOMs endpoint during sync and backed by local cache (`verified_koms.json`) with zero on-demand API calls.
-- **Personal Records (PRs)**: Aggregated segment PRs achieved across the year.
-- **Thropies (Top 10 Placements)**: Comprehensive 1st through 10th place segment effort achievements aggregated across activities, stored in the database `activities.trophies` column and backed by `verified_trophies.json` with zero on-demand API calls.
-- **Customizable Appearance & Backgrounds**:
-  - Color picker for background canvas.
-  - Custom photo upload supporting PNG, JPG, WEBP, and HEIC (with Reset button).
-  - Configurable tint color overlay and opacity slider (0–100%).
-  - Arc color picker with instant reset to harmonic lime green (`#94C03B`), dynamically recoloring both gauge arcs and hero number gradient.
-  - Arc width slider (80%–160%), arc text size scaling (70%–140%), rounded arc stroke endcaps, and section blur slider (0%–100%, default 100% / 8px).
-  - Vignette slider (-50% to +50%, default 0%) applying dark or light edge falloff to background canvas and custom photos with state persistence in `localStorage` (`fondoOMeterVignette`).
-  - Typography font family selector (with live Google Fonts loading across all text and SVG elements) and title/body font size sliders.
-  - Toggleable metric blocks (Fondo Analysis, KOMs, PRs, Thropies) with auto-expanding layout.
-- **Pixel-Perfect Vector PDF & PNG Export**: Server-side Playwright rendering with exact dimensions (1280px to 2048px, 4:3 aspect ratio), honoring background images, tint overlays, custom fonts, and visible metric selections.
+- **Harmonic Concentric Radial Gauge**: Renders up to 8 SVG concentric rings (7 dynamically binned distance tiers + 1 outer ring showcasing the season's longest workout with bold distance-only label).
+- **Sport-Specific Endurance Thresholds**:
+  - Cycling (outdoor/indoor): **$\ge 100\text{ km}$**
+  - Running & Walking: **$\ge 42.195\text{ km}$**
+  - Skiing: **$\ge 50\text{ km}$**
+  - Swimming: **$\ge 10\text{ km}$**
+- **Trophy & Badge Columns**: Top-aligned 306px emblem cards (`fondo-o-meter-gf.png`, `fondo-o-meter-kom.png` / `fondo-o-meter-qom.png`, `fondo-o-meter-pr.png`, `fondo-o-meter-thropies.png`) with KOM/QOM toggle, exact 1st–10th placement breakdown, and adaptive gradient styling matching the arc color.
+- **Full Appearance & Export Customization**: Background photo upload (PNG/JPG/WEBP/HEIC), tint overlay & opacity, section blur slider, vignette slider (-50% to +50%), arc color/width/text-scale sliders, Google Fonts selector, and pixel-perfect Playwright PNG/vector PDF export.
 
 ---
 
-## 2. Web Routes & API Endpoints
+## 2. Technical Details & Architecture
 
+### Concentric Ring Binning Algorithm
+1. Filters activities strictly by selected year and sport group (`cycling`, `running`, `walking`, `swimming`, `skiing`).
+2. Selects workouts meeting $\text{distance} \ge \text{sport threshold}$.
+3. Computes $\text{span} = \text{max\_km} - \text{threshold\_km}$ and selects step $\in \{5, 10, 20, 25, 50, 100, 200, 250, 500\}$ so $\text{span} / \text{step} \le 7$, reserving ring 8 for the longest activity.
+4. Applies an inverse harmonic color ramp culminating in bright lime (`#F7FBE2`) on the outer ring (or derived dynamically from custom `fondoOMeterArcColor`).
+
+### Zero-API Verified KOMs & Trophies
+- KOM counts and ranks 1–10 segment efforts are populated during synchronization (`SyncService.sync()` / `scan-trophies`) into `activities.trophies`, `verified_koms.json`, and `verified_trophies.json`.
+- `/fondo-o-meter` and `/api/fondo_o_meter_data` read exclusively from local DB/cache with **zero on-demand Strava API calls** (naive `achievement_count - pr_count` approximations are strictly prohibited).
+
+---
+
+## 3. Implementation Details & Code Map
+
+| Component | Path | Key Symbols |
+|---|---|---|
+| Aggregation Logic | `src/kinetiqo/web/fondo_o_meter.py` | Smart binning, threshold qualification, trophy aggregation |
+| Export Renderer | `src/kinetiqo/web/renderers/fondo_renderer.py` | Headless Playwright PNG/vector PDF generation |
+| Frontend UI & SVG Engine | `src/kinetiqo/web/templates/fondo_o_meter.html` | Concentric SVG builder, controls, `localStorage` persistence |
+| Verified Trophies Cache | `src/kinetiqo/koms.py` | `load_verified_koms()`, `load_verified_trophies()` |
+
+---
+
+## 4. Web UI, Routes, CLI & Configuration
+
+### Web Routes & API Endpoints
 | URL Route / Endpoint | Method | Purpose |
 |---|---|---|
-| `/fondo-o-meter` | GET | Render the interactive Fondo-o-meter infographic view |
-| `/api/fondo_o_meter_data` | GET | Fetch JSON payload of computed rings, verified KOMs, PRs, and longest activity |
-| `/api/fondo_o_meter/upload` | POST | Upload a custom background photo for Fondo-o-meter |
-| `/api/fondo_o_meter/image` | GET | Serve the cached custom background photo |
-| `/api/fondo_o_meter/image/reset` | POST/DELETE | Reset custom background photo |
-| `/api/fondo_o_meter/export` | POST | Generate pixel-perfect PNG or PDF export via Playwright |
+| `/fondo-o-meter` | GET | Render interactive Fondo-o-meter infographic |
+| `/api/fondo_o_meter_data` | GET | JSON payload of rings, verified KOMs, PRs, trophies, longest ride |
+| `/api/fondo_o_meter/upload` | POST | Upload custom background photo |
+| `/api/fondo_o_meter/image` | GET | Serve cached background photo |
+| `/api/fondo_o_meter/image/reset` | POST, DELETE | Reset custom background photo |
+| `/api/fondo_o_meter/export` | POST | Generate PNG or vector PDF export via Playwright |
+
+### `localStorage` State Keys
+`fondoOMeterSize`, `fondoOMeterYear`, `fondoOMeterGroup`, `fondoOMeterBgColor`, `fondoOMeterTint`, `fondoOMeterOpacity`, `fondoOMeterVignette`, `fondoOMeterFontFamily`, `fondoOMeterTitleFontSize`, `fondoOMeterFontSize`, `fondoOMeterArcColor`, `fondoOMeterArcWidth`, `fondoOMeterArcSize`, `fondoOMeterLogoColor`, `fondoOMeterLogoSize`, `fondoOMeterLogoOpacity`, `fondoOMeterSectionBlur`, `fondoOMeterVisible`, `fondoBoxCollapsed_*`.
 
 ---
 
-## 3. Computation & Binning Algorithm
+## 5. Known Issues, Limitations & Operational Notes
 
-1. **Activity Filtering**: Filters activities strictly by the requested year and sport type group (e.g. `cycling`, `running`, `walking`, `swimming`, `skiing`).
-2. **Threshold Qualification**: Selects all activities where $\text{distance} \ge \text{sport threshold}$.
-3. **Smart Binning**:
-   - Spanning range: $\text{span} = \text{max\_km} - \text{threshold\_km}$.
-   - Step size $\text{step} \in \{5, 10, 20, 25, 50, 100, 200, 250, 500\}$ chosen so that $\text{span} / \text{step} \le 7$.
-   - Up to 7 active bins distributed + 1 outer ring for the absolute longest activity (max 8 rings total).
-4. **Inverse Gradient**:
-   - Innermost ring (lowest distance tier) receives deep harmonic olive tone.
-   - Outermost ring (longest distance) receives brightest lime (`#F7FBE2`).
+- **Trophy Historical Backfill**: Older activities synced before `v2.x` trophy scanning require running `python src/kinetiqo.py scan-trophies --limit <N>` before rank 1–10 counts appear in the Trophies card.
+- **Chromium Dependency**: Server-side PDF/PNG exports require Playwright Chromium.
+
+---
+
+## 6. Visual Artifacts & Related Docs
+
+- Fondo-o-meter Preview: `docs/fondo-o-meter.webp`
+- Related Guides: [docs/mega-stats.md](mega-stats.md), [docs/sync-strava.md](sync-strava.md), [docs/poster.md](poster.md)

@@ -1,146 +1,83 @@
 # Real-Time Synchronization Engine & Architecture
 
-The **Kinetiqo Sync Engine** manages two-way synchronization between the Strava API, external weather providers, and your local relational database warehouse, featuring **Server-Sent Events (SSE)** real-time progress updates, 4-phase ETL pipelining, and strict rate-limit protection.
+> **Document Path**: `docs/sync.md`  
+> **Code Scope**: `src/kinetiqo/sync.py`, `src/kinetiqo/multi_sync.py`, `src/kinetiqo/scheduler.py`, `src/kinetiqo/web/progress.py`, `src/kinetiqo/web/templates/sync.html`  
+> **Concepts Source**: [docs/concepts/garmin-sync.md](concepts/garmin-sync.md)  
+> **Summary**: Unified multi-provider ETL orchestrator coordinating Garmin bidirectional sync, read-only Strava ingestion, historical weather, AI agent evaluation, SSE progress streaming, and DB-locked cron scheduling.
 
 ---
 
-## 1. Overview & Capabilities
+## 1. Functional Overview
 
-- 🔄 **Incremental Fast Sync vs. Full History Audit**:
-  - **Fast Sync**: Rapid 5–15 second check examining the newest 30 activities to pull recent workouts.
-  - **Full Sync**: Comprehensive reconciliation of your entire athletic history, detecting remotely deleted workouts, backfilling missing telemetry streams, updating trophies, and verifying consistency.
-- ⚡ **HTMX & Server-Sent Events (SSE) Reactivity**: Live interactive progress bar streaming current phase, activity name, percent complete, and elapsed time with zero page polling.
-- 🛑 **Graceful Sync Cancellation**: Immediate, safe cancellation of active sync tasks via `/api/sync/stop` or CLI signals without database corruption.
-- 🔒 **Rate-Limit Guardians**:
-  - **Strava API**: Inspects `X-RateLimit-Limit`, `X-RateLimit-Usage`, `X-ReadRateLimit-Limit`, and `X-ReadRateLimit-Usage` headers on every API call. Proactively calculates remaining requests across 15-minute and daily windows, surfacing actionable warnings across both the Web interface and CLI as soon as 90% of any rate limit has been reached (`Strava API rate limit warning: 90% limit has been reached...`).
-  - **Visual Crossing Weather**: In-memory multi-worker shared rate-limit lock automatically halting requests until UTC midnight upon quota exhaustion.
-- 📝 **Comprehensive Audit Logging & Normalized Per-Activity Status**: Emits standardized, structured single-line progress updates combining Strava description update status with normalized tags (`[agent-<name>: <status>]`, `[weather: <status>]`). Execution logs for every sync run are persisted and viewable at `/logs`.
-- 🤖 **Non-Destructive AI Agent Invalidation**: Retriggering evaluates only agent tokens configured in the activity's template, preserves all other cached agents on the activity, retains previous cached text if generation fails with an explicit log warning, and marks the status as `[agent-<name>: error kept cached]`.
-- 🛡️ **Weather Configuration Safeguards**: If `VISUAL_CROSSING_API_KEY` is not configured, the sync UI automatically unchecks and disables "Fetch weather data" and "Resync weather", displaying an informative red tooltip alert.
+- **Multi-Provider Execution Pipeline**: Coordinates `Garmin → Kinetiqo` ingestion first (establishing native FIT streams), `Strava → Kinetiqo` read-only ingestion second, and `Kinetiqo → Garmin` outbound FIT/metadata backporting last.
+- **Visual Sync Direction Summary**: Both `/fastsync` and `/fullsync` display `#sync-directions-summary` showing live enabled/disabled/connected indicators and directional icons (`Garmin ↔ Kinetiqo`, `Strava → Kinetiqo (Read-Only)`).
+- **Fast Sync vs. Full Sync**:
+  - **Fast Sync**: Incremental pass inspecting recent workouts since `day prior to latest` (bounded by configured reconciliation windows).
+  - **Full Sync**: Full-history or `--period` reconciliation updating metadata, missing streams, trophies, and database statistics.
+- **Real-Time SSE Streaming & Cancellation**: Live single-line structured log output pushed over Server-Sent Events (`/api/sync/stream/<job_id>`), with safe mid-run cancellation (`/api/sync/stop/<job_id>`) and PostgreSQL/MySQL/Firebird execution locking (`sync_execution_lock`).
 
 ---
 
-## 2. 4-Phase Synchronization Pipeline
+## 2. Technical Details & Architecture
 
-During a sync pass, each workout progresses through four discrete ETL phases:
+### Pipeline & Normalized Log Format
+1. **Garmin Inbound Pre-Sync** (`Garmin -> Kinetiqo`, when Garmin enabled & connected)
+2. **Strava Summary & Stream Discovery** (when Strava enabled; maps `strava_activity_id -> internal id` via `get_synced_strava_id_map()`)
+3. **Weather Enrichment & AI Agent Evaluation** (`enrich_activity_weather()`, `_retrigger_ai_agents()`, `_update_strava_description()`)
+4. **Verified KOMs & Segment Trophy Scan**
+5. **Garmin Outbound Backport** (`Kinetiqo -> Garmin` FIT upload & metadata push)
+6. **Database Statistics Refresh** (`update_statistics()` on full sync)
 
-```
-┌────────────────────────────────────────────────────────┐
-│ Phase 1: Summary Activities Discovery                  │
-│ GET /api/v3/athlete/activities (Paging, 30-200/page)    │
-└──────────────────────────┬─────────────────────────────┘
-                           │
-                           ▼
-┌────────────────────────────────────────────────────────┐
-│ Phase 2: Detailed Workouts & Telemetry Streams         │
-│ GET /api/v3/activities/{id} & /streams (1 Hz sensor)   │
-└──────────────────────────┬─────────────────────────────┘
-                           │
-                           ▼
-┌────────────────────────────────────────────────────────┐
-│ Phase 3: True Verified KOMs & Segment Trophies         │
-│ GET /api/v3/athletes/{id}/koms & segment_efforts       │
-└──────────────────────────┬─────────────────────────────┘
-                           │
-                           ▼
-┌────────────────────────────────────────────────────────┐
-│ Phase 4: Historical Weather & Headwind Enrichment      │
-│ Visual Crossing Timeline API & Route Bearing           │
-└────────────────────────────────────────────────────────┘
-```
-
-### Phase Details:
-1. **Phase 1: Summary Discovery**: Fetches activity summaries, checks for existing records in the database, and identifies new or modified workouts.
-2. **Phase 2: Detailed Streams**: Downloads full sensor time-series (time, lat/lng, distance, altitude, velocity, heart rate, cadence, watts, temperature, moving, grade).
-3. **Phase 3: Verified KOMs & Trophies**: Queries Strava's athlete KOM endpoint to retrieve true King of the Mountains crowns, and parses detailed segment efforts to log top-10 leaderboard trophies.
-4. **Phase 4: Weather Enrichment**: If enabled, requests historical hourly weather at the activity midpoint and calculates route headwind vectors via Visual Crossing Timeline API (1,000 free records/day from [visualcrossing.com/weather-api](https://www.visualcrossing.com/weather-api); see [docs/weather.md](weather.md)).
-
----
-
-## 3. Normalized Sync Log Specification & Tag Taxonomy
-
-During synchronization, each activity outputs a clean, single-line progress update formatted as:
-
+Per-activity progress output uses normalized status tags:
 ```text
 [{i}/{total}] ({percent}%) {name} ({sport}){trophies}{desc_status} [agent-<name>: <status>] [weather: <status>]
 ```
-
-### Ordering Rule
-The regular Strava description update status (`{desc_status}`) appears **first**, followed by standardized square-bracket status tags for AI agents and weather:
-- `| Strava description updated` — Fresh description content was rendered and successfully written to Strava via the API.
-- `| Skipping Strava description update` — Description update was skipped (unchanged, sport has no template, or OAuth write scope absent).
-- `| Strava description deferred: weather unavailable` — Template requires weather placeholders (`{{weather-*}}`), but weather was not yet available.
-
-### Standardized Status Tags
-
-#### AI Agent Status Tags (`[agent-<name>: <status>]`)
-| Tag | Meaning |
-|---|---|
-| `[agent-<name>: cache]` | Successfully read and reused existing cached response from local database. |
-| `[agent-<name>: refreshed]` | Fresh response generated by the AI provider and persisted to the database. |
-| `[agent-<name>: error kept cached]` | Generation failed/timed out, but previous cached response was **retained**; logged a warning. |
-| `[agent-<name>: error]` | Generation failed with no prior cached response available to fall back to. |
-
-> **Non-Destructive Invalidation:** When **Retrigger AI agents** is active, cache invalidation is per activity and per agent token. Retriggering only touches tokens present in that activity's sport template; any other agent responses cached on that activity are **preserved**. Invalidation only occurs upon successfully fetching a non-empty response. If regeneration fails, the previous response is kept and logged as a warning.
-
-#### Weather Status Tags (`[weather: <status>]`)
-| Tag | Meaning |
-|---|---|
-| `[weather: cache]` | Weather already existed in the database and was reused (no API query made). |
-| `[weather: refreshed]` | Fresh hourly weather successfully retrieved from Visual Crossing and saved to DB. |
-| `[weather: deferred]` | Deferred because Visual Crossing rate limit was exhausted, GPS route did not cover sample, or template deferred. |
-| `[weather: error - indoor activity]` | Weather skipped because the activity is indoor/virtual (VirtualRide, Treadmill, etc.). |
-| `[weather: error - no GPS route]` | Weather skipped because no GPS route coordinates exist for this activity. |
-| `[weather: error]` | Weather provider error or network failure. |
-
-#### Weather Configuration Safeguards
-When `VISUAL_CROSSING_API_KEY` is unset or empty:
-- **"Fetch weather data"** and **"Resync weather"** checkboxes are disabled and forced unchecked in the UI.
-- The `(i)` tooltip beside both options displays red text: `Weather is not configured. Please provide VISUAL_CROSSING_API_KEY<br>`.
-- Server endpoints (`/fastsync`, `/fullsync`, `/sync/start/<type>`) automatically force weather processing off.
+- `{desc_status}`: `| Strava description updated`, `| Skipping Strava description update`, or `| Strava description deferred: weather unavailable`.
+- `[agent-<name>: <status>]`: `cache`, `refreshed`, `error kept cached`, or `error`.
+- `[weather: <status>]`: `cache`, `refreshed`, `deferred`, `error - indoor activity`, `error - no GPS route`, or `error`.
 
 ---
 
-## 4. Web Routes & API Endpoints
+## 3. Implementation Details & Code Map
+
+| Component | Path | Key Symbols |
+|---|---|---|
+| Unified Sync Service | `src/kinetiqo/sync.py` | `SyncService`, `sync()`, `run_multi_sync()` |
+| Bidirectional Coordinator | `src/kinetiqo/multi_sync.py` | `MultiProviderSyncCoordinator`, `_ingest_provider()`, `_run_kinetiqo_to_garmin()` |
+| DB-Locked Scheduler | `src/kinetiqo/scheduler.py` | `SyncScheduler`, `evaluate_once()`, `cron_matches()` |
+| SSE Progress & Job Store | `src/kinetiqo/web/progress.py`, `src/kinetiqo/web/app.py` | `sync_execution_lock`, `_build_sync_flow_summary()`, `/sync/start/<type>` |
+| Sync & Options Templates | `src/kinetiqo/web/templates/sync.html`, `src/kinetiqo/web/templates/sync_options.html` | `#sync-directions-summary`, SSE stream viewer, provider header toggles |
+
+---
+
+## 4. Web UI, Routes, CLI & Configuration
 
 | URL Route / Endpoint | Method | Purpose |
 |---|---|---|
-| `/fastsync` | GET | Render the Fast Sync UI page |
-| `/fullsync` | GET | Render the Full Sync UI page |
-| `/sync/start/<type>` | POST | Start sync job (`fast` or `full`) and return HTMX SSE progress container |
-| `/api/sync/stream/<job_id>` | GET | Server-Sent Events (SSE) real-time event stream |
-| `/api/sync/stop` | POST | Cancel active synchronization operation |
-| `/logs` | GET | View sync execution history and audit logs |
-
----
-
-## 5. CLI Execution
-
-Sync operations can be executed directly from terminal or automated cron jobs:
+| `/fastsync`, `/fullsync` | GET | Render Sync UI with active direction flow banner and weather/AI toggles |
+| `/sync/start/<type>` | POST | Start asynchronous `fast` or `full` sync job and connect SSE container |
+| `/api/sync/stream/<job_id>` | GET | Replay & stream SSE progress log events |
+| `/api/sync/stop/<job_id>` | POST | Signal active job cancellation |
+| `/logs` | GET | Inspect persisted sync audit logs |
 
 ```bash
-# Incremental fast sync
-python src/kinetiqo.py sync --fast
-
-# Full sync audit
-python src/kinetiqo.py sync
-
-# Full sync limited to last 30 days
-python src/kinetiqo.py sync --period 30d
-
-# Sync skipping Strava description updates
-python src/kinetiqo.py sync --no-update-strava-description
-
-# Sync skipping weather enrichment
-python src/kinetiqo.py sync --no-weather-data
-
-# Sync retriggering AI agents
-python src/kinetiqo.py sync --retrigger-ai-agents
+python src/kinetiqo.py sync --fast-sync
+python src/kinetiqo.py sync --full-sync --period 30d
+python src/kinetiqo.py scheduler --once
 ```
 
 ---
 
-## 6. Visual Artifacts
+## 5. Known Issues, Limitations & Operational Notes
 
-- Real-Time SSE Sync Progress Bar: `docs/activities-sync.webp`
+- **Mutual Exclusion Locks**: `SyncService.sync()` acquires lock key `'global'` while `MultiProviderSyncCoordinator.run()` acquires `'sync_execution'` in `sync_execution_lock` (preventing concurrent syncs from colliding without deadlocking coordinated sub-calls).
+- **End-to-End Cancellation (`Stop Sync`)**: `/api/sync/stop/<job_id>` (backed by `sync_jobs.cancel_requested`, `data-sync-job-id` on `#start-sync-btn`/`#sync-log-area`, and `/api/sync/stop` fallback) propagates `should_stop()` across Garmin inbound, Strava ingestion/KOM backfill, weather enrichment, and Garmin outbound loops.
+- **Provider-Specific Details**: Dedicated documentation for Garmin and Strava flows lives in [docs/sync-garmin.md](sync-garmin.md) and [docs/sync-strava.md](sync-strava.md).
 
+---
+
+## 6. Visual Artifacts & Related Docs
+
+- Activity Sync Progress: `docs/activities-sync.webp`
+- Provider Guides: [docs/sync-garmin.md](sync-garmin.md), [docs/sync-strava.md](sync-strava.md)
+- Related Guides: [docs/UPDATE_STRAVA.md](UPDATE_STRAVA.md), [docs/weather.md](weather.md), [docs/cli.md](cli.md)

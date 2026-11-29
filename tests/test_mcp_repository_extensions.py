@@ -139,12 +139,12 @@ class TestPostgresqlMcpExtensions(unittest.TestCase):
 
         # Verify SQL execution parameters used %s
         sql, params = self.mock_cur.execute.call_args[0]
-        self.assertIn("SELECT activity_id", sql)
-        self.assertIn("athlete_id = %s", sql)
+        self.assertIn("SELECT id,", sql)
+        self.assertIn("profile_id = %s", sql)
         self.assertIn("distance >= %s", sql)
         self.assertIn("distance <= %s", sql)
         self.assertIn("name ILIKE %s", sql)
-        self.assertIn("CAST(activity_id AS TEXT) LIKE %s", sql)
+        self.assertIn("CAST(id AS TEXT) LIKE %s", sql)
         self.assertIn("ORDER BY distance DESC", sql)
         self.assertIn(10000.0, params)
         self.assertIn(100000.0, params)
@@ -163,9 +163,9 @@ class TestPostgresqlMcpExtensions(unittest.TestCase):
         )
         sql, params = self.mock_cur.execute.call_args[0]
         self.assertIn("name ILIKE %s", sql)
-        self.assertIn("CAST(activity_id AS TEXT) LIKE %s", sql)
+        self.assertIn("CAST(id AS TEXT) LIKE %s", sql)
         self.assertIn("%Jonas%", params)
-        self.assertEqual(params.count("%Jonas%"), 4)
+        self.assertEqual(params.count("%Jonas%"), 6)
         self.assertIn("distance >= %s", sql)
         self.assertIn(5000.0, params)
         self.assertIn("total_elevation_gain >= %s", sql)
@@ -283,7 +283,7 @@ class TestMySQLMcpExtensions(unittest.TestCase):
 
         sql, params = self.mock_cur.execute.call_args[0]
         self.assertIn("name LIKE %s", sql)
-        self.assertIn("CAST(activity_id AS CHAR) LIKE %s", sql)
+        self.assertIn("CAST(id AS CHAR) LIKE %s", sql)
         self.assertIn("average_watts >= %s", sql)
         self.assertIn("average_watts <= %s", sql)
 
@@ -309,7 +309,7 @@ class TestFirebirdMcpExtensions(unittest.TestCase):
 
     def test_firebird_search_activities(self):
         self.mock_cur.description = [
-            ("activity_id",), ("name",), ("sport",), ("athlete_id",), ("distance",),
+            ("id",), ("name",), ("sport",), ("profile_id",), ("distance",),
             ("moving_time",), ("elapsed_time",), ("total_elevation_gain",), ("start_date",),
             ("average_speed",), ("max_speed",), ("average_heartrate",), ("max_heartrate",),
             ("average_cadence",), ("average_watts",), ("max_watts",), ("weighted_average_watts",),
@@ -326,7 +326,7 @@ class TestFirebirdMcpExtensions(unittest.TestCase):
         ]
 
         activities, next_cursor, has_more = self.repo.search_activities(
-            athlete_id=3,
+            profile_id=3,
             filters={"keyword": "301", "min_elevation_m": 500.0, "sort_by": "elevation", "sort_order": "desc"},
             limit=5,
         )
@@ -334,14 +334,14 @@ class TestFirebirdMcpExtensions(unittest.TestCase):
         self.assertEqual(len(activities), 1)
         self.assertFalse(has_more)
         self.assertIsNone(next_cursor)
-        self.assertEqual(activities[0]["activity_id"], 301)
+        self.assertEqual(activities[0]["id"], 301)
         self.assertIn("2026-07-01", activities[0]["start_date"])
 
         sql, params = self.mock_cur.execute.call_args[0]
         self.assertIn('SELECT FIRST 6', sql)
-        self.assertIn('"athlete_id" = ?', sql)
+        self.assertIn('"profile_id" = ?', sql)
         self.assertIn('"total_elevation_gain" >= ?', sql)
-        self.assertIn('CAST("activity_id" AS VARCHAR(20)) LIKE ?', sql)
+        self.assertIn('CAST("id" AS VARCHAR(20)) LIKE ?', sql)
         self.assertIn('ORDER BY "total_elevation_gain" DESC', sql)
 
 

@@ -417,6 +417,7 @@
                 <th class="py-3 px-4 w-24">Workout Type</th>
                 <th class="py-3 px-4 w-44">AI Analysis</th>
                 <th class="py-3 px-4 w-32">Link to Strava</th>
+                <th class="py-3 px-4 w-32">Link to Garmin</th>
                 <th class="py-3 px-4 w-20 text-center">Poster</th>
                 <th class="py-3 px-4 w-20 text-center">Delete</th>
             </tr>
@@ -517,7 +518,7 @@
     const COLUMN_STORAGE_KEY = 'activities_column_selection';
     const COLUMN_ORDER_KEY = 'activities_column_order';
     const SORT_STORAGE_KEY = 'activities_sort_order';
-    const SCHEMA_VERSION_KEY = 'activities_schema_v7';
+    const SCHEMA_VERSION_KEY = 'activities_schema_v8';
 
     var columnDefs = [
         { label: 'Select', mandatory: true, selectable: false, visible: true, default: true, defaultOrder: 0, defaultSort: null }, //  0
@@ -547,8 +548,9 @@
         { label: 'Workout Type', mandatory: false, selectable: true, visible: true, default: false, defaultOrder: 24, defaultSort: null }, // 24
         { label: 'AI Analysis', mandatory: false, selectable: true, visible: true, default: false, defaultOrder: 25, defaultSort: null }, // 25
         { label: 'View on Strava', mandatory: false, selectable: true, visible: true, default: true, defaultOrder: 26, defaultSort: null }, // 26
-        { label: 'Poster', mandatory: false, selectable: true, visible: true, default: true, defaultOrder: 27, defaultSort: null }, // 27
-        { label: 'Actions', mandatory: true, selectable: false, visible: true, default: true, defaultOrder: 28, defaultSort: null }  // 28
+        { label: 'Link to Garmin', mandatory: false, selectable: true, visible: true, default: false, defaultOrder: 27, defaultSort: null }, // 27
+        { label: 'Poster', mandatory: false, selectable: true, visible: true, default: true, defaultOrder: 28, defaultSort: null }, // 28
+        { label: 'Actions', mandatory: true, selectable: false, visible: true, default: true, defaultOrder: 29, defaultSort: null }  // 29
     ];
 
     // ─── Defaults ─────────────────────────────────────────────────────────────────
@@ -610,7 +612,7 @@
     // Rebuilds the footer <tr> to match the currently visible columns in their
     // current visual order (from ColReorder). Sum cells (Distance/Elevation/
     // Moving Time) appear at their correct positions; everything else is empty.
-    // The fixed columns (Select=0, Name=1, Actions=27) are always at the ends.
+    // The fixed columns (Select=0, Name=1, Actions=29) are always at the ends.
     var _lastTotals = { distance: '0.0', elevation: '0.00', movingTime: '00:00:00' };
 
     function recalculateFooterColspans() {
@@ -1221,7 +1223,16 @@
                     "data": null,
                     "orderable": false,
                     "render": function (data, type, row) {
-                        return `<a href="https://www.strava.com/activities/${row.id}" target="_blank" rel="noopener noreferrer" class="text-blue-600 hover:text-blue-800 hover:underline">View on Strava</a>`;
+                        if (!row.strava_activity_id) return '<span class="text-gray-400">—</span>';
+                        return `<a href="https://www.strava.com/activities/${row.strava_activity_id}" target="_blank" rel="noopener noreferrer" class="text-blue-600 hover:text-blue-800 hover:underline">View on Strava</a>`;
+                    }
+                },
+                {
+                    "data": null,
+                    "orderable": false,
+                    "render": function (data, type, row) {
+                        if (!row.garmin_activity_id) return '<span class="text-gray-400">—</span>';
+                        return `<a href="https://connect.garmin.com/modern/activity/${row.garmin_activity_id}" target="_blank" rel="noopener noreferrer" class="text-blue-600 hover:text-blue-800 hover:underline">View on Garmin</a>`;
                     }
                 },
                 {
@@ -1923,7 +1934,7 @@
                 if (selectedData.length === 0) return;
 
                 // Columns whose content cannot be meaningfully exported (UI-only)
-                const SKIP_COLS = new Set([0, 27, 28]); // Select checkbox, Poster, Actions/Delete
+                const SKIP_COLS = new Set([0, 28, 29]); // Select checkbox, Poster, Actions/Delete
 
                 // Per-column data extractor: originalColIndex → function(row) → cell value
                 // Mirrors the render logic in the DataTables column definitions above.
@@ -1974,7 +1985,8 @@
                             return String(row.ai_responses);
                         }
                     },
-                    26: row => 'https://www.strava.com/activities/' + row.id
+                    26: row => row.strava_activity_id ? ('https://www.strava.com/activities/' + row.strava_activity_id) : '',
+                    27: row => row.garmin_activity_id ? ('https://connect.garmin.com/modern/activity/' + row.garmin_activity_id) : ''
                 };
 
                 // Determine which columns to export: current visual order, visible, and exportable

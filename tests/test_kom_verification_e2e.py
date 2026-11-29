@@ -232,12 +232,12 @@ class TestKOMCalculationLogic(unittest.TestCase):
             def __init__(self):
                 self.sql = None
                 self.params = None
-                self.description = [('activity_id',), ('name',), ('sport',), ('start_date',), ('achievement_count',), ('pr_count',), ('trophies',)]
+                self.description = [('id',), ('strava_activity_id',), ('name',), ('sport',), ('start_date',), ('achievement_count',), ('pr_count',), ('trophies',)]
             def execute(self, sql, params=None):
                 self.sql = sql
                 self.params = params
             def fetchall(self):
-                return [(19552952131, 'Ride 1', 'Ride', '2026-08-01T10:00:00Z', 2, 1, None)]
+                return [(19552952131, 19552952131, 'Ride 1', 'Ride', '2026-08-01T10:00:00Z', 2, 1, None)]
             def __enter__(self):
                 return self
             def __exit__(self, *args):

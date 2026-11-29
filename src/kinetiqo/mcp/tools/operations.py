@@ -232,6 +232,28 @@ def kinetiqo_update_strava_description(
             "Either custom_description or a valid preview_id (starting with 'prev_') is required",
         )
 
+    # Resolve internal activity -> external Strava activity ID
+    act = None
+    try:
+        if hasattr(repo, "get_activity_detail"):
+            act = repo.get_activity_detail(activity_id)
+        if not act and hasattr(repo, "get_activities_by_ids"):
+            acts = repo.get_activities_by_ids([str(activity_id)])
+            act = acts[0] if acts else None
+    except Exception:
+        act = None
+
+    if act and isinstance(act, dict) and "strava_activity_id" in act:
+        strava_target_id = act.get("strava_activity_id")
+        if not strava_target_id:
+            return create_error_envelope(
+                ERROR_INVALID_ARGUMENT,
+                f"Activity {activity_id} is not linked to a Strava activity",
+            )
+        target_strava_id = str(strava_target_id)
+    else:
+        target_strava_id = str(activity_id)
+
     # Attempt publishing to Strava if StravaClient is available / mocked
     strava_response = None
     try:
@@ -242,13 +264,14 @@ def kinetiqo_update_strava_description(
             and getattr(config, "client_id", None)
         ):
             client = StravaClient(config, repo)
-            strava_response = client.update_activity_description(str(activity_id), text_to_publish)
+            strava_response = client.update_activity_description(target_strava_id, text_to_publish)
     except Exception as e:
         logger.warning(f"Strava update description failed: {e}")
         return create_error_envelope(ERROR_INVALID_ARGUMENT, f"Failed updating Strava description: {e}")
 
     payload: Dict[str, Any] = {
         "activity_id": str(activity_id),
+        "strava_activity_id": target_strava_id,
         "published": True,
         "message": "Description published successfully",
         "description": text_to_publish,
@@ -296,7 +319,7 @@ def kinetiqo_update_athlete_profile(
             repo.update_profile(updates)
         elif hasattr(repo, "upsert_profile"):
             existing = repo.get_profile() or {}
-            athlete_id = int(existing.get("athlete_id") or existing.get("id") or 1)
+            profile_id = int(existing.get("id") or existing.get("profile_id") or existing.get("athlete_id") or 1)
             first_name = str(existing.get("first_name") or "")
             last_name = str(existing.get("last_name") or "")
             cur_weight = float(existing.get("weight") or 70.0)
@@ -314,7 +337,7 @@ def kinetiqo_update_athlete_profile(
                 )
             }
             repo.upsert_profile(
-                athlete_id=athlete_id,
+                profile_id,
                 first_name=first_name,
                 last_name=last_name,
                 weight=new_weight,

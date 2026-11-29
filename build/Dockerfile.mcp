@@ -26,7 +26,17 @@ RUN pip install --only-binary=:all: --no-cache-dir --no-compile --prefix=/instal
     && find /install -name "*.pyo" -delete
 
 # -----------------------------------------------------------------------------
-# Stage 2: Runtime — application with web + cron + FastMCP enabled
+# Stage 1b: Isolated Garmin MCP Builder (installed cleanly outside requirements.txt)
+# -----------------------------------------------------------------------------
+FROM python:3.14-slim AS garmin_mcp_builder
+ARG GARMIN_MCP_REF=main
+RUN apt-get update && apt-get install -y --no-install-recommends git \
+    && pip install --no-cache-dir --no-compile --target=/opt/garmin-mcp "git+https://github.com/taxuspt/garmin_mcp.git@${GARMIN_MCP_REF}" \
+    && rm -rf /var/lib/apt/lists/* \
+    && find /opt/garmin-mcp -type d -name "__pycache__" -exec rm -rf {} + 2>/dev/null || true
+
+# -----------------------------------------------------------------------------
+# Stage 2: Runtime — application with web + in-app scheduler + FastMCP enabled
 # -----------------------------------------------------------------------------
 FROM kinetiqo/firebird-python:3.14
 
@@ -44,12 +54,15 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     MCP_PORT=8000 \
     MCP_HOST=0.0.0.0 \
     MCP_TRANSPORT=sse \
+    GARMIN_MCP_PYTHONPATH=/opt/garmin-mcp \
+    GARMINTOKENS=/tmp/kinetiqo-garmintokens \
     PYTHONPATH=/usr/local/lib/python3.14/site-packages
 
 WORKDIR /app
 
-# Copy installed Python packages from builder
+# Copy installed Python packages from builders
 COPY --from=builder /install /usr/local
+COPY --from=garmin_mcp_builder /opt/garmin-mcp /opt/garmin-mcp
 
 # Copy application source and entrypoint
 COPY src ./

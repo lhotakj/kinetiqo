@@ -1,60 +1,54 @@
 # Activity Goals & Target Tracking
 
-Kinetiqo enables athletes to define, track, and pacing-forecast distance and elevation training targets across **weekly**, **monthly**, and **yearly** cycles, segmented by sport discipline.
+> **Document Path**: `docs/goals.md`  
+> **Code Scope**: `src/kinetiqo/web/app.py`, `src/kinetiqo/web/templates/profile.html`, `src/kinetiqo/db/repository.py`, `src/kinetiqo/db/schema.py`  
+> **Concepts Source**: None — implemented directly  
+> **Summary**: Multi-period, sport-segmented distance and cumulative elevation goal tracking with calendar pacing feedback and MCP integration.
 
 ---
 
-## 1. Overview & Capabilities
+## 1. Functional Overview
 
-- 🎯 **Multi-Interval Tracking**: Configure independent targets for:
-  - **Weekly Goals**: Short-term consistency (Monday through Sunday).
-  - **Monthly Goals**: Mid-term progression (1st through last day of calendar month).
-  - **Yearly Goals**: Long-term annual season targets (January 1 through December 31).
-- 🚴 **Sport-Specific Segmentation**: Set dedicated goals for:
-  - **Cycling**: Road, Gravel, Mountain Bike, Virtual Ride, and E-Bike.
-  - **Running**: Road Run, Trail Run, and Track.
-  - **Walking & Hiking**: Outdoor walks, treks, and mountaineering.
-  - **Swimming**: Pool and open water distance.
-  - **Winter Sports**: Cross-country, alpine, and backcountry skiing.
-- ⛰️ **Dual Metric Tracking**: Track both **Distance** (km / miles) and cumulative **Elevation Gain** (meters / feet).
-- 📊 **Dynamic Pacing & Progress Bars**: Visual completion bars indicating:
-  - Percentage achieved to date.
-  - Remaining distance and vertical meters required to reach target.
-  - Expected pacing vs. elapsed calendar time (ahead or behind schedule).
+- **Weekly, Monthly & Yearly Targets**: Independent goals across weekly (Mon–Sun), monthly (calendar month), and yearly (Jan 1–Dec 31) windows.
+- **Sport-Specific Segmentation**: Configure separate targets per activity group/sport (`Ride`, `Run`, `Walk`/`Hike`, `Swim`, winter sports).
+- **Dual Metrics & Live Pacing**: Tracks both cumulative distance (km) and vertical elevation gain (m), showing percent complete, remaining budget, and ahead/behind calendar pace.
 
 ---
 
-## 2. Web Routes & API Endpoints
+## 2. Technical Details & Architecture
+
+- Stored in `activity_goals` / `goals` tables across PostgreSQL, MySQL, and Firebird (`profile_id`, `name`, `period`, `activity_types`, `distance_km`, `elevation_m`).
+- Supports calendar-elapsed pacing calculations for both the Profile dashboard (`/profile`) and `UPDATE_STRAVA_*` milestone placeholders (see [docs/UPDATE_STRAVA.md](UPDATE_STRAVA.md)).
+
+---
+
+## 3. Implementation Details & Code Map
+
+| Component | Path | Key Symbols |
+|---|---|---|
+| Goal Repository Methods | `src/kinetiqo/db/repository.py`, `postgresql.py`, `mysql.py`, `firebird.py` | `get_activity_goals()`, `add_activity_goal()`, `update_activity_goal()`, `delete_activity_goal()`, `get_activities_goals_data()` |
+| Profile Goals UI | `src/kinetiqo/web/templates/profile.html` | Goal creation/edit controls and progress bars |
+| Web API | `src/kinetiqo/web/app.py` | `/profile`, `/api/goals` |
+| MCP Tools | `src/kinetiqo/mcp/tools/` | `kinetiqo_get_training_goals`, `kinetiqo_update_training_goals` (`KINETIQO_MCP_ALLOW_PROFILE_WRITE=1`) |
+
+---
+
+## 4. Web UI, Routes, CLI & Configuration
 
 | URL Route / Endpoint | Method | Purpose |
 |---|---|---|
-| `/profile` | GET | View active goals, completion progress bars, and pacing widgets |
-| `/api/goals` | GET | Fetch active goal targets and progress statistics |
-| `/api/goals` | PUT / POST | Update distance and elevation goals per sport type and timeframe |
+| `/profile` | GET | View and edit athlete profile, FTP, and training goals |
+| `/api/goals` | GET, POST, PUT | Fetch or create/update sport-specific weekly/monthly/yearly targets |
 
 ---
 
-## 3. Database Schema
+## 5. Known Issues, Limitations & Operational Notes
 
-Goals are persisted in the `goals` table across all three database backends (PostgreSQL, MySQL, Firebird):
-- `goal_id`: Primary key.
-- `athlete_id`: Foreign key referencing the athlete.
-- `sport_type`: Discipline identifier (`Ride`, `Run`, `Hike`, `Swim`, etc.).
-- `period_type`: Target timeframe (`weekly`, `monthly`, `yearly`).
-- `target_distance`: Distance in meters.
-- `target_elevation`: Elevation in meters.
+- **Write Gating in MCP**: `kinetiqo_update_training_goals` is disabled unless `KINETIQO_MCP_ALLOW_PROFILE_WRITE=1` is set on the MCP server.
 
 ---
 
-## 4. MCP & AI Integration
-
-The Model Context Protocol server exposes:
-- `kinetiqo_get_training_goals`: Returns active weekly, monthly, and yearly goals, progress percentages, and current pacing status to AI assistants for training advice and motivational check-ins.
-- `kinetiqo_update_training_goals`: Allows AI assistants to update athlete distance/elevation training targets (gated behind `KINETIQO_MCP_ALLOW_PROFILE_WRITE=1`).
-
----
-
-## 5. Visual Artifacts
+## 6. Visual Artifacts & Related Docs
 
 - Athlete Profile & Target Goals: `docs/settings.webp`
-
+- Related Guides: [docs/UPDATE_STRAVA.md](UPDATE_STRAVA.md), [docs/MCP.md](MCP.md), [docs/DATABASE.md](DATABASE.md)

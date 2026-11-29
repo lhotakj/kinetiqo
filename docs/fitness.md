@@ -1,66 +1,71 @@
 # Fitness & Freshness (CTL / ATL / TSB)
 
-The **Fitness & Freshness** module models training load, physical fatigue, and race readiness using the classic **Banister Impulse-Response Model** powered by high-performance **pandas** time-series calculations.
+> **Document Path**: `docs/fitness.md`  
+> **Code Scope**: `src/kinetiqo/analytics/fitness.py`, `src/kinetiqo/web/fitness.py`, `src/kinetiqo/web/templates/fitness.html`, `src/kinetiqo/web/app.py`  
+> **Concepts Source**: None — implemented directly  
+> **Summary**: Models long-term fitness (CTL), short-term fatigue (ATL), and race readiness (TSB) using Banister Impulse-Response equations over pandas time series.
 
 ---
 
-## 1. Overview & Capabilities
+## 1. Functional Overview
 
-- 📈 **Banister Impulse-Response Engine**: Tracks your fitness trajectory across seasons using daily training impulse derived from Strava Suffer Scores (Relative Effort) or heart rate/power metrics.
-- 🏋️ **Chronic Training Load (CTL / Fitness)**: 42-day exponentially weighted moving average reflecting long-term aerobic conditioning and training volume.
-- ⚡ **Acute Training Load (ATL / Fatigue)**: 7-day exponentially weighted moving average reflecting short-term fatigue and recent hard efforts.
-- 🎯 **Training Stress Balance (TSB / Form)**: The mathematical difference ($\text{CTL} - \text{ATL}$) determining whether your body is fatigued, primed for racing, or detraining.
-- 📊 **Interactive Chart.js Visualization**: Zoomable, pannable multi-axis timeline with color-coded form zones, daily workout markers, and moving averages.
-- 🤖 **AI Coach Integration**: AI assistants can query your active CTL, ATL, and TSB via MCP to diagnose overreaching, evaluate taper quality, or recommend rest days.
+- **Banister Impulse-Response Engine**: Tracks daily training load across seasons using Strava Suffer Scores (Relative Effort) or HR/power-derived impulse.
+- **Chronic Training Load (CTL / Fitness)**: 42-day exponentially weighted moving average tracking long-term aerobic conditioning.
+- **Acute Training Load (ATL / Fatigue)**: 7-day exponentially weighted moving average capturing short-term fatigue.
+- **Training Stress Balance (TSB / Form)**: Daily freshness balance ($\text{CTL} - \text{ATL}$) with color-coded form zones.
+- **Interactive Chart.js Dashboard & AI Tooling**: Zoomable timeline at `/fitness` plus `kinetiqo_get_fitness_and_freshness` MCP tool exposure.
 
 ---
 
-## 2. Mathematical Modeling & Formulas
+## 2. Technical Details & Architecture
 
-Training load accumulation follows the standard exponential impulse-response equations:
+### Mathematical Equations
+$$\text{CTL}_t = \text{CTL}_{t-1} + (\text{Load}_t - \text{CTL}_{t-1}) \times \left(1 - e^{-1 / \tau_{\text{CTL}}}\right), \quad \tau_{\text{CTL}} = 42 \text{ days}$$
 
-$$\text{CTL}_t = \text{CTL}_{t-1} + (\text{Load}_t - \text{CTL}_{t-1}) \times \left(1 - e^{-1 / \tau_{\text{CTL}}}\right)$$
-
-$$\text{ATL}_t = \text{ATL}_{t-1} + (\text{Load}_t - \text{ATL}_{t-1}) \times \left(1 - e^{-1 / \tau_{\text{ATL}}}\right)$$
+$$\text{ATL}_t = \text{ATL}_{t-1} + (\text{Load}_t - \text{ATL}_{t-1}) \times \left(1 - e^{-1 / \tau_{\text{ATL}}}\right), \quad \tau_{\text{ATL}} = 7 \text{ days}$$
 
 $$\text{TSB}_t = \text{CTL}_t - \text{ATL}_t$$
 
-### Default Time Constants:
-- **$\tau_{\text{CTL}} = 42$ days**: Represents the rate of adaptation and aerobic fitness decay.
-- **$\tau_{\text{ATL}} = 7$ days**: Represents rapid fatigue accumulation and recovery kinetics.
-
----
-
-## 3. Training Form Zones & Interpretation
-
-| Form (TSB) Range | Zone State | Interpretation & Coaching Recommendations |
+### Form Zones
+| Form (TSB) Range | Zone State | Coaching Interpretation |
 |---|---|---|
-| **$> +25$** | **Transition / Detraining** | Extended rest or illness. High freshness, but aerobic fitness (CTL) is actively decaying. |
-| **$+5$ to $+25$** | **Peak Race Form** | **Optimal performance window**. Freshness is maximized while preserving high base fitness. Ideal for goal events. |
-| **$-10$ to $+5$** | **Maintenance / Neutral** | Steady-state training. Balanced fatigue and fitness; good for regular group rides or tempo workouts. |
-| **$-30$ to $-10$** | **Productive Overreaching** | **Optimal training stimulation**. High stimulus builds long-term fitness. Sustainable for 2–3 week blocks before deloading. |
-| **$< -30$** | **Excessive Fatigue** | **High injury & illness risk**. Severe physical strain; prioritize sleep, active recovery, or full rest days immediately. |
+| **$> +25$** | Transition / Detraining | Extended rest or illness; high freshness, decaying base fitness |
+| **$+5$ to $+25$** | Peak Race Form | Optimal performance taper window |
+| **$-10$ to $+5$** | Maintenance / Neutral | Steady training load and balanced fatigue |
+| **$-30$ to $-10$** | Productive Overreaching | High training stimulus building aerobic capacity |
+| **$< -30$** | Excessive Fatigue | High overtraining/injury risk; recovery advised |
 
 ---
 
-## 4. Web Routes & API Endpoints
+## 3. Implementation Details & Code Map
+
+| Component | Path | Purpose |
+|---|---|---|
+| Core CTL/ATL/TSB Engine | `src/kinetiqo/analytics/fitness.py` | Pandas daily resampling and Banister EWMA computation |
+| Web Integration Helper | `src/kinetiqo/web/fitness.py` | Formats series & date ranges for Chart.js |
+| Frontend Template | `src/kinetiqo/web/templates/fitness.html` | Multi-axis Chart.js visualization |
+| Route & API | `src/kinetiqo/web/app.py` | `/fitness`, `/api/fitness_data` |
+| MCP Tool | `src/kinetiqo/mcp/tools/physiology.py` | `kinetiqo_get_fitness_and_freshness` |
+
+---
+
+## 4. Web UI, Routes, CLI & Configuration
 
 | URL Route / Endpoint | Method | Purpose |
 |---|---|---|
-| `/fitness` | GET | Render the interactive Chart.js Fitness & Freshness dashboard |
-| `/api/fitness_data` | GET | Fetch daily CTL, ATL, TSB time series with start/end date filter parameters |
+| `/fitness` | GET | Render interactive Fitness & Freshness Chart.js dashboard |
+| `/api/fitness_data` | GET | Fetch daily CTL, ATL, TSB series with date/sport filters |
 
 ---
 
-## 5. MCP & AI Integration
+## 5. Known Issues, Limitations & Operational Notes
 
-The Model Context Protocol server exposes:
-- `kinetiqo_get_fitness_and_freshness`: Returns current and historical CTL, ATL, and TSB values, training impulse sums, and physiological form interpretations.
+- **Training Load Input**: Requires activities with recorded Suffer Score or HR/power effort values; days without qualifying activities contribute `0` impulse while exponentially decaying CTL/ATL.
 
 ---
 
-## 6. Visual Artifacts
+## 6. Visual Artifacts & Related Docs
 
 - Fitness & Freshness Timeline: `docs/chart-dark.webp`
 - Fitness Overview Widget: `docs/fitness.webp`
-
+- Related Guides: [docs/power.md](power.md), [docs/ftp-vo2max.md](ftp-vo2max.md), [docs/MCP.md](MCP.md)

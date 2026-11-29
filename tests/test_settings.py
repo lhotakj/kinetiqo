@@ -90,11 +90,8 @@ class TestSettingsApi(unittest.TestCase):
 
         self.assertEqual(response.status_code, 200)
         content = response.get_data(as_text=True)
-        self.assertIn('id="btn-sync-profile"', content)
-        self.assertIn('bg-white/20', content)
-        self.assertIn('Reconnect with Strava', content)
-        self.assertIn('id="athlete-profile-summary"', content)
-        self.assertIn('Edit profile and FTP', content)
+        self.assertNotIn('id="btn-sync-profile"', content)
+        self.assertNotIn('id="athlete-profile-summary"', content)
         self.assertIn('Kinetiqo Agents', content)
         self.assertIn('Delete model', content)
         self.assertIn("Supported Template Variables", content)
@@ -138,8 +135,9 @@ class TestSettingsApi(unittest.TestCase):
 
         self.assertEqual(response.status_code, 200)
         content = response.get_data(as_text=True)
-        for anchor_id in ('id="templates"', 'id="profile"', 'id="gps"', 'id="ai"', 'id="sync"'):
+        for anchor_id in ('id="templates"', 'id="gps"', 'id="ai"', 'id="sync"'):
             self.assertIn(anchor_id, content)
+        self.assertNotIn('id="profile"', content)
 
     def test_chat_page_contains_ai_settings_link_and_suggestions(self):
         repo = MagicMock()

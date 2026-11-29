@@ -91,8 +91,8 @@ class TestGoalsAPI(unittest.TestCase):
         self.assertEqual(data, {'success': True})
 
         mock_repo.upsert_goal.assert_called_once_with(
-            athlete_id=12345,
-            activity_type_id=1,
+            12345,
+            1,
             weekly_distance_goal=200.0,
             monthly_distance_goal=800.0,
             yearly_distance_goal=10000.0,

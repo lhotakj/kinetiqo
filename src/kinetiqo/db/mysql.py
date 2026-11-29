@@ -9,6 +9,8 @@ import threading
 import mysql.connector
 import mysql.connector.pooling
 from kinetiqo.config import Config
+from kinetiqo.db.activity_row import prepare_activity_fields, prepare_stream_rows
+from kinetiqo.db.migrations import run_startup_migrations
 from kinetiqo.db.pagination import encode_cursor, decode_cursor
 from kinetiqo.db.search_builder import build_search_activities_query, process_search_rows
 from kinetiqo.db.repository import DatabaseRepository
@@ -155,10 +157,9 @@ class MySQLRepository(DatabaseRepository):
             return result[0] if result else "Unknown"
 
     def initialize_schema(self):
-        """Create or update the database schema using SchemaManager."""
+        """Run version-aware schema migrations and reconciliation."""
         self._ensure_connected()
-        schema_manager = SchemaManager(self.conn, 'mysql')
-        schema_manager.ensure_schema()
+        run_startup_migrations(self.conn, "mysql", self.config)
 
     def flightcheck(self) -> bool:
         """Perform a health check on the database."""
@@ -206,21 +207,21 @@ class MySQLRepository(DatabaseRepository):
             return None
 
     def get_synced_activity_ids(self) -> Set[str]:
-        """Get all activity IDs already in the database."""
+        """Get all internal activity IDs already in the database."""
         self._ensure_connected()
         logger.debug("Querying MySQL for all synced activity IDs...")
         with self.conn.cursor() as cur:
-            cur.execute("SELECT activity_id FROM activities")
+            cur.execute("SELECT id FROM activities")
             synced_ids = {str(row[0]) for row in cur.fetchall()}
             logger.debug(f"Retrieved {len(synced_ids)} synced IDs from MySQL.")
         return synced_ids
 
     def get_synced_activity_ids_since(self, after_epoch: int) -> Set[str]:
-        """Get activity IDs whose start_date is at or after *after_epoch*."""
+        """Get internal activity IDs whose start_date is at or after *after_epoch*."""
         self._ensure_connected()
         dt = datetime.fromtimestamp(after_epoch, tz=timezone.utc)
         with self.conn.cursor() as cur:
-            cur.execute("SELECT activity_id FROM activities WHERE start_date >= %s", (dt,))
+            cur.execute("SELECT id FROM activities WHERE start_date >= %s", (dt,))
             synced_ids = {str(row[0]) for row in cur.fetchall()}
             logger.debug(f"Retrieved {len(synced_ids)} synced IDs from MySQL since {dt}.")
         return synced_ids
@@ -230,9 +231,16 @@ class MySQLRepository(DatabaseRepository):
         self._ensure_connected()
         with self.conn.cursor(dictionary=True) as cur:
             cur.execute("""
-                        SELECT activity_id as id,
+                        SELECT id,
+                               profile_id,
+                               garmin_activity_id,
+                               strava_activity_id,
+                               garmin_sync_state,
                                name,
+                               description,
                                sport       as type,
+                               commute,
+                               visibility,
                                distance,
                                moving_time,
                                total_elevation_gain,
@@ -277,9 +285,11 @@ class MySQLRepository(DatabaseRepository):
                            start_date=None, end_date=None):
         """Fetch activities with pagination and sorting from MySQL"""
         self._ensure_connected()
-        allowed_columns = ['start_date', 'activity_id', 'name', 'sport', 'distance', 'moving_time',
+        allowed_columns = ['start_date', 'id', 'name', 'sport', 'distance', 'moving_time',
                            'total_elevation_gain', 'average_speed', 'average_heartrate', 'average_cadence', 'average_watts', 'max_watts',
                            'weather_temp_avg', 'weather_wind_speed']
+        if sort_by == 'activity_id':
+            sort_by = 'id'
         if sort_by not in allowed_columns:
             sort_by = 'start_date'
 
@@ -309,9 +319,16 @@ class MySQLRepository(DatabaseRepository):
 
         query = f"""
             SELECT
-                activity_id as id,
+                id,
+                profile_id,
+                garmin_activity_id,
+                strava_activity_id,
+                garmin_sync_state,
                 name,
+                description,
                 sport as type,
+                commute,
+                visibility,
                 distance,
                 moving_time,
                 total_elevation_gain,
@@ -388,9 +405,16 @@ class MySQLRepository(DatabaseRepository):
         with self.conn.cursor(dictionary=True) as cur:
             cur.execute(f"""
                 SELECT 
-                    activity_id as id,
+                    id,
+                    profile_id,
+                    garmin_activity_id,
+                    strava_activity_id,
+                    garmin_sync_state,
                     name,
+                    description,
                     sport as type,
+                    commute,
+                    visibility,
                     distance,
                     moving_time,
                     total_elevation_gain,
@@ -415,7 +439,7 @@ class MySQLRepository(DatabaseRepository):
                     workout_type,
                     trophies
                 FROM activities 
-                WHERE activity_id IN ({placeholders})
+                WHERE id IN ({placeholders})
                 ORDER BY start_date DESC
             """, int_ids)
 
@@ -433,7 +457,7 @@ class MySQLRepository(DatabaseRepository):
             return activities
 
     def get_activity_detail(self, activity_id: int | str) -> Optional[Dict[str, Any]]:
-        """Get comprehensive activity details for a single activity ID (MySQL)."""
+        """Get comprehensive activity details for a single internal activity ID (MySQL)."""
         if not activity_id:
             return None
 
@@ -441,10 +465,16 @@ class MySQLRepository(DatabaseRepository):
         with self.conn.cursor(dictionary=True) as cur:
             cur.execute("""
                 SELECT 
-                    activity_id as id,
+                    id,
+                    profile_id,
+                    garmin_activity_id,
+                    strava_activity_id,
+                    garmin_sync_state,
                     name,
+                    description,
                     sport as type,
-                    athlete_id,
+                    commute,
+                    visibility,
                     distance,
                     moving_time,
                     elapsed_time,
@@ -482,7 +512,7 @@ class MySQLRepository(DatabaseRepository):
                     weather_wind_gust_max,
                     weather_precipitation
                 FROM activities 
-                WHERE activity_id = %s
+                WHERE id = %s
                 LIMIT 1
             """, (int(activity_id),))
             row = cur.fetchone()
@@ -573,114 +603,118 @@ class MySQLRepository(DatabaseRepository):
             result = cur.fetchone()
             return result[0] if result else 0
 
-    def write_activity(self, activity: dict):
-        """Write activity metadata to MySQL."""
+    def write_activity(self, activity: dict) -> int:
+        """Insert or update an activity in MySQL and return its internal ``activities.id``."""
         self._ensure_connected()
-        activity_id = activity["id"]
-        start_date = datetime.fromisoformat(activity["start_date"].replace("Z", "+00:00"))
-
-        if start_date.timestamp() <= 0:
-            start_date = datetime(1970, 1, 1, 0, 0, 1, tzinfo=timezone.utc)
-
-        trophies_val = activity.get("trophies")
-        if isinstance(trophies_val, dict):
-            trophies_val = json.dumps(trophies_val)
-        elif not isinstance(trophies_val, str):
-            trophies_val = None
-
-        ai_responses_val = activity.get("ai_responses")
-        if isinstance(ai_responses_val, dict):
-            ai_responses_val = json.dumps(ai_responses_val)
-        elif not isinstance(ai_responses_val, str):
-            ai_responses_val = None
-
-        row = (
-            start_date,
-            activity_id,
-            activity.get("name", "Unnamed Activity"),
-            activity.get("sport_type", "Unknown"),
-            activity["athlete"]["id"],
-            activity.get("distance", 0.0),
-            activity.get("moving_time", 0),
-            activity.get("elapsed_time", 0),
-            activity.get("total_elevation_gain", 0.0),
-            activity.get("average_speed", 0.0),
-            activity.get("max_speed", 0.0),
-            activity.get("average_heartrate"),
-            activity.get("max_heartrate"),
-            activity.get("average_cadence"),
-            activity.get("average_watts"),
-            activity.get("max_watts"),
-            activity.get("achievement_count"),
-            activity.get("average_temp"),
-            activity.get("calories"),
-            activity.get("device_watts"),
-            activity.get("elev_high"),
-            activity.get("elev_low"),
-            activity.get("gear_id"),
-            activity.get("has_heartrate"),
-            activity.get("kilojoules"),
-            activity.get("pr_count"),
-            activity.get("suffer_score"),
-            activity.get("weighted_average_watts"),
-            activity.get("workout_type"),
-            trophies_val,
-            ai_responses_val
-        )
-
-        logger.debug(f"Writing activity metadata for {activity_id} to MySQL...")
+        fields = prepare_activity_fields(activity)
+        internal_id = fields["internal_id"]
+        profile_id = fields["profile_id"]
+        garmin_id = fields["garmin_activity_id"]
+        strava_id = fields["strava_activity_id"]
 
         with self.conn.cursor() as cur:
-            cur.execute("""
-                        INSERT INTO activities (start_date, activity_id, name, sport, athlete_id, distance,
-                                                moving_time, elapsed_time, total_elevation_gain, average_speed,
-                                                max_speed, average_heartrate, max_heartrate, average_cadence,
-                                                average_watts, max_watts, achievement_count, average_temp,
-                                                calories, device_watts, elev_high, elev_low, gear_id,
-                                                has_heartrate, kilojoules, pr_count, suffer_score,
-                                                weighted_average_watts, workout_type, trophies, ai_responses)
-                        VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s,
-                                %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s) ON DUPLICATE KEY
-                        UPDATE
-                            start_date = VALUES (start_date),
-                            name = VALUES (name),
-                            sport = VALUES (sport),
-                            athlete_id = VALUES (athlete_id),
-                            distance = VALUES (distance),
-                            moving_time = VALUES (moving_time),
-                            elapsed_time = VALUES (elapsed_time),
-                            total_elevation_gain = VALUES (total_elevation_gain),
-                            average_speed = VALUES (average_speed),
-                            max_speed = VALUES (max_speed),
-                            average_heartrate = VALUES (average_heartrate),
-                            max_heartrate = VALUES (max_heartrate),
-                            average_cadence = VALUES (average_cadence),
-                            average_watts = VALUES (average_watts),
-                            max_watts = VALUES (max_watts),
-                            achievement_count = VALUES (achievement_count),
-                            average_temp = VALUES (average_temp),
-                            calories = VALUES (calories),
-                            device_watts = VALUES (device_watts),
-                            elev_high = VALUES (elev_high),
-                            elev_low = VALUES (elev_low),
-                            gear_id = VALUES (gear_id),
-                            has_heartrate = VALUES (has_heartrate),
-                            kilojoules = VALUES (kilojoules),
-                            pr_count = VALUES (pr_count),
-                            suffer_score = VALUES (suffer_score),
-                            weighted_average_watts = VALUES (weighted_average_watts),
-                            workout_type = VALUES (workout_type),
-                            trophies = COALESCE(VALUES (trophies), trophies),
-                            ai_responses = COALESCE(VALUES (ai_responses), ai_responses)
-                        """, row)
+            if internal_id is None and garmin_id is not None:
+                cur.execute(
+                    "SELECT id FROM activities WHERE profile_id = %s AND garmin_activity_id = %s LIMIT 1",
+                    (profile_id, garmin_id),
+                )
+                found = cur.fetchone()
+                if found:
+                    internal_id = int(found[0])
+            if internal_id is None and strava_id is not None:
+                cur.execute(
+                    "SELECT id FROM activities WHERE profile_id = %s AND strava_activity_id = %s LIMIT 1",
+                    (profile_id, strava_id),
+                )
+                found = cur.fetchone()
+                if found:
+                    internal_id = int(found[0])
+
+            params = (
+                profile_id, garmin_id, strava_id, fields["garmin_sync_state"],
+                fields["start_date"], fields["name"], fields["description"],
+                fields["sport"], fields["commute"], fields["visibility"],
+                fields["distance"], fields["moving_time"], fields["elapsed_time"],
+                fields["total_elevation_gain"], fields["average_speed"], fields["max_speed"],
+                fields["average_heartrate"], fields["max_heartrate"], fields["average_cadence"],
+                fields["average_watts"], fields["max_watts"], fields["achievement_count"],
+                fields["average_temp"], fields["calories"], fields["device_watts"],
+                fields["elev_high"], fields["elev_low"], fields["gear_id"],
+                fields["has_heartrate"], fields["kilojoules"], fields["pr_count"],
+                fields["suffer_score"], fields["weighted_average_watts"], fields["workout_type"],
+                fields["trophies"], fields["ai_responses"],
+            )
+
+            if internal_id is not None:
+                cur.execute("""
+                    UPDATE activities SET
+                        profile_id = %s,
+                        garmin_activity_id = COALESCE(%s, garmin_activity_id),
+                        strava_activity_id = COALESCE(%s, strava_activity_id),
+                        garmin_sync_state = COALESCE(%s, garmin_sync_state),
+                        start_date = %s,
+                        name = %s,
+                        description = COALESCE(%s, description),
+                        sport = %s,
+                        commute = COALESCE(%s, commute),
+                        visibility = COALESCE(%s, visibility),
+                        distance = %s,
+                        moving_time = %s,
+                        elapsed_time = %s,
+                        total_elevation_gain = %s,
+                        average_speed = %s,
+                        max_speed = %s,
+                        average_heartrate = %s,
+                        max_heartrate = %s,
+                        average_cadence = %s,
+                        average_watts = %s,
+                        max_watts = %s,
+                        achievement_count = %s,
+                        average_temp = %s,
+                        calories = %s,
+                        device_watts = %s,
+                        elev_high = %s,
+                        elev_low = %s,
+                        gear_id = %s,
+                        has_heartrate = %s,
+                        kilojoules = %s,
+                        pr_count = %s,
+                        suffer_score = %s,
+                        weighted_average_watts = %s,
+                        workout_type = %s,
+                        trophies = COALESCE(%s, trophies),
+                        ai_responses = COALESCE(%s, ai_responses)
+                    WHERE id = %s
+                """, (*params, internal_id))
+            else:
+                cur.execute("""
+                    INSERT INTO activities (
+                        profile_id, garmin_activity_id, strava_activity_id, garmin_sync_state,
+                        start_date, name, description, sport, commute, visibility,
+                        distance, moving_time, elapsed_time, total_elevation_gain,
+                        average_speed, max_speed, average_heartrate, max_heartrate,
+                        average_cadence, average_watts, max_watts, achievement_count,
+                        average_temp, calories, device_watts, elev_high, elev_low,
+                        gear_id, has_heartrate, kilojoules, pr_count, suffer_score,
+                        weighted_average_watts, workout_type, trophies, ai_responses
+                    )
+                    VALUES (
+                        %s, %s, %s, %s, %s, %s, %s, %s, %s, %s,
+                        %s, %s, %s, %s, %s, %s, %s, %s, %s, %s,
+                        %s, %s, %s, %s, %s, %s, %s, %s, %s, %s,
+                        %s, %s, %s, %s, %s, %s
+                    )
+                """, params)
+                internal_id = int(getattr(cur, "lastrowid", 0) or 0)
         self.conn.commit()
+        return int(internal_id)
 
     def update_activity_trophies(self, activity_id: Any, trophies: Any):
         """Update placement achievements (trophies ranks 1-10) for an activity."""
         self._ensure_connected()
         val = json.dumps(trophies) if isinstance(trophies, dict) else (trophies or None)
         with self.conn.cursor() as cur:
-            cur.execute("UPDATE activities SET trophies = %s WHERE activity_id = %s", (val, int(activity_id)))
+            cur.execute("UPDATE activities SET trophies = %s WHERE id = %s", (val, int(activity_id)))
         self.conn.commit()
 
     def update_activity_weather_summary(self, activity_id: Any, summary: Dict[str, Any]):
@@ -701,7 +735,7 @@ class MySQLRepository(DatabaseRepository):
                     weather_wind_speed = %s,
                     weather_wind_gust_max = %s,
                     weather_precipitation = %s
-                WHERE activity_id = %s
+                WHERE id = %s
                 """,
                 (
                     summary.get("weather_temp_min"),
@@ -723,14 +757,14 @@ class MySQLRepository(DatabaseRepository):
         self._ensure_connected()
         val = json.dumps(ai_responses) if isinstance(ai_responses, dict) else (ai_responses or None)
         with self.conn.cursor() as cur:
-            cur.execute("UPDATE activities SET ai_responses = %s WHERE activity_id = %s", (val, int(activity_id)))
+            cur.execute("UPDATE activities SET ai_responses = %s WHERE id = %s", (val, int(activity_id)))
         self.conn.commit()
 
     def get_activity_ai_responses(self, activity_id: Any) -> Optional[Dict[str, Any]]:
         """Get cached AI responses for an activity."""
         self._ensure_connected()
         with self.conn.cursor() as cur:
-            cur.execute("SELECT ai_responses FROM activities WHERE activity_id = %s", (int(activity_id),))
+            cur.execute("SELECT ai_responses FROM activities WHERE id = %s", (int(activity_id),))
             row = cur.fetchone()
             if row and row[0]:
                 val = row[0]
@@ -749,11 +783,7 @@ class MySQLRepository(DatabaseRepository):
         self._ensure_connected()
         placeholders = ', '.join(['%s'] * len(activity_ids))
         with self.conn.cursor() as cur:
-            cur.execute(f"UPDATE activities SET ai_responses = NULL WHERE activity_id IN ({placeholders})", [int(aid) for aid in activity_ids])
-        self.conn.commit()
-        val = json.dumps(trophies) if isinstance(trophies, dict) else (trophies or None)
-        with self.conn.cursor() as cur:
-            cur.execute("UPDATE activities SET trophies = %s WHERE activity_id = %s", (val, int(activity_id)))
+            cur.execute(f"UPDATE activities SET ai_responses = NULL WHERE id IN ({placeholders})", [int(aid) for aid in activity_ids])
         self.conn.commit()
 
     def purge_strava_agent_ai_responses(self, agent_name: str) -> int:
@@ -761,7 +791,7 @@ class MySQLRepository(DatabaseRepository):
         tokens = {f"agent-ai-{agent_name}"}
         affected = 0
         with self.conn.cursor(dictionary=True) as cur:
-            cur.execute("SELECT activity_id, ai_responses FROM activities WHERE ai_responses IS NOT NULL")
+            cur.execute("SELECT id, ai_responses FROM activities WHERE ai_responses IS NOT NULL")
             for row in cur.fetchall():
                 try:
                     responses = row["ai_responses"] if isinstance(row["ai_responses"], dict) else json.loads(row["ai_responses"])
@@ -771,8 +801,8 @@ class MySQLRepository(DatabaseRepository):
                     for token in tokens:
                         responses.pop(token, None)
                     cur.execute(
-                        "UPDATE activities SET ai_responses = %s WHERE activity_id = %s",
-                        (json.dumps(responses) if responses else None, row["activity_id"]),
+                        "UPDATE activities SET ai_responses = %s WHERE id = %s",
+                        (json.dumps(responses) if responses else None, row["id"]),
                     )
                     affected += 1
         self.conn.commit()
@@ -783,9 +813,11 @@ class MySQLRepository(DatabaseRepository):
         self._ensure_connected()
         with self.conn.cursor(dictionary=True) as cur:
             cur.execute("""
-                SELECT activity_id as id, name, sport, start_date, achievement_count, pr_count, trophies
+                SELECT id, strava_activity_id, name, sport, start_date, achievement_count, pr_count, trophies
                 FROM activities
-                WHERE achievement_count > 0 AND (trophies IS NULL OR trophies = '')
+                WHERE strava_activity_id IS NOT NULL
+                  AND achievement_count > 0
+                  AND (trophies IS NULL OR trophies = '')
                 ORDER BY start_date DESC
                 LIMIT %s
             """, (limit,))
@@ -797,66 +829,25 @@ class MySQLRepository(DatabaseRepository):
                 activities.append(act)
             return activities
 
-    def write_activity_streams(self, activity: dict, streams: dict):
+    def write_activity_streams(self, activity: dict, streams: dict, internal_activity_id: Optional[int] = None):
         """Write activity streams to MySQL."""
         self._ensure_connected()
-        activity_id = activity["id"]
-        sport = activity["sport_type"]
-        athlete_id = activity["athlete"]["id"]
-
-        time_stream = streams.get("time", {}).get("data", [])
-        latlng_stream = streams.get("latlng", {}).get("data", [])
-        altitude_stream = streams.get("altitude", {}).get("data", [])
-        hr_stream = streams.get("heartrate", {}).get("data", [])
-        cadence_stream = streams.get("cadence", {}).get("data", [])
-        speed_stream = streams.get("velocity_smooth", {}).get("data", [])
-        distance_stream = streams.get("distance", {}).get("data", [])
-        watts_stream = streams.get("watts", {}).get("data", [])
-        temp_stream = streams.get("temp", {}).get("data", [])
-        grade_stream = streams.get("grade_smooth", {}).get("data", [])
-        moving_stream = streams.get("moving", {}).get("data", [])
-
-        start_date = datetime.fromisoformat(activity["start_date"].replace("Z", "+00:00"))
-
-        if start_date.timestamp() <= 0:
-            start_date = datetime(1970, 1, 1, 0, 0, 1, tzinfo=timezone.utc)
-
-        rows = []
-        for i, t in enumerate(time_stream):
-            ts = start_date + timedelta(seconds=t)
-            lat, lng = latlng_stream[i] if i < len(latlng_stream) else (None, None)
-
-            row = (
-                ts,
-                activity_id,
-                sport,
-                athlete_id,
-                float(lat) if lat else None,
-                float(lng) if lng else None,
-                altitude_stream[i] if i < len(altitude_stream) else None,
-                hr_stream[i] if i < len(hr_stream) else None,
-                cadence_stream[i] if i < len(cadence_stream) else None,
-                speed_stream[i] if i < len(speed_stream) else None,
-                distance_stream[i] if i < len(distance_stream) else None,
-                watts_stream[i] if i < len(watts_stream) else None,
-                temp_stream[i] if i < len(temp_stream) else None,
-                grade_stream[i] if i < len(grade_stream) else None,
-                moving_stream[i] if i < len(moving_stream) else None
-            )
-            rows.append(row)
+        activity_id = int(internal_activity_id or activity.get("internal_id") or activity["id"])
+        profile_id = int(activity.get("profile_id") or 1)
+        rows = prepare_stream_rows(activity, streams, activity_id, profile_id)
 
         logger.debug(f"Writing {len(rows)} stream rows to MySQL for activity {activity_id}...")
 
         with self.conn.cursor() as cur:
             cur.execute("DELETE FROM streams WHERE activity_id = %s", (activity_id,))
 
-            cur.executemany("""
-                            INSERT INTO streams (ts, activity_id, sport, athlete_id, lat, lng, altitude,
-                                                 heartrate, cadence, speed, distance, watts, temp,
-                                                 grade_smooth, moving)
-                            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
-                            """, rows)
-
+            if rows:
+                cur.executemany("""
+                                INSERT INTO streams (ts, activity_id, sport, profile_id, lat, lng, altitude,
+                                                     heartrate, cadence, speed, distance, watts, temp,
+                                                     grade_smooth, moving)
+                                VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                                """, rows)
 
         self.conn.commit()
 
@@ -868,7 +859,7 @@ class MySQLRepository(DatabaseRepository):
         aid = int(activity_id)
 
         with self.conn.cursor() as cur:
-            cur.execute("DELETE FROM activities WHERE activity_id = %s", (aid,))
+            cur.execute("DELETE FROM activities WHERE id = %s", (aid,))
             logger.info(f"Deleted activity {aid} and its streams.")
         self.conn.commit()
 
@@ -883,7 +874,7 @@ class MySQLRepository(DatabaseRepository):
         placeholders = ', '.join(['%s'] * len(int_ids))
 
         with self.conn.cursor() as cur:
-            cur.execute(f"DELETE FROM activities WHERE activity_id IN ({placeholders})", int_ids)
+            cur.execute(f"DELETE FROM activities WHERE id IN ({placeholders})", int_ids)
             logger.info(f"Deleted {len(activity_ids)} activities and their streams.")
         self.conn.commit()
 
@@ -1123,7 +1114,7 @@ class MySQLRepository(DatabaseRepository):
             if since_date is not None:
                 params = list(types) + [since_date]
                 cur.execute(f"""
-                    SELECT activity_id AS id, name, start_date
+                    SELECT id, name, start_date
                     FROM activities
                     WHERE sport IN ({placeholders})
                       AND start_date >= %s{extra}
@@ -1131,7 +1122,7 @@ class MySQLRepository(DatabaseRepository):
                 """, params)
             else:
                 cur.execute(f"""
-                    SELECT activity_id AS id, name, start_date
+                    SELECT id, name, start_date
                     FROM activities
                     WHERE sport IN ({placeholders}){extra}
                     ORDER BY start_date DESC
@@ -1193,66 +1184,114 @@ class MySQLRepository(DatabaseRepository):
         self._ensure_connected()
         with self.conn.cursor(dictionary=True) as cur:
             cur.execute(
-                "SELECT athlete_id, first_name, last_name, weight, ftp, "
+                "SELECT id, strava_athlete_id, garmin_user_id, first_name, last_name, weight, ftp, "
                 "update_strava_cycling_indoor, update_strava_cycling_outdoor, "
                 "update_strava_running_indoor, update_strava_running_outdoor, "
                 "update_strava_walking, update_strava_swimming, refresh_token, "
-                "gps_simplification, strava_agents_config, enable_weather_data "
-                "FROM profile LIMIT 1"
+                "gps_simplification, strava_agents_config, enable_weather_data, "
+                "sync_settings_json, strava_sync_acknowledged_version, strava_sync_acknowledged_at "
+                "FROM profile ORDER BY id ASC LIMIT 1"
             )
             return cur.fetchone()
 
-    def upsert_profile(self, athlete_id: int, first_name: str, last_name: str, weight: float,
-                       update_strava_cycling_indoor: str = "", update_strava_cycling_outdoor: str = "",
-                       update_strava_running_indoor: str = "", update_strava_running_outdoor: str = "",
-                       update_strava_walking: str = "", update_strava_swimming: str = "",
-                       refresh_token: str = "", ftp: Optional[float] = None,
-                       gps_simplification: Optional[int] = None,
-                       strava_agents_config: Optional[str] = None,
-                       enable_weather_data: Optional[bool] = None):
+    def upsert_profile(
+        self,
+        profile_id: Optional[int] = None,
+        first_name: str = "",
+        last_name: str = "",
+        weight: float = 0.0,
+        update_strava_cycling_indoor: str = "",
+        update_strava_cycling_outdoor: str = "",
+        update_strava_running_indoor: str = "",
+        update_strava_running_outdoor: str = "",
+        update_strava_walking: str = "",
+        update_strava_swimming: str = "",
+        refresh_token: str = "",
+        ftp: Optional[float] = None,
+        gps_simplification: Optional[int] = None,
+        strava_agents_config: Optional[str] = None,
+        enable_weather_data: Optional[bool] = None,
+        strava_athlete_id: Optional[int] = None,
+        garmin_user_id: Optional[str] = None,
+        sync_settings_json: Optional[str] = None,
+        strava_sync_acknowledged_version: Optional[str] = None,
+        strava_sync_acknowledged_at: Optional[datetime] = None,
+    ) -> int:
         self._ensure_connected()
         existing = self.get_profile()
-        effective_ftp = ftp if ftp is not None else (existing.get('ftp') if existing else None)
-        effective_gps_simplification = gps_simplification if gps_simplification is not None else (existing.get('gps_simplification') if existing else 0)
-        effective_strava_agents_config = strava_agents_config if strava_agents_config is not None else (existing.get('strava_agents_config') if existing else "")
-        effective_enable_weather_data = enable_weather_data if enable_weather_data is not None else bool(existing.get('enable_weather_data', False) if existing else False)
+        eff_id = int(profile_id) if profile_id is not None else (int(existing["id"]) if existing and existing.get("id") is not None else None)
+        eff_strava_id = strava_athlete_id if strava_athlete_id is not None else (existing.get("strava_athlete_id") if existing else None)
+        eff_garmin_id = garmin_user_id if garmin_user_id is not None else (existing.get("garmin_user_id") if existing else None)
+        effective_ftp = ftp if ftp is not None else (existing.get("ftp") if existing else None)
+        effective_gps_simplification = gps_simplification if gps_simplification is not None else (existing.get("gps_simplification") if existing else 0)
+        effective_strava_agents_config = strava_agents_config if strava_agents_config is not None else (existing.get("strava_agents_config") if existing else "")
+        effective_enable_weather_data = enable_weather_data if enable_weather_data is not None else bool(existing.get("enable_weather_data", False) if existing else False)
+        eff_sync_settings = sync_settings_json if sync_settings_json is not None else (existing.get("sync_settings_json") if existing else None)
+        eff_ack_ver = strava_sync_acknowledged_version if strava_sync_acknowledged_version is not None else (existing.get("strava_sync_acknowledged_version") if existing else None)
+        eff_ack_at = strava_sync_acknowledged_at if strava_sync_acknowledged_at is not None else (existing.get("strava_sync_acknowledged_at") if existing else None)
+        eff_refresh = refresh_token if refresh_token else (existing.get("refresh_token", "") if existing else "")
 
         with self.conn.cursor() as cur:
-            cur.execute("""
-                INSERT INTO profile (athlete_id, first_name, last_name, weight, ftp,
-                    update_strava_cycling_indoor, update_strava_cycling_outdoor,
-                    update_strava_running_indoor, update_strava_running_outdoor,
-                    update_strava_walking, update_strava_swimming, refresh_token,
-                    gps_simplification, strava_agents_config, enable_weather_data)
-                VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
-                ON DUPLICATE KEY UPDATE
-                    first_name = VALUES(first_name),
-                    last_name  = VALUES(last_name),
-                    weight     = VALUES(weight),
-                    ftp        = VALUES(ftp),
-                    update_strava_cycling_indoor  = VALUES(update_strava_cycling_indoor),
-                    update_strava_cycling_outdoor = VALUES(update_strava_cycling_outdoor),
-                    update_strava_running_indoor  = VALUES(update_strava_running_indoor),
-                    update_strava_running_outdoor = VALUES(update_strava_running_outdoor),
-                    update_strava_walking          = VALUES(update_strava_walking),
-                    update_strava_swimming         = VALUES(update_strava_swimming),
-                    refresh_token                  = VALUES(refresh_token),
-                    gps_simplification             = VALUES(gps_simplification),
-                    strava_agents_config           = VALUES(strava_agents_config),
-                    enable_weather_data             = VALUES(enable_weather_data)
-            """, (athlete_id, first_name, last_name, weight, effective_ftp,
-                  update_strava_cycling_indoor or "", update_strava_cycling_outdoor or "",
-                  update_strava_running_indoor or "", update_strava_running_outdoor or "",
-                  update_strava_walking or "", update_strava_swimming or "", refresh_token or "",
-                  effective_gps_simplification, effective_strava_agents_config or "",
-                  effective_enable_weather_data))
+            if eff_id is not None:
+                cur.execute("""
+                    INSERT INTO profile (id, strava_athlete_id, garmin_user_id, first_name, last_name, weight, ftp,
+                        update_strava_cycling_indoor, update_strava_cycling_outdoor,
+                        update_strava_running_indoor, update_strava_running_outdoor,
+                        update_strava_walking, update_strava_swimming, refresh_token,
+                        gps_simplification, strava_agents_config, enable_weather_data,
+                        sync_settings_json, strava_sync_acknowledged_version, strava_sync_acknowledged_at)
+                    VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                    ON DUPLICATE KEY UPDATE
+                        strava_athlete_id = VALUES(strava_athlete_id),
+                        garmin_user_id    = VALUES(garmin_user_id),
+                        first_name = VALUES(first_name),
+                        last_name  = VALUES(last_name),
+                        weight     = VALUES(weight),
+                        ftp        = VALUES(ftp),
+                        update_strava_cycling_indoor  = VALUES(update_strava_cycling_indoor),
+                        update_strava_cycling_outdoor = VALUES(update_strava_cycling_outdoor),
+                        update_strava_running_indoor  = VALUES(update_strava_running_indoor),
+                        update_strava_running_outdoor = VALUES(update_strava_running_outdoor),
+                        update_strava_walking         = VALUES(update_strava_walking),
+                        update_strava_swimming        = VALUES(update_strava_swimming),
+                        refresh_token                 = VALUES(refresh_token),
+                        gps_simplification            = VALUES(gps_simplification),
+                        strava_agents_config          = VALUES(strava_agents_config),
+                        enable_weather_data           = VALUES(enable_weather_data),
+                        sync_settings_json            = COALESCE(VALUES(sync_settings_json), sync_settings_json),
+                        strava_sync_acknowledged_version = COALESCE(VALUES(strava_sync_acknowledged_version), strava_sync_acknowledged_version),
+                        strava_sync_acknowledged_at      = COALESCE(VALUES(strava_sync_acknowledged_at), strava_sync_acknowledged_at)
+                """, (eff_id, eff_strava_id, eff_garmin_id, first_name, last_name, weight, effective_ftp,
+                      update_strava_cycling_indoor or "", update_strava_cycling_outdoor or "",
+                      update_strava_running_indoor or "", update_strava_running_outdoor or "",
+                      update_strava_walking or "", update_strava_swimming or "", eff_refresh or "",
+                      effective_gps_simplification, effective_strava_agents_config or "",
+                      effective_enable_weather_data, eff_sync_settings, eff_ack_ver, eff_ack_at))
+                new_id = eff_id
+            else:
+                cur.execute("""
+                    INSERT INTO profile (strava_athlete_id, garmin_user_id, first_name, last_name, weight, ftp,
+                        update_strava_cycling_indoor, update_strava_cycling_outdoor,
+                        update_strava_running_indoor, update_strava_running_outdoor,
+                        update_strava_walking, update_strava_swimming, refresh_token,
+                        gps_simplification, strava_agents_config, enable_weather_data,
+                        sync_settings_json, strava_sync_acknowledged_version, strava_sync_acknowledged_at)
+                    VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                """, (eff_strava_id, eff_garmin_id, first_name, last_name, weight, effective_ftp,
+                      update_strava_cycling_indoor or "", update_strava_cycling_outdoor or "",
+                      update_strava_running_indoor or "", update_strava_running_outdoor or "",
+                      update_strava_walking or "", update_strava_swimming or "", eff_refresh or "",
+                      effective_gps_simplification, effective_strava_agents_config or "",
+                      effective_enable_weather_data, eff_sync_settings, eff_ack_ver, eff_ack_at))
+                new_id = int(getattr(cur, "lastrowid", 1) or 1)
         self.conn.commit()
+        return new_id
 
     # ------------------------------------------------------------------
     # Activity goals
     # ------------------------------------------------------------------
 
-    def get_goals(self, athlete_id: int):
+    def get_goals(self, profile_id: int):
         self._ensure_connected()
         with self.conn.cursor(dictionary=True) as cur:
             cur.execute("""
@@ -1260,19 +1299,19 @@ class MySQLRepository(DatabaseRepository):
                        weekly_distance_goal, monthly_distance_goal, yearly_distance_goal,
                        weekly_elevation_goal, monthly_elevation_goal, yearly_elevation_goal
                 FROM activity_goals
-                WHERE athlete_id = %s
+                WHERE profile_id = %s
                 ORDER BY activity_type_id
-            """, (athlete_id,))
+            """, (profile_id,))
             return list(cur.fetchall())
 
-    def upsert_goal(self, athlete_id, activity_type_id,
+    def upsert_goal(self, profile_id, activity_type_id,
                     weekly_distance_goal, monthly_distance_goal, yearly_distance_goal,
                     weekly_elevation_goal, monthly_elevation_goal, yearly_elevation_goal):
         self._ensure_connected()
         with self.conn.cursor() as cur:
             cur.execute("""
                 INSERT INTO activity_goals
-                    (athlete_id, activity_type_id,
+                    (profile_id, activity_type_id,
                      weekly_distance_goal, monthly_distance_goal, yearly_distance_goal,
                      weekly_elevation_goal, monthly_elevation_goal, yearly_elevation_goal)
                 VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
@@ -1283,9 +1322,10 @@ class MySQLRepository(DatabaseRepository):
                     weekly_elevation_goal  = VALUES(weekly_elevation_goal),
                     monthly_elevation_goal = VALUES(monthly_elevation_goal),
                     yearly_elevation_goal  = VALUES(yearly_elevation_goal)
-            """, (athlete_id, activity_type_id,
+            """, (profile_id, activity_type_id,
                   weekly_distance_goal, monthly_distance_goal, yearly_distance_goal,
                   weekly_elevation_goal, monthly_elevation_goal, yearly_elevation_goal))
+        self.conn.commit()
 
     def __enter__(self):
         """Enter context manager; return the repository instance."""
@@ -1317,7 +1357,7 @@ class MySQLRepository(DatabaseRepository):
             cur.execute("""
                 SELECT s.activity_id, s.lat, s.lng
                 FROM activities a
-                JOIN streams s ON s.activity_id = a.activity_id
+                JOIN streams s ON s.activity_id = a.id
                 WHERE a.start_date >= %s
                   AND s.lat IS NOT NULL
                   AND s.lng IS NOT NULL
@@ -1388,15 +1428,18 @@ class MySQLRepository(DatabaseRepository):
 
     def search_activities(
         self,
-        athlete_id: Optional[int] = None,
+        profile_id: Optional[int] = None,
         filters: Optional[Dict[str, Any]] = None,
         limit: int = 50,
         cursor: Optional[str] = None,
+        *,
+        athlete_id: Optional[int] = None,
     ) -> Tuple[List[Dict[str, Any]], Optional[str], bool]:
         """Search activities with multi-metric bounds, keyword search, and keyset pagination."""
         self._ensure_connected()
+        eff_pid = profile_id if profile_id is not None else athlete_id
         query, params, sort_col, _ = build_search_activities_query(
-            "mysql", athlete_id=athlete_id, filters=filters, limit=limit, cursor=cursor
+            "mysql", profile_id=eff_pid, filters=filters, limit=limit, cursor=cursor
         )
         with self.conn.cursor(dictionary=True) as cur:
             cur.execute(query, tuple(params))

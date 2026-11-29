@@ -70,11 +70,15 @@ def create_mcp_server(
                     repo.close()
 
     def _resolve_athlete_id(repo: Any) -> Optional[int]:
-        """Resolve active athlete ID from repository profile or config."""
+        """Resolve active internal profile ID from repository profile or config."""
         if hasattr(repo, "get_profile"):
             try:
                 prof = repo.get_profile() or {}
-                aid = prof.get("athlete_id") or prof.get("id")
+                aid = prof.get("id")
+                if aid is None:
+                    aid = prof.get("profile_id")
+                if aid is None:
+                    aid = prof.get("athlete_id")
                 if aid is not None:
                     return int(aid)
             except Exception:

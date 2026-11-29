@@ -1,0 +1,286 @@
+"""Typed, versioned synchronization settings schema and validation for Kinetiqo."""
+
+from __future__ import annotations
+
+import json
+import re
+from typing import Any, Literal
+
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+
+SYNC_SETTINGS_SCHEMA_VERSION = 1
+
+STRAVA_RISK_POLICY_VERSION = "2026-06-01"
+
+METADATA_FIELDS: tuple[str, ...] = (
+    "name",
+    "description",
+    "sport",
+    "gear_id",
+    "workout_type",
+    "commute",
+    "visibility",
+)
+
+GARMIN_WRITABLE_METADATA_FIELDS: tuple[str, ...] = (
+    "name",
+    "description",
+    "sport",
+    "gear_id",
+    "commute",
+    "visibility",
+)
+
+NUMERIC_METRIC_FIELDS: tuple[str, ...] = (
+    "distance",
+    "total_elevation_gain",
+    "elev_high",
+    "elev_low",
+    "moving_time",
+    "elapsed_time",
+    "average_speed",
+    "max_speed",
+    "average_heartrate",
+    "max_heartrate",
+    "average_watts",
+    "max_watts",
+    "weighted_average_watts",
+    "average_cadence",
+    "calories",
+    "kilojoules",
+    "average_temp",
+)
+
+STREAM_CHANNELS: tuple[str, ...] = (
+    "gps",
+    "altitude",
+    "heartrate",
+    "cadence",
+    "speed",
+    "distance",
+    "watts",
+    "temp",
+    "grade_smooth",
+    "moving",
+)
+
+MetadataRule = Literal["source", "target", "skip"]
+MetricRule = Literal["source", "target", "higher", "lower"]
+StreamRule = Literal["import_if_missing", "always_overwrite", "keep_target", "skip"]
+DeletionRule = Literal["keep", "delete"]
+AiDataSource = Literal["garmin_mcp", "kinetiqo_mcp"]
+
+_CRON_RE = re.compile(r"^\s*(\S+\s+){4}\S+\s*$")
+
+
+def _default_metadata_rules(rule: MetadataRule) -> dict[str, MetadataRule]:
+    return {field_name: rule for field_name in METADATA_FIELDS}
+
+
+def _default_garmin_write_metadata_rules(rule: MetadataRule) -> dict[str, MetadataRule]:
+    return {field_name: rule for field_name in GARMIN_WRITABLE_METADATA_FIELDS}
+
+
+def _default_metric_rules(rule: MetricRule) -> dict[str, MetricRule]:
+    return {field_name: rule for field_name in NUMERIC_METRIC_FIELDS}
+
+
+def _default_stream_rules(rule: StreamRule) -> dict[str, StreamRule]:
+    return {channel: rule for channel in STREAM_CHANNELS}
+
+
+def _validate_cron_expression(value: str) -> str:
+    cleaned = (value or "").strip()
+    if not cleaned:
+        return ""
+    if not _CRON_RE.match(cleaned):
+        raise ValueError(
+            "Schedule must be empty (disabled) or a valid 5-field cron expression (e.g. '*/15 * * * *')."
+        )
+    return cleaned
+
+
+class GarminProviderSettings(BaseModel):
+    """Garmin provider enablement, schedules, pacing, and upload controls."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    enabled: bool = True
+    official_personal_api_enabled: bool = True
+    unofficial_connect_enabled: bool = True
+    incremental_schedule: str = "*/15 * * * *"
+    full_reconciliation_days: int = Field(default=30, ge=1, le=3650)
+    retry_limit: int = Field(default=5, ge=0, le=20)
+    upload_missing_activities: bool = True
+    continue_after_failed_upload: bool = True
+    upload_delay_seconds: float = Field(default=2.0, ge=0.0, le=60.0)
+    max_uploads_per_run: int = Field(default=25, ge=0, le=1000)
+    request_pacing_seconds: float = Field(default=0.5, ge=0.0, le=30.0)
+
+    @field_validator("incremental_schedule")
+    @classmethod
+    def check_schedule(cls, value: str) -> str:
+        return _validate_cron_expression(value)
+
+
+class StravaProviderSettings(BaseModel):
+    """Strava provider enablement (read-only ingestion) and schedules."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    enabled: bool = False
+    direction: Literal["strava_to_kinetiqo"] = "strava_to_kinetiqo"
+    incremental_schedule: str = "*/15 * * * *"
+    full_reconciliation_days: int = Field(default=30, ge=1, le=3650)
+    request_pacing_seconds: float = Field(default=0.5, ge=0.0, le=30.0)
+
+    @field_validator("incremental_schedule")
+    @classmethod
+    def check_schedule(cls, value: str) -> str:
+        return _validate_cron_expression(value)
+
+
+class ProvidersSettings(BaseModel):
+    """Container for provider-specific synchronization settings."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    garmin: GarminProviderSettings = Field(default_factory=GarminProviderSettings)
+    strava: StravaProviderSettings = Field(default_factory=StravaProviderSettings)
+
+
+class MatchingSettings(BaseModel):
+    """Activity matching tolerances, confidence thresholds, and upload gate."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    use_external_id_fast_path: bool = True
+    sport_match_mode: Literal["canonical_group", "exact_sport", "any"] = "canonical_group"
+    start_tolerance_seconds: int = Field(default=60, ge=0, le=86400)
+    end_tolerance_seconds: int = Field(default=120, ge=0, le=86400)
+    confidence_threshold: float = Field(default=0.85, ge=0.1, le=1.0)
+    minimum_candidate_margin: float = Field(default=0.15, ge=0.0, le=1.0)
+    wait_for_ambiguous_matches_before_garmin_uploads: bool = False
+
+
+class IngestionDirectionSettings(BaseModel):
+    """Conflict, stream, missing-activity, and deletion rules for an ingestion direction."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    metadata: dict[str, MetadataRule] = Field(default_factory=lambda: _default_metadata_rules("source"))
+    metrics: dict[str, MetricRule] = Field(default_factory=lambda: _default_metric_rules("source"))
+    streams: dict[str, StreamRule] = Field(default_factory=lambda: _default_stream_rules("always_overwrite"))
+    deletion: DeletionRule = "keep"
+    source_only_action: Literal["import", "skip"] = "import"
+    target_only_action: Literal["keep", "delete"] = "keep"
+
+    @model_validator(mode="after")
+    def ensure_all_keys_present(self) -> "IngestionDirectionSettings":
+        unknown_meta = set(self.metadata) - set(METADATA_FIELDS)
+        if unknown_meta:
+            raise ValueError(f"Unsupported metadata field(s): {sorted(unknown_meta)}")
+        unknown_metrics = set(self.metrics) - set(NUMERIC_METRIC_FIELDS)
+        if unknown_metrics:
+            raise ValueError(f"Unsupported metric field(s): {sorted(unknown_metrics)}")
+        unknown_streams = set(self.streams) - set(STREAM_CHANNELS)
+        if unknown_streams:
+            raise ValueError(f"Unsupported stream channel(s): {sorted(unknown_streams)}")
+
+        default_meta = self.metadata.get("name", "source")
+        for field_name in METADATA_FIELDS:
+            self.metadata.setdefault(field_name, default_meta)
+        default_metric = self.metrics.get("distance", "source")
+        for field_name in NUMERIC_METRIC_FIELDS:
+            self.metrics.setdefault(field_name, default_metric)
+        default_stream = self.streams.get("gps", "always_overwrite")
+        for channel in STREAM_CHANNELS:
+            self.streams.setdefault(channel, default_stream)
+        return self
+
+
+class KinetiqoToGarminDirectionSettings(BaseModel):
+    """Rules for Kinetiqo -> Garmin uploads and metadata-only updates."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    metadata: dict[str, MetadataRule] = Field(
+        default_factory=lambda: _default_garmin_write_metadata_rules("source")
+    )
+    deletion: DeletionRule = "keep"
+    source_only_action: Literal["upload", "skip"] = "upload"
+    replace_existing_garmin_fit: Literal[False] = False
+
+    @model_validator(mode="after")
+    def ensure_all_keys_present(self) -> "KinetiqoToGarminDirectionSettings":
+        unknown_meta = set(self.metadata) - set(GARMIN_WRITABLE_METADATA_FIELDS)
+        if unknown_meta:
+            raise ValueError(
+                f"Unsupported Garmin writable metadata field(s): {sorted(unknown_meta)}"
+            )
+        for field_name in GARMIN_WRITABLE_METADATA_FIELDS:
+            self.metadata.setdefault(field_name, "source")
+        return self
+
+
+def _default_strava_to_kinetiqo() -> IngestionDirectionSettings:
+    return IngestionDirectionSettings(
+        metadata=_default_metadata_rules("target"),
+        metrics=_default_metric_rules("target"),
+        streams=_default_stream_rules("import_if_missing"),
+        deletion="keep",
+        source_only_action="import",
+        target_only_action="keep",
+    )
+
+
+class DirectionsSettings(BaseModel):
+    """Per-direction conflict resolution and deletion policies."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    garmin_to_kinetiqo: IngestionDirectionSettings = Field(default_factory=IngestionDirectionSettings)
+    strava_to_kinetiqo: IngestionDirectionSettings = Field(default_factory=_default_strava_to_kinetiqo)
+    kinetiqo_to_garmin: KinetiqoToGarminDirectionSettings = Field(default_factory=KinetiqoToGarminDirectionSettings)
+
+
+class SyncSettings(BaseModel):
+    """Top-level profile-scoped synchronization and AI data-source settings."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    schema_version: int = Field(default=SYNC_SETTINGS_SCHEMA_VERSION, ge=1)
+    ai_data_source: AiDataSource = "garmin_mcp"
+    garmin_mcp_unlock_all_tools: bool = False
+    providers: ProvidersSettings = Field(default_factory=ProvidersSettings)
+    matching: MatchingSettings = Field(default_factory=MatchingSettings)
+    directions: DirectionsSettings = Field(default_factory=DirectionsSettings)
+
+
+def default_sync_settings(*, strava_enabled: bool = False) -> SyncSettings:
+    """Return a validated default :class:`SyncSettings` instance."""
+    settings = SyncSettings()
+    settings.providers.strava.enabled = bool(strava_enabled)
+    return settings
+
+
+def parse_sync_settings(raw: Any, *, strava_enabled_fallback: bool = False) -> SyncSettings:
+    """Parse and migrate a JSON string or dict into a validated :class:`SyncSettings`."""
+    if raw is None or raw == "":
+        return default_sync_settings(strava_enabled=strava_enabled_fallback)
+    if isinstance(raw, SyncSettings):
+        return raw
+    if isinstance(raw, str):
+        parsed = json.loads(raw)
+    elif isinstance(raw, dict):
+        parsed = raw
+    else:
+        raise ValueError("sync_settings must be a JSON object or string.")
+    if not isinstance(parsed, dict):
+        raise ValueError("sync_settings JSON root must be an object.")
+    return SyncSettings.model_validate(parsed)
+
+
+def serialize_sync_settings(settings: SyncSettings) -> str:
+    """Serialize validated :class:`SyncSettings` to compact canonical JSON."""
+    return json.dumps(settings.model_dump(mode="json"), separators=(",", ":"), ensure_ascii=False)

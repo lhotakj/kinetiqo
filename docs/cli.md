@@ -1,157 +1,84 @@
 # Command-Line Interface (CLI) Reference
 
-Kinetiqo includes a comprehensive Click-powered command-line interface (`src/kinetiqo.py`) for operating the web dashboard, running automated sync passes, executing system diagnostics, running database benchmarks, and serving the FastMCP protocol.
+> **Document Path**: `docs/cli.md`  
+> **Code Scope**: `src/kinetiqo.py`, `src/kinetiqo/cli.py`  
+> **Concepts Source**: None — implemented directly  
+> **Summary**: Click-powered CLI managing the Flask dashboard, single/multi-provider syncs, DB schema migrations, cron scheduler, MCP server, benchmarks, diagnostics, and trophy/weather backfills.
 
 ---
 
-## 1. Global Options & Invocation
+## 1. Functional Overview
 
-Execute commands using Python or the installed entrypoint:
-
-```bash
-python src/kinetiqo.py [OPTIONS] COMMAND [ARGS]...
-```
-
-### Global Options:
-- `--log-level, -l [DEBUG|INFO|WARNING|ERROR|CRITICAL]`: Set terminal logging verbosity (default: `INFO`).
-- `--database, -d [postgresql|mysql|firebird]`: Override configured database backend for the current invocation.
-- `--help`: Show command documentation and exit.
+- **Unified Entrypoint (`src/kinetiqo.py`)**: Exposes global `--log-level` and `--database` flags alongside subcommands for web serving, synchronization, schema management, AI MCP serving, and operational maintenance.
+- **Global Options**:
+  - `--log-level, -l [DEBUG|INFO|WARNING|ERROR|CRITICAL]` (env: `LOG_LEVEL`, default `INFO`): Configure terminal verbosity.
+  - `--database, -d, --database-type [postgresql|mysql|firebird]`: Override `DATABASE_TYPE` per invocation.
 
 ---
 
-## 2. CLI Command Catalog
+## 2. Technical Details & Architecture
 
-### 2.1 `kinetiqo web`
-Starts the async-enabled Flask web application.
-
-```bash
-python src/kinetiqo.py web [OPTIONS]
-```
-
-- `--port, -p INTEGER`: Port to bind the HTTP server (default: `4444` or `$PORT`).
-- `--host, -h TEXT`: Host interface to bind (default: `0.0.0.0`).
-- `--database, -d [postgresql|mysql|firebird]`: Override default database backend.
-
-*Example:*
-```bash
-python src/kinetiqo.py web --port 5000 --host 127.0.0.1
-```
+- Implemented in `src/kinetiqo/cli.py` using Click 8.5.0 command groups.
+- Every database-touching command passes through `_prepare_db()`, enforcing schema detection, pre-migration backup safety checks (unless `--skip-backup` / `--skip-backup-check` is passed), and versioned migrations before execution.
+- `kinetiqo sync` supports both unified Strava + Garmin orchestration (`--source all --direction all`) and isolated provider/direction runs (`--source garmin --direction kinetiqo-to-garmin --dry-run`).
 
 ---
 
-### 2.2 `kinetiqo sync`
-Executes Strava synchronization, streams ingestion, trophy extraction, and weather enrichment.
+## 3. Implementation Details & Code Map
 
-```bash
-python src/kinetiqo.py sync [OPTIONS]
-```
-
-- `--fast-sync, --fast`: Incremental fast sync checking the 30 newest activities (default for cron).
-- `--full-sync, --full`: Complete historical audit of all activities.
-- `--period, -p TEXT`: Limit synchronization scope (e.g. `30d`, `6m`, `1y`).
-- `--enable-strava-cache`: Enable caching of Strava API responses.
-- `--cache-ttl INTEGER`: Cache TTL in minutes (default: `60`).
-- `--clear-cache`: Clear the cache before syncing.
-- `--update-strava-description / --no-update-strava-description`: Toggle automatic description generation.
-- `--weather-data / --no-weather-data`: Toggle historical weather enrichment via Visual Crossing Timeline API (1,000 free records/day from [visualcrossing.com/weather-api](https://www.visualcrossing.com/weather-api); see [docs/weather.md](weather.md)).
-- `--resync-weather`: Force weather re-download and recalculation for workouts in scope.
-- `--retrigger-ai-agents / --no-retrigger-ai-agents`: Re-evaluate named AI agent tokens referenced in activity descriptions (off by default; uses non-destructive invalidation preserving previous cached response if regeneration fails).
-- `--database, -d [postgresql|mysql|firebird]`: Override database backend.
-
-*Examples:*
-```bash
-# Rapid incremental sync
-python src/kinetiqo.py sync --fast
-
-# Full historical audit
-python src/kinetiqo.py sync --full
-
-# Fast sync retriggering AI agents
-python src/kinetiqo.py sync --fast --retrigger-ai-agents
-
-# Sync last 90 days without modifying Strava descriptions
-python src/kinetiqo.py sync --period 90d --no-update-strava-description
-```
+| Command / Helper | Path | Purpose |
+|---|---|---|
+| Click Entrypoint & Commands | `src/kinetiqo/cli.py` | `cli`, `_prepare_db`, `web`, `sync`, `migrate`, `scheduler`, `flightcheck`, `benchmark`, `scan-trophies`, `backfill-weather`, `mcp`, `version` |
+| Executable Wrapper | `src/kinetiqo.py` | Bootstraps package path and invokes `cli()` |
 
 ---
 
-### 2.3 `kinetiqo mcp`
-Launches the FastMCP Model Context Protocol server for AI assistant integration.
+## 4. Web UI, Routes, CLI & Configuration
 
+### Complete Subcommand Reference
+
+| Command | Key Options | Purpose |
+|---|---|---|
+| `version` | — | Print Kinetiqo version, build info, and Python runtime |
+| `web` | `--port` (`4444`), `--host` (`0.0.0.0`), `--skip-backup`, `--skip-backup-check`, `-d` | Start async Flask dashboard |
+| `sync` | `--full-sync/-f`, `--fast-sync/-q`, `--period/-p`, `--source [all|garmin|strava]`, `--direction [all|garmin-to-kinetiqo|strava-to-kinetiqo|kinetiqo-to-garmin]`, `--dry-run`, `--enable-strava-cache`, `--cache-ttl` (`60`), `--clear-cache`, `--update-strava-description/-U` (`true`), `--retrigger-ai-agents`, `--weather-data/--no-weather-data`, `--resync-weather`, `-d` | Synchronize Garmin/Strava activities, streams, weather, AI agents, and descriptions |
+| `migrate` | `--skip-backup`, `--skip-backup-check`, `-d` | Run pre-migration backup checks and schema migrations (`v001`–`v004`) |
+| `scheduler` | `--once`, `--tick-seconds` (`30.0`), `-d` | Run DB-locked in-app cron scheduler |
+| `flightcheck` | `-d` | Validate DB connection, schema, Strava OAuth health, and Playwright Chromium |
+| `benchmark` | `--scope/-s` (`365`), `-d` | Benchmark repository query and aggregation throughput |
+| `scan-trophies` | `--limit/-l` (`50`), `-d` | Backfill top-10 segment trophies from Strava activity details |
+| `backfill-weather` | `--batch-size/-b` (`500`), `-d` | Populate scalar activity weather columns from cached raw weather JSON |
+| `mcp` | `--transport/-t [stdio|sse|streamable-http]`, `--host/-h` (`0.0.0.0`), `--port/-p` (`8000`), `-d` | Start FastMCP Server |
+
+### Examples
 ```bash
-python src/kinetiqo.py mcp [OPTIONS]
-```
+# Start web UI with verbose logging
+python src/kinetiqo.py --log-level DEBUG web --port 5000
 
-- `--transport, -t [stdio|sse|http]`: Transport protocol (default: `stdio`).
-- `--host, -h TEXT`: Host address for SSE/HTTP transports (default: `0.0.0.0`).
-- `--port, -p INTEGER`: Port for SSE/HTTP transports (default: `8000`).
-- `--database, -d [postgresql|mysql|firebird]`: Override database backend.
+# Preview outbound Garmin FIT uploads without writing
+python src/kinetiqo.py sync --source garmin --direction kinetiqo-to-garmin --dry-run
 
-*Examples:*
-```bash
-# Run for Claude Desktop / Antigravity via STDIO
-python src/kinetiqo.py mcp
+# Fast sync retriggering AI agents and forcing weather resync
+python src/kinetiqo.py sync --fast-sync --retrigger-ai-agents --resync-weather
 
-# Run standalone FastMCP Server over SSE
+# Evaluate one scheduler tick and exit
+python src/kinetiqo.py scheduler --once
+
+# Launch FastMCP over SSE
 python src/kinetiqo.py mcp --transport sse --port 8000
 ```
 
 ---
 
-### 2.4 `kinetiqo flightcheck`
-Performs comprehensive pre-flight verification of database connectivity, table schema validity, Strava OAuth token health, and Playwright Chromium availability.
+## 5. Known Issues, Limitations & Operational Notes
 
-```bash
-python src/kinetiqo.py flightcheck
-```
+- **Flag Position for `--log-level`**: `--log-level` is a top-level `cli` group option and must appear **before** the subcommand (`python src/kinetiqo.py --log-level DEBUG web`), while `--database / -d` is available on every DB subcommand.
+- **Container Backup Safety**: When running `web` or `migrate` against legacy databases without a backup volume, pass `--skip-backup-check` only after verifying an external database dump.
 
 ---
 
-### 2.5 `kinetiqo benchmark`
-Runs a standardized database benchmark measuring driver throughput across activities, stream points, and complex aggregates.
+## 6. Visual Artifacts & Related Docs
 
-```bash
-python src/kinetiqo.py benchmark [OPTIONS]
-```
-
-- `--scope, -s INTEGER`: Number of days of historical data to evaluate (default: `365`).
-- `--database, -d [postgresql|mysql|firebird]`: Database engine to test.
-
-*Example:*
-```bash
-python src/kinetiqo.py benchmark --scope 365 --database postgresql
-```
-
----
-
-### 2.6 `kinetiqo scan-trophies`
-Scans and backfills historical segment trophies (KOMs, PRs, and 1st–10th place finishes) from detailed activity records into the database `activities.trophies` column and `verified_trophies.json`.
-
-```bash
-python src/kinetiqo.py scan-trophies [OPTIONS]
-```
-
-- `--limit, -l INTEGER`: Maximum number of activities to process.
-- `--database, -d [postgresql|mysql|firebird]`: Target database.
-
----
-
-### 2.7 `kinetiqo backfill-weather`
-Populates summary scalar weather columns (`weather_temp_avg`, `weather_condition`, etc.) on the `activities` table from existing cached raw `weather_json` in the database.
-
-```bash
-python src/kinetiqo.py backfill-weather [OPTIONS]
-```
-
-- `--batch-size, -b INTEGER`: Number of records to process per transaction batch (default: `500`).
-- `--database, -d [postgresql|mysql|firebird]`: Override database backend.
-
----
-
-### 2.8 `kinetiqo version`
-Prints the application version, build commit, and Python environment details.
-
-```bash
-python src/kinetiqo.py version
-```
-
+- Deployment & Environment Guide: [docs/usage.md](usage.md)
+- Synchronization Guides: [docs/sync.md](sync.md), [docs/sync-garmin.md](sync-garmin.md), [docs/sync-strava.md](sync-strava.md)
+- MCP Reference: [docs/MCP.md](MCP.md)

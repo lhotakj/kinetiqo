@@ -305,6 +305,71 @@ class SyncService:
             description_context.last_ai_status = "retriggered"
         return failed_agents
 
+    def _build_multi_sync_coordinator(self):
+        from kinetiqo.multi_sync import MultiProviderSyncCoordinator
+        from kinetiqo.providers.strava_adapter import StravaReadOnlyAdapter
+
+        strava_adapter = StravaReadOnlyAdapter(self.strava) if getattr(self.config, "strava_client_id", "") else None
+        return MultiProviderSyncCoordinator(self.config, self.db, strava_adapter=strava_adapter)
+
+    def _iter_multi_sync(
+        self,
+        *,
+        source: str = "all",
+        direction: str = "all",
+        full_sync: bool = False,
+        after_epoch: int | None = None,
+        before_epoch: int | None = None,
+        dry_run: bool = False,
+        should_stop=None,
+    ):
+        """Iterate progress messages from multi-provider sync and return the summary dict."""
+        if type(self).run_multi_sync is SyncService.run_multi_sync and "run_multi_sync" not in self.__dict__:
+            coord = self._build_multi_sync_coordinator()
+            res = yield from coord.iter_run(
+                source=source,
+                direction=direction,
+                full_sync=full_sync,
+                after_epoch=after_epoch,
+                before_epoch=before_epoch,
+                dry_run=dry_run,
+                should_stop=should_stop,
+            )
+            return res
+        return self.run_multi_sync(
+            source=source,
+            direction=direction,
+            full_sync=full_sync,
+            after_epoch=after_epoch,
+            before_epoch=before_epoch,
+            dry_run=dry_run,
+        )
+
+    def run_multi_sync(
+        self,
+        *,
+        source: str = "all",
+        direction: str = "all",
+        full_sync: bool = False,
+        after_epoch: int | None = None,
+        before_epoch: int | None = None,
+        dry_run: bool = False,
+        should_stop=None,
+        progress_cb=None,
+    ) -> dict:
+        """Run the v2 multi-provider coordinator across Garmin and read-only Strava."""
+        coord = self._build_multi_sync_coordinator()
+        return coord.run(
+            source=source,
+            direction=direction,
+            full_sync=full_sync,
+            after_epoch=after_epoch,
+            before_epoch=before_epoch,
+            dry_run=dry_run,
+            should_stop=should_stop,
+            progress_cb=progress_cb,
+        )
+
     def sync(
         self,
         full_sync: bool = True,
@@ -317,6 +382,9 @@ class SyncService:
         resync_weather: bool = False,
         cancel_requested=None,
         job_id: str | None = None,
+        source: str = "all",
+        direction: str = "all",
+        dry_run: bool = False,
     ):
         """
         Perform sync of Strava activities, yielding progress updates.
@@ -433,9 +501,58 @@ class SyncService:
                     sync_warnings.append(w)
                     yield yield_log(f"Warning: {w}")
 
+        job_attr = f' data-sync-job-id="{html.escape(str(job_id))}"' if job_id else ""
+        stop_button_html = (
+            f"""<button id="start-sync-btn" type="button"
+                    data-sync-stop-button="true"{job_attr}
+                    onclick="window.kinetiqoRequestSyncStop && window.kinetiqoRequestSyncStop(this); return false;"
+                    hx-swap="none"
+                    hx-swap-oob="true"
+                    class="px-6 py-2.5 text-white rounded-lg text-sm font-semibold transition shadow-lg inline-flex items-center border border-red-300"
+                    style="background-color: #dc2626; color: #ffffff; box-shadow: 0 0 0 2px rgba(220, 38, 38, 0.25), 0 10px 15px -3px rgba(0, 0, 0, 0.25);">
+                <svg class="w-4 h-4 mr-2" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M6 18L18 6M6 6l12 12"></path></svg>
+                Stop Sync
+            </button>""".replace('\n', '')
+        )
+
+        def run_and_stream_multi_sync(**kwargs):
+            gen = self._iter_multi_sync(should_stop=should_stop, **kwargs)
+            try:
+                while True:
+                    msg = next(gen)
+                    yield yield_log(msg)
+            except StopIteration as done:
+                return done.value if isinstance(done.value, dict) else {}
+
         try:
             self.db.initialize_schema()
             self.db.prune_sync_history()
+            if source == "garmin" or direction in ("garmin-to-kinetiqo", "kinetiqo-to-garmin") or dry_run:
+                yield f"data: {stop_button_html}\n\n"
+                yield yield_log(f"Running multi-provider sync (source={source}, direction={direction}, dry_run={dry_run})...")
+                res = yield from run_and_stream_multi_sync(
+                    source=source,
+                    direction=direction,
+                    full_sync=full_sync,
+                    dry_run=dry_run,
+                )
+                if res.get("stopped") or should_stop():
+                    stopped = True
+                    yield yield_log(STOP_SIGNAL_ABORT_MSG, final=True, is_stopped=True)
+                    return
+                for d_name, d_stats in (res.get("directions") or {}).items():
+                    yield yield_log(
+                        f"Direction {d_name}: added={d_stats.get('added', 0)}, "
+                        f"updated={d_stats.get('updated', 0)}, uploaded={d_stats.get('uploaded', 0)}, "
+                        f"matched={d_stats.get('matched', 0)}, review_queued={d_stats.get('review_queued', 0)}"
+                    )
+                    for act_msg in d_stats.get("dry_run_actions", []):
+                        yield yield_log(f"[dry-run] {act_msg}")
+                for warn_msg in res.get("warnings", []):
+                    sync_warnings.append(warn_msg)
+                    yield yield_log(f"Warning: {warn_msg}")
+                yield yield_log("Multi-provider sync complete.", final=True)
+                return
             lease_now = datetime.now(timezone.utc)
             lease_expires = lease_now + timedelta(minutes=5)
             if not self.db.acquire_sync_lease(lease_token, job_id, lease_now, lease_expires):
@@ -465,16 +582,6 @@ class SyncService:
 
             lease_thread = threading.Thread(target=renew_lease, name=f"kinetiqo-sync-lease-{lease_token[:8]}", daemon=True)
             lease_thread.start()
-            stop_button_html = """<button id="start-sync-btn" type="button"
-                    data-sync-stop-button="true"
-                    onclick="window.kinetiqoRequestSyncStop && window.kinetiqoRequestSyncStop(this); return false;"
-                    hx-swap="none"
-                    hx-swap-oob="true"
-                    class="px-6 py-2.5 text-white rounded-lg text-sm font-semibold transition shadow-lg inline-flex items-center border border-red-300"
-                    style="background-color: #dc2626; color: #ffffff; box-shadow: 0 0 0 2px rgba(220, 38, 38, 0.25), 0 10px 15px -3px rgba(0, 0, 0, 0.25);">
-                <svg class="w-4 h-4 mr-2" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M6 18L18 6M6 6l12 12"></path></svg>
-                Stop Sync
-            </button>""".replace('\n', '')
             yield f"data: {stop_button_html}\n\n"
             yield yield_log(f"Starting {sync_type_str} sync (limit: {limit_days} days)...")
 
@@ -493,7 +600,7 @@ class SyncService:
                 ai_enabled = False
                 try:
                     prof = self.db.get_profile() or {}
-                    raw_athlete_id = str(prof.get("athlete_id") or "")
+                    raw_athlete_id = str(prof.get("strava_athlete_id") or prof.get("athlete_id") or prof.get("id") or "")
                     raw_agents_config = prof.get("strava_agents_config") or ""
                     try:
                         agents_config = raw_agents_config if isinstance(raw_agents_config, dict) else json.loads(raw_agents_config)
@@ -564,9 +671,68 @@ class SyncService:
                 sync_warnings.append(msg)
                 yield yield_log(f"Warning: {msg}")
 
-            synced_ids = self.db.get_synced_activity_ids()
+            strava_id_map = (
+                self.db.get_synced_strava_id_map()
+                if hasattr(self.db, "get_synced_strava_id_map")
+                else None
+            )
+            use_strava_id_map = isinstance(strava_id_map, dict)
+            synced_ids = set(strava_id_map.keys()) if use_strava_id_map else self.db.get_synced_activity_ids()
             yield yield_log(f"Found {len(synced_ids)} already synced activities in database.")
             profile = self.db.get_profile() or {}
+
+            strava_configured = bool(
+                getattr(self.config, "strava_client_id", "")
+                and getattr(self.config, "strava_refresh_token", "")
+            )
+            strava_sync_enabled = True
+            garmin_sync_enabled = True
+            prof_row = profile if isinstance(profile, dict) else {}
+            eff_pid = prof_row.get("id") if isinstance(prof_row.get("id"), int) else 1
+            if hasattr(self.db, "get_sync_settings"):
+                try:
+                    from kinetiqo.sync_settings import SyncSettings, parse_sync_settings
+
+                    raw_ss = self.db.get_sync_settings(eff_pid, strava_enabled_fallback=strava_configured)
+                    parsed_ss = None
+                    if isinstance(raw_ss, SyncSettings):
+                        parsed_ss = raw_ss
+                    elif isinstance(raw_ss, dict):
+                        parsed_ss = parse_sync_settings(raw_ss, strava_enabled_fallback=strava_configured)
+                    if parsed_ss is not None:
+                        strava_sync_enabled = bool(parsed_ss.providers.strava.enabled)
+                        garmin_sync_enabled = bool(parsed_ss.providers.garmin.enabled)
+                except Exception:
+                    pass
+
+            # Garmin inbound first when Garmin account is explicitly connected and enabled
+            try:
+                garmin_acct = (
+                    self.db.get_active_provider_account(eff_pid, "garmin")
+                    if hasattr(self.db, "get_active_provider_account")
+                    else None
+                )
+                if isinstance(garmin_acct, dict) and garmin_sync_enabled and source == "all" and direction == "all":
+                    yield yield_log("Running Garmin -> Kinetiqo ingestion before Strava sync...")
+                    g_res = yield from run_and_stream_multi_sync(
+                        source="garmin", direction="garmin-to-kinetiqo", full_sync=full_sync
+                    )
+                    if g_res.get("stopped") or should_stop():
+                        stopped = True
+                        yield yield_log(STOP_SIGNAL_ABORT_MSG, final=True, is_stopped=True)
+                        return
+                    g_stats = (g_res.get("directions") or {}).get("garmin_to_kinetiqo") or {}
+                    for warn in (g_res.get("warnings") or [])[:5]:
+                        sync_warnings.append(str(warn))
+                        yield yield_log(f"Warning: {warn}")
+                    yield yield_log(
+                        f"Garmin -> Kinetiqo: added={g_stats.get('added', 0)}, updated={g_stats.get('updated', 0)}, review_queued={g_stats.get('review_queued', 0)}."
+                    )
+            except Exception as g_err:
+                logger.warning("Garmin inbound pre-sync skipped: %s", g_err)
+                msg = f"Garmin -> Kinetiqo skipped: {g_err}"
+                sync_warnings.append(msg)
+                yield yield_log(f"Warning: {msg}")
             weather_configured = bool(
                 (getattr(self.config, "visual_crossing_api_key", None) or os.getenv("VISUAL_CROSSING_API_KEY", "")).strip()
             )
@@ -586,97 +752,103 @@ class SyncService:
                 yield yield_log(STOP_SIGNAL_ABORT_MSG, final=True, is_stopped=True)
                 return
 
-            # --- Determine the time window for fetching from Strava ---
+            # --- Determine the time window and fetch from Strava (when enabled) ---
+            run_strava = strava_sync_enabled and source in ("all", "strava") and direction in ("all", "strava-to-kinetiqo")
             after = None
-            if full_sync and limit_days > 0:
-                after = int((datetime.now(timezone.utc) - timedelta(days=limit_days)).timestamp())
-                yield yield_log(
-                    f"Full sync limited to last {limit_days} days (after {datetime.fromtimestamp(after, tz=timezone.utc)}).")
-            elif not full_sync:
-                latest_ts = self.db.get_latest_activity_time()
-                if latest_ts:
-                    latest_dt = datetime.fromtimestamp(latest_ts, tz=timezone.utc)
-                    # Cover the current and previous calendar day of the latest activity.
-                    # This handles activities that were deleted or uploaded late — anything
-                    # within the last ~3 days is always rechecked. For gaps older than that,
-                    # use FullSync with an appropriate window.
-                    after_dt = (latest_dt - timedelta(days=2)).replace(hour=0, minute=0, second=0, microsecond=0)
-                    if limit_days > 0:
-                        limit_dt = datetime.now(timezone.utc) - timedelta(days=limit_days)
-                        if after_dt < limit_dt:
-                            after_dt = limit_dt
-                    after = int(after_dt.timestamp())
-                    limit_msg = f" (limited to last {limit_days} days)" if limit_days > 0 else ""
-                    yield yield_log(
-                        f"Fast sync: fetching activities since {after_dt.strftime('%Y-%m-%d')} "
-                        f"(day prior to latest: {latest_dt.strftime('%Y-%m-%d %H:%M:%S UTC')}){limit_msg}."
-                    )
-                else:
-                    if limit_days > 0:
-                        after = int((datetime.now(timezone.utc) - timedelta(days=limit_days)).timestamp())
-                        yield yield_log(f"Fast sync: no previous data found, limited to last {limit_days} days.")
-                    else:
-                        yield yield_log("Fast sync: no previous data found, falling back to full fetch.")
-
-            # --- Fetch from Strava ---
-            # The StravaClient.get_activities() implementation may either:
-            #  - populate the passed-in ``activities`` list and yield progress
-            #    messages (the normal client implementation), OR
-            #  - be mocked in tests to yield the fetched activities as a
-            #    non-string item (e.g. an iterator returning a list). To be
-            #  tolerant of both styles we accept and merge any yielded
-            #  non-string iterable into the local ``activities`` list.
             activities = []
             fetch_failed = False
-            try:
-                for item in self.strava.get_activities(activities, after=after):
-                    if isinstance(item, str):
-                        yield yield_log(item)
-                        if should_stop():
-                            stopped = True
-                            yield yield_log("Stop signal received during fetch. Aborting...", final=True,
-                                             is_stopped=True)
-                            return
+
+            if not run_strava:
+                yield yield_log("Strava -> Kinetiqo synchronization is disabled in Sync Options; skipping Strava fetch.")
+            else:
+                if full_sync and limit_days > 0:
+                    after = int((datetime.now(timezone.utc) - timedelta(days=limit_days)).timestamp())
+                    yield yield_log(
+                        f"Full sync limited to last {limit_days} days (after {datetime.fromtimestamp(after, tz=timezone.utc)}).")
+                elif not full_sync:
+                    latest_ts = self.db.get_latest_activity_time()
+                    if latest_ts:
+                        latest_dt = datetime.fromtimestamp(latest_ts, tz=timezone.utc)
+                        # Cover the current and previous calendar day of the latest activity.
+                        # This handles activities that were deleted or uploaded late — anything
+                        # within the last ~3 days is always rechecked. For gaps older than that,
+                        # use FullSync with an appropriate window.
+                        after_dt = (latest_dt - timedelta(days=2)).replace(hour=0, minute=0, second=0, microsecond=0)
+                        if limit_days > 0:
+                            limit_dt = datetime.now(timezone.utc) - timedelta(days=limit_days)
+                            if after_dt < limit_dt:
+                                after_dt = limit_dt
+                        after = int(after_dt.timestamp())
+                        limit_msg = f" (limited to last {limit_days} days)" if limit_days > 0 else ""
+                        yield yield_log(
+                            f"Fast sync: fetching activities since {after_dt.strftime('%Y-%m-%d')} "
+                            f"(day prior to latest: {latest_dt.strftime('%Y-%m-%d %H:%M:%S UTC')}){limit_msg}."
+                        )
                     else:
-                        # If the mock yields the activity batch directly, merge it.
-                        try:
-                            if isinstance(item, (list, tuple)):
-                                activities.extend(item)
-                            elif isinstance(item, dict):
-                                activities.append(item)
-                        except Exception:
-                            # Fall back to ignoring the item if it's not iterable
-                            pass
+                        if limit_days > 0:
+                            after = int((datetime.now(timezone.utc) - timedelta(days=limit_days)).timestamp())
+                            yield yield_log(f"Fast sync: no previous data found, limited to last {limit_days} days.")
+                        else:
+                            yield yield_log("Fast sync: no previous data found, falling back to full fetch.")
 
-                        if should_stop():
-                            stopped = True
-                            yield yield_log("Stop signal received during fetch. Aborting...", final=True,
-                                             is_stopped=True)
-                            return
-            except StravaFetchError as e:
-                # Fetching the activity list failed after all retries (e.g. an expired/
-                # revoked token, or Strava being unreachable). ``activities`` is now
-                # incomplete/empty — it must NEVER be treated as "the full current set
-                # on Strava", or every activity missing from it would look stale and
-                # get deleted from the local database. Skip stale-activity detection
-                # entirely for this run instead (see below).
-                fetch_failed = True
-                msg = (
-                    f"Strava activities fetch failed: {e}. Skipping stale-activity "
-                    f"deletion this run to avoid deleting data due to a temporary "
-                    f"outage or authorization problem."
-                )
-                logger.error(msg)
-                sync_warnings.append(msg)
-                yield yield_log(msg)
+                # --- Fetch from Strava ---
+                # The StravaClient.get_activities() implementation may either:
+                #  - populate the passed-in ``activities`` list and yield progress
+                #    messages (the normal client implementation), OR
+                #  - be mocked in tests to yield the fetched activities as a
+                #    non-string item (e.g. an iterator returning a list). To be
+                #  tolerant of both styles we accept and merge any yielded
+                #  non-string iterable into the local ``activities`` list.
+                try:
+                    for item in self.strava.get_activities(activities, after=after):
+                        if isinstance(item, str):
+                            yield yield_log(item)
+                            if should_stop():
+                                stopped = True
+                                yield yield_log("Stop signal received during fetch. Aborting...", final=True,
+                                                 is_stopped=True)
+                                return
+                        else:
+                            # If the mock yields the activity batch directly, merge it.
+                            try:
+                                if isinstance(item, (list, tuple)):
+                                    activities.extend(item)
+                                elif isinstance(item, dict):
+                                    activities.append(item)
+                            except Exception:
+                                # Fall back to ignoring the item if it's not iterable
+                                pass
 
-            yield from drain_rate_limit_warnings()
-            yield yield_log(f"Found {len(activities)} activities from Strava.")
+                            if should_stop():
+                                stopped = True
+                                yield yield_log("Stop signal received during fetch. Aborting...", final=True,
+                                                 is_stopped=True)
+                                return
+                except StravaFetchError as e:
+                    # Fetching the activity list failed after all retries (e.g. an expired/
+                    # revoked token, or Strava being unreachable). ``activities`` is now
+                    # incomplete/empty — it must NEVER be treated as "the full current set
+                    # on Strava", or every activity missing from it would look stale and
+                    # get deleted from the local database. Skip stale-activity detection
+                    # entirely for this run instead (see below).
+                    fetch_failed = True
+                    msg = (
+                        f"Strava activities fetch failed: {e}. Skipping stale-activity "
+                        f"deletion this run to avoid deleting data due to a temporary "
+                        f"outage or authorization problem."
+                    )
+                    logger.error(msg)
+                    sync_warnings.append(msg)
+                    yield yield_log(msg)
+
+                yield from drain_rate_limit_warnings()
+                yield yield_log(f"Found {len(activities)} activities from Strava.")
 
             new_activities = [a for a in activities if str(a["id"]) not in synced_ids]
             existing_activities = [a for a in activities if str(a["id"]) in synced_ids]
-            yield yield_log(f"Identified {len(new_activities)} new and {len(existing_activities)} existing activities.")
-            if description_context is not None:
+            if run_strava:
+                yield yield_log(f"Identified {len(new_activities)} new and {len(existing_activities)} existing activities.")
+            if run_strava and description_context is not None:
                 description_update_ids = self._description_update_activity_ids(activities)
                 total_eligible = sum(
                     1 for activity in activities
@@ -690,7 +862,9 @@ class SyncService:
 
             # --- Identify stale DB entries within the fetched window ---
             strava_ids = {str(a["id"]) for a in activities}
-            if fetch_failed:
+            if not run_strava:
+                ids_to_delete = set()
+            elif fetch_failed:
                 # The fetched activity list is incomplete/unreliable (see the
                 # StravaFetchError handling above) — never derive "missing from
                 # Strava" from it, or a temporary outage/expired token would wipe
@@ -701,14 +875,24 @@ class SyncService:
                 )
             else:
                 if after is None:
-                    ids_to_delete = synced_ids - strava_ids
+                    stale_ext_ids = synced_ids - strava_ids
+                    ids_to_delete = (
+                        {strava_id_map[sid] for sid in stale_ext_ids}
+                        if use_strava_id_map
+                        else stale_ext_ids
+                    )
                 else:
                     # Strava's `after` param is exclusive (strictly >), meaning the activity
                     # sitting exactly at `after` is our anchor — it will never be returned
                     # by Strava and must never be considered stale. Use after+1 to match
                     # the same exclusive boundary.
-                    scoped_synced_ids = self.db.get_synced_activity_ids_since(after + 1)
-                    ids_to_delete = scoped_synced_ids - strava_ids
+                    if use_strava_id_map:
+                        scoped_map = self.db.get_synced_strava_id_map(after + 1)
+                        stale_ext_ids = set(scoped_map.keys()) - strava_ids
+                        ids_to_delete = {scoped_map[sid] for sid in stale_ext_ids}
+                    else:
+                        scoped_synced_ids = self.db.get_synced_activity_ids_since(after + 1)
+                        ids_to_delete = scoped_synced_ids - strava_ids
 
                 if ids_to_delete:
                     yield yield_log(f"Found {len(ids_to_delete)} activities in database missing from Strava.")
@@ -948,7 +1132,8 @@ class SyncService:
                         save_verified_trophies(trophies_cache)
 
                 try:
-                    self.db.write_activity(activity)
+                    written_id = self.db.write_activity(activity)
+                    stream_internal_id = written_id if isinstance(written_id, int) else None
                     if is_existing:
                         updated_count += 1
                     else:
@@ -956,7 +1141,11 @@ class SyncService:
                             streams = self.strava.get_streams(activity_id)
                             point_count = len(streams.get('time', {}).get('data', []))
                             if point_count > 0:
-                                self.db.write_activity_streams(activity, streams)
+                                self.db.write_activity_streams(
+                                    activity,
+                                    streams,
+                                    internal_activity_id=stream_internal_id,
+                                )
                                 added_count += 1
                             else:
                                 msg = f"Activity {activity_id} has no stream data."
@@ -1011,7 +1200,7 @@ class SyncService:
                         self.db, "get_activity_ai_responses"
                     ):
                         try:
-                            cached_ai = self.db.get_activity_ai_responses(activity_id)
+                            cached_ai = self.db.get_activity_ai_responses(stream_internal_id or activity_id)
                             if cached_ai:
                                 activity["ai_responses"] = cached_ai
                         except Exception as ai_fetch_err:
@@ -1086,20 +1275,40 @@ class SyncService:
                     sync_warnings.append(msg)
                     yield yield_log(msg)
 
+            if should_stop():
+                stopped = True
+                yield yield_log(STOP_SIGNAL_ABORT_MSG, final=True, is_stopped=True)
+                return
+
             # --- Phase 3: Sync athlete KOMs and backfill any legacy database activities ---
-            if not stopped:
+            if run_strava and not stopped:
                 try:
                     yield yield_log("Syncing King of the Mountains (KOMs) and trophies from Strava...")
                     athlete = self.strava.get_athlete()
                     if athlete and athlete.get("id"):
                         koms_list = self.strava.get_athlete_koms(athlete["id"])
+                        if should_stop():
+                            stopped = True
+                            yield yield_log(STOP_SIGNAL_ABORT_MSG, final=True, is_stopped=True)
+                            return
                         koms_by_activity: dict[str, int] = {}
+                        prof_for_kom = self.db.get_profile() or {}
+                        kom_pid = prof_for_kom.get("id") if isinstance(prof_for_kom.get("id"), int) else 1
                         for effort in koms_list:
                             act_ref = effort.get("activity") or {}
                             act_id = act_ref.get("id")
                             if act_id:
-                                act_id_str = str(act_id)
-                                koms_by_activity[act_id_str] = koms_by_activity.get(act_id_str, 0) + 1
+                                resolved = (
+                                    self.db.get_activity_by_external_id(kom_pid, "strava", str(act_id))
+                                    if hasattr(self.db, "get_activity_by_external_id")
+                                    else None
+                                )
+                                key_id = (
+                                    str(resolved["id"])
+                                    if isinstance(resolved, dict) and isinstance(resolved.get("id"), int)
+                                    else str(act_id)
+                                )
+                                koms_by_activity[key_id] = koms_by_activity.get(key_id, 0) + 1
 
                         save_verified_koms(koms_by_activity)
                         trophies_cache = load_verified_trophies()
@@ -1133,11 +1342,12 @@ class SyncService:
 
                                 act_id = act.get("id") or act.get("activity_id")
                                 act_id_str = str(act_id)
+                                strava_detail_id = str(act.get("strava_activity_id") or act_id_str)
                                 name = act.get("name") or f"Activity {act_id_str}"
                                 disp_name = (name[:28] + "...") if len(name) > 31 else name
 
                                 try:
-                                    detail = self.strava.get_activity_detail(act_id_str)
+                                    detail = self.strava.get_activity_detail(strava_detail_id)
                                     efforts = (detail or {}).get("segment_efforts", [])
                                     if efforts:
                                         t_dict = extract_trophies_from_segment_efforts(efforts)
@@ -1208,6 +1418,48 @@ class SyncService:
                     logger.warning(f"Failed to sync athlete KOMs/trophies: {e}")
                     sync_warnings.append(f"Failed to sync athlete KOMs/trophies: {e}")
                     yield yield_log(f"Warning: Failed to sync athlete KOMs/trophies: {e}")
+
+            if should_stop():
+                stopped = True
+                yield yield_log(STOP_SIGNAL_ABORT_MSG, final=True, is_stopped=True)
+                return
+
+            # Garmin outbound after Strava ingestion when Garmin account is connected and enabled
+            if success and not stopped and garmin_sync_enabled and source == "all" and direction == "all":
+                try:
+                    prof_row = profile if isinstance(profile, dict) else {}
+                    eff_pid = prof_row.get("id") if isinstance(prof_row.get("id"), int) else 1
+                    garmin_acct = (
+                        self.db.get_active_provider_account(eff_pid, "garmin")
+                        if hasattr(self.db, "get_active_provider_account")
+                        else None
+                    )
+                    if isinstance(garmin_acct, dict):
+                        yield yield_log("Running Kinetiqo -> Garmin outbound sync...")
+                        k2g_res = yield from run_and_stream_multi_sync(
+                            source="garmin", direction="kinetiqo-to-garmin", full_sync=full_sync
+                        )
+                        if k2g_res.get("stopped") or should_stop():
+                            stopped = True
+                            yield yield_log(STOP_SIGNAL_ABORT_MSG, final=True, is_stopped=True)
+                            return
+                        k2g_stats = (k2g_res.get("directions") or {}).get("kinetiqo_to_garmin")
+                        for warn in (k2g_res.get("warnings") or [])[:10]:
+                            sync_warnings.append(str(warn))
+                            yield yield_log(f"Warning: {warn}")
+                        if isinstance(k2g_stats, dict):
+                            yield yield_log(
+                                f"Kinetiqo -> Garmin: uploaded={k2g_stats.get('uploaded', 0)}, duplicate_linked={k2g_stats.get('duplicate_linked', 0)}, metadata_updated={k2g_stats.get('metadata_updated', 0)}, failed={k2g_stats.get('failed', 0)}."
+                            )
+                        else:
+                            yield yield_log(
+                                "Kinetiqo -> Garmin skipped (enable Garmin Sync, Unofficial Connect, and missing-activity uploads in Sync Options)."
+                            )
+                except Exception as k2g_err:
+                    logger.warning("Garmin outbound post-sync warning: %s", k2g_err)
+                    msg = f"Kinetiqo -> Garmin failed: {k2g_err}"
+                    sync_warnings.append(msg)
+                    yield yield_log(f"Warning: {msg}")
 
             if full_sync and success and not stopped:
                 try:

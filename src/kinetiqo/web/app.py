@@ -68,7 +68,12 @@ from kinetiqo.profile_sync import (
 )
 from kinetiqo.strava import StravaClient
 from kinetiqo.sync import SyncService, STOP_SIGNAL_FILE
-from kinetiqo.web.auth import User, users
+from kinetiqo.web.auth import (
+    User,
+    diagnose_login_failure,
+    users,
+    verify_login_credentials,
+)
 from kinetiqo.web.fitness import calculate_fitness_freshness
 from kinetiqo.web.vo2max import (
     estimate_vo2max, estimate_vo2max_coggan, classify_vo2max, smooth_vo2max_history,
@@ -300,11 +305,25 @@ def ensure_startup_profile_sync() -> None:
         try:
             if repo is None:
                 repo = get_db()
+            from kinetiqo.profile_sync import ensure_default_profile
+            ensure_default_profile(config, repo)
             sync_all_profile_env_vars(config, repo)
             _startup_sync_done = True
             logger.info("Startup profile synchronization from environment completed successfully.")
         except Exception as e:
             logger.warning(f"Startup profile sync from environment failed: {e}")
+
+
+def _profile_id(profile: Optional[dict]) -> Optional[int]:
+    """Extract canonical internal profile id with legacy mock compatibility."""
+    if not profile or not isinstance(profile, dict):
+        return None
+    val = profile.get('id')
+    if val is None:
+        val = profile.get('profile_id')
+    if val is None:
+        val = profile.get('athlete_id')
+    return int(val) if val is not None else None
 
 
 def mark_startup_sync_done() -> None:
@@ -495,6 +514,7 @@ def load_user(user_id):
     """
     if user_id in users:
         return User(user_id)
+    logger.debug("Flask-Login user_loader could not find session user=%r (configured=%s).", user_id, list(users.keys()))
     return None
 
 
@@ -758,11 +778,25 @@ def login():
         password = request.form.get('password')
         remember = request.form.get('remember') in ('1', 'true', 'True', 'on', 'yes')
 
-        if username in users and users[username]['password'] == password:
+        if verify_login_credentials(username, password):
             user = User(username)
             login_user(user, remember=remember)
+            logger.info("Web login succeeded for user=%r from %s (remember=%s).", username, request.remote_addr, remember)
             return redirect(url_for('activities'))
         else:
+            diag = diagnose_login_failure(username, password)
+            logger.warning(
+                "Web login failed from %s: reason=%s submitted_user=%r configured_users=%s "
+                "WEB_LOGIN=%s WEB_PASSWORD=%s submitted_pw_len=%d expected_pw_len=%s",
+                request.remote_addr,
+                diag["reason"],
+                diag["submitted_user"],
+                diag["configured_users"],
+                diag["web_login_source"],
+                diag["web_password_source"],
+                diag["submitted_pw_len"],
+                diag["expected_pw_len"],
+            )
             flash('Invalid username or password')
 
     return render_template('login.html', current_year=datetime.now().year)
@@ -1786,10 +1820,10 @@ def ftp():
                     if current_db_ftp is None or round(float(current_db_ftp)) != ftp_watts:
                         preserved_templates = {field: prof.get(field, '') for field in UPDATE_STRAVA_FIELDS}
                         repo.upsert_profile(
-                            prof['athlete_id'],
-                            prof['first_name'],
-                            prof['last_name'],
-                            prof['weight'],
+                            _profile_id(prof),
+                            prof.get('first_name', ''),
+                            prof.get('last_name', ''),
+                            prof.get('weight', 0.0),
                             refresh_token=prof.get('refresh_token', '') or '',
                             ftp=float(ftp_watts),
                             gps_simplification=prof.get('gps_simplification'),
@@ -3557,7 +3591,7 @@ def _strava_agents_config(profile: dict) -> dict:
 
 def _save_strava_agents_config(repo, profile: dict, config_value: dict) -> None:
     repo.upsert_profile(
-        int(profile['athlete_id']),
+        _profile_id(profile),
         str(profile.get('first_name') or ''),
         str(profile.get('last_name') or ''),
         float(profile.get('weight') or 0),
@@ -3576,8 +3610,8 @@ def strava_agents_api():
     repo = get_db()
     profile = repo.get_profile()
     if not profile:
-        return jsonify({'error': 'No profile exists yet — sync from Strava first.'}), 404
-    athlete_id = int(profile["athlete_id"])
+        return jsonify({'error': 'No profile exists yet — initialize a profile first.'}), 404
+    _ = _profile_id(profile)
     agents_config = _strava_agents_config(profile)
     agents = agents_config['agents']
 
@@ -3615,17 +3649,17 @@ def strava_agent_activities_api():
     repo = get_db()
     profile = repo.get_profile()
     if not profile:
-        return jsonify({'error': 'No profile exists yet — sync from Strava first.'}), 404
+        return jsonify({'error': 'No profile exists yet — initialize a profile first.'}), 404
 
     activities, _, _ = repo.search_activities(
-        athlete_id=int(profile['athlete_id']),
+        profile_id=_profile_id(profile),
         filters={'keyword': query, 'sort_by': 'start_date', 'sort_order': 'desc'},
         limit=10,
     )
     return jsonify({
         'activities': [
             {
-                'id': str(activity.get('activity_id') or activity.get('id') or ''),
+                'id': str(activity.get('id') or activity.get('activity_id') or ''),
                 'name': str(activity.get('name') or ''),
                 'sport': str(activity.get('sport') or activity.get('type') or ''),
                 'start_date': activity.get('start_date') or '',
@@ -3647,32 +3681,33 @@ def try_strava_agent_prompt_api():
     if not isinstance(prompt, str) or not prompt.strip():
         return jsonify({'error': 'Agent prompt cannot be empty.', 'field': 'prompt'}), 422
     if not activity_id.isdigit():
-        return jsonify({'error': 'Select a valid Strava activity.', 'field': 'activity_id'}), 422
+        return jsonify({'error': 'Select a valid activity.', 'field': 'activity_id'}), 422
 
     repo = get_db()
     profile = repo.get_profile()
     if not profile:
-        return jsonify({'error': 'No profile exists yet — sync from Strava first.'}), 404
+        return jsonify({'error': 'No profile exists yet — initialize a profile first.'}), 404
     if not _strava_agents_config(profile)['enabled']:
         return jsonify({'error': 'Enable AI Agent before trying a prompt.', 'field': 'enabled'}), 422
 
     chat_service = _chat_service()
-    athlete_id = str(profile['athlete_id'])
+    prof_id = str(_profile_id(profile) or '')
+    legacy_aid = str(profile.get('strava_athlete_id') or profile.get('athlete_id') or prof_id)
     default_model = _normalize_default_model(chat_service.repository.get_default_model(
-        chat_service.repository.resolve_athlete_id(athlete_id)
+        chat_service.repository.resolve_athlete_id(legacy_aid)
     ))
     if default_model is None:
         return jsonify({'error': 'Configure a default AI model before trying a prompt.', 'field': 'default_model'}), 422
 
     activities, _, _ = repo.search_activities(
-        athlete_id=int(profile['athlete_id']),
+        profile_id=_profile_id(profile),
         filters={'keyword': activity_id, 'sort_by': 'start_date', 'sort_order': 'desc'},
         limit=10,
     )
     activity = next(
         (
             candidate for candidate in activities
-            if str(candidate.get('activity_id') or candidate.get('id') or '') == activity_id
+            if str(candidate.get('id') or candidate.get('activity_id') or '') == activity_id
         ),
         None,
     )
@@ -3681,7 +3716,7 @@ def try_strava_agent_prompt_api():
 
     from kinetiqo.chat.agent_runner import run_agent_prompt
 
-    response_text, status = run_agent_prompt(chat_service, athlete_id, activity, prompt)
+    response_text, status = run_agent_prompt(chat_service, legacy_aid, activity, prompt)
     if not response_text or status == 'failed':
         return jsonify({'error': 'AI could not generate a preview. Please try again.'}), 502
     return jsonify({'response': response_text, 'status': status})
@@ -3698,8 +3733,8 @@ def strava_agent_api(name: str):
     repo = get_db()
     profile = repo.get_profile()
     if not profile:
-        return jsonify({'error': 'No profile exists yet — sync from Strava first.'}), 404
-    athlete_id = int(profile["athlete_id"])
+        return jsonify({'error': 'No profile exists yet — initialize a profile first.'}), 404
+    _ = _profile_id(profile)
     agents_config = _strava_agents_config(profile)
     agents = agents_config['agents']
     if normalized_name not in {agent['name'] for agent in agents}:
@@ -3902,7 +3937,8 @@ def update_profile_api():
                 template_updates[field] = val
                 setattr(config, field, val)
 
-        repo.upsert_profile(existing['athlete_id'], first_name, last_name, weight,
+        prof_id = _profile_id(existing)
+        repo.upsert_profile(prof_id, first_name, last_name, weight,
                             refresh_token=existing.get('refresh_token', '') or '',
                             ftp=ftp,
                             gps_simplification=gps_simplification,
@@ -3910,7 +3946,10 @@ def update_profile_api():
                             **template_updates)
 
         response_payload = {
-            'athlete_id': existing['athlete_id'],
+            'id': prof_id,
+            'profile_id': prof_id,
+            'athlete_id': existing.get('strava_athlete_id') or existing.get('athlete_id') or prof_id,
+            'strava_athlete_id': existing.get('strava_athlete_id'),
             'first_name': first_name,
             'last_name': last_name,
             'weight': weight,
@@ -3972,7 +4011,7 @@ def get_goals_api():
         profile = get_db().get_profile()
         if not profile:
             return jsonify(_build_goals_response([]))
-        return jsonify(_build_goals_response(get_db().get_goals(profile['athlete_id'])))
+        return jsonify(_build_goals_response(get_db().get_goals(_profile_id(profile))))
     except Exception as e:
         logger.exception(f"Error fetching goals: {e}")
         return jsonify({'error': str(e)}), 500
@@ -3996,9 +4035,9 @@ def update_goals_api():
 
         profile = get_db().get_profile()
         if not profile:
-            return jsonify({'error': 'No profile exists yet — sync from Strava first.'}), 404
+            return jsonify({'error': 'No profile exists yet — initialize a profile first.'}), 404
 
-        athlete_id = profile['athlete_id']
+        prof_id = _profile_id(profile)
 
         def _parse(val):
             """Convert user input to a positive float or None (= unset)."""
@@ -4016,8 +4055,8 @@ def update_goals_api():
             if type_id not in ACTIVITY_GOALS_TYPES:
                 continue
             repo.upsert_goal(
-                athlete_id=athlete_id,
-                activity_type_id=type_id,
+                prof_id,
+                type_id,
                 weekly_distance_goal=_parse(item.get('weekly_distance_goal')),
                 monthly_distance_goal=_parse(item.get('monthly_distance_goal')),
                 yearly_distance_goal=_parse(item.get('yearly_distance_goal')),
@@ -4116,6 +4155,8 @@ def get_activities_api():
 
             data.append({
                 'id': a['id'],
+                'strava_activity_id': a.get('strava_activity_id'),
+                'garmin_activity_id': str(a['garmin_activity_id']) if a.get('garmin_activity_id') is not None else None,
                 'name': a.get('name') or '',
                 'type': a.get('type') or '',
                 'date': {
@@ -4301,6 +4342,88 @@ def sync_page():
     return redirect(url_for('fastsync'))
 
 
+def _build_sync_flow_summary(repo, profile=None) -> dict:
+    """Summarize enabled sync providers and per-direction flows for Fast/Full Sync UI."""
+    from kinetiqo.sync_settings import SyncSettings, default_sync_settings, parse_sync_settings
+
+    prof = profile if isinstance(profile, dict) else {}
+    pid = _profile_id(prof) or 1
+    strava_configured = bool(
+        getattr(config, 'strava_client_id', '')
+        and getattr(config, 'strava_client_secret', '')
+        and (getattr(config, 'strava_refresh_token', '') or prof.get('refresh_token'))
+    )
+
+    settings = default_sync_settings(strava_enabled=strava_configured)
+    if repo is not None and hasattr(repo, 'get_sync_settings'):
+        try:
+            raw = repo.get_sync_settings(pid, strava_enabled_fallback=strava_configured)
+            if isinstance(raw, SyncSettings):
+                settings = raw
+            elif isinstance(raw, dict):
+                settings = parse_sync_settings(raw, strava_enabled_fallback=strava_configured)
+        except Exception:
+            pass
+
+    garmin_acct = None
+    if repo is not None and hasattr(repo, 'get_active_provider_account'):
+        try:
+            cand = repo.get_active_provider_account(pid, 'garmin')
+            if isinstance(cand, dict):
+                garmin_acct = cand
+        except Exception:
+            pass
+
+    garmin_connected = bool(garmin_acct and garmin_acct.get('status') == 'connected')
+    garmin_enabled = bool(settings.providers.garmin.enabled)
+    garmin_unofficial = bool(settings.providers.garmin.unofficial_connect_enabled)
+    garmin_inbound = bool(
+        garmin_enabled
+        and garmin_connected
+        and settings.directions.garmin_to_kinetiqo.source_only_action == 'import'
+    )
+    garmin_outbound_fit = bool(
+        garmin_enabled
+        and garmin_connected
+        and garmin_unofficial
+        and settings.providers.garmin.upload_missing_activities
+        and settings.directions.kinetiqo_to_garmin.source_only_action == 'upload'
+    )
+    garmin_outbound_meta = bool(
+        garmin_enabled
+        and garmin_connected
+        and garmin_unofficial
+        and any(r != 'target' for r in settings.directions.kinetiqo_to_garmin.metadata.values())
+    )
+    strava_enabled = bool(settings.providers.strava.enabled)
+    strava_inbound = bool(
+        strava_enabled
+        and strava_configured
+        and settings.directions.strava_to_kinetiqo.source_only_action == 'import'
+    )
+    garmin_label = ''
+    if garmin_acct:
+        garmin_label = str(
+            garmin_acct.get('display_name')
+            or garmin_acct.get('external_account_id')
+            or garmin_acct.get('external_user_id')
+            or ''
+        )
+
+    return {
+        'garmin_enabled': garmin_enabled,
+        'garmin_connected': garmin_connected,
+        'garmin_account_label': garmin_label,
+        'garmin_inbound': garmin_inbound,
+        'garmin_outbound_fit': garmin_outbound_fit,
+        'garmin_outbound_meta': garmin_outbound_meta,
+        'garmin_outbound': bool(garmin_outbound_fit or garmin_outbound_meta),
+        'strava_configured': strava_configured,
+        'strava_enabled': strava_enabled,
+        'strava_inbound': strava_inbound,
+    }
+
+
 @app.route('/fullsync', methods=['GET'])
 @login_required
 def fullsync():
@@ -4310,10 +4433,19 @@ def fullsync():
         Response: The rendered sync UI page configured for a full sync.
     """
     weather_configured = _is_weather_configured()
+    repo = None
+    profile = {}
+    try:
+        repo = get_db()
+        profile = repo.get_profile() or {}
+    except Exception:
+        logger.debug("Could not load profile/sync flow for full sync page.")
+    sync_flow = _build_sync_flow_summary(repo, profile)
     return render_template('sync.html', title="Full Sync", sync_type="full", limits=get_dynamic_limit_days(),
                            has_strava_templates=_has_strava_description_templates(),
                            weather_enabled=False,
-                           weather_configured=weather_configured)
+                           weather_configured=weather_configured,
+                           sync_flow=sync_flow)
 
 
 @app.route('/fastsync', methods=['GET'])
@@ -4325,16 +4457,21 @@ def fastsync():
         Response: The rendered sync UI page configured for a fast/incremental sync.
     """
     weather_configured = _is_weather_configured()
+    repo = None
+    profile = {}
     try:
-        profile = get_db().get_profile() or {}
+        repo = get_db()
+        profile = repo.get_profile() or {}
         weather_enabled = bool(profile.get('enable_weather_data', False)) if weather_configured else False
     except Exception:
         logger.exception("Could not load weather preference for fast sync page.")
         weather_enabled = False
+    sync_flow = _build_sync_flow_summary(repo, profile)
     return render_template('sync.html', title="Fast Sync", sync_type="fast",
                            has_strava_templates=_has_strava_description_templates(),
                            weather_enabled=weather_enabled,
-                           weather_configured=weather_configured)
+                           weather_configured=weather_configured,
+                           sync_flow=sync_flow)
 
 
 # --- HTMX / Reactive API Endpoints ---
@@ -4454,8 +4591,9 @@ def start_sync_ui(type):
         return jsonify({'error': 'Could not schedule the sync worker.'}), 500
     sse_url = f"/api/sync/stream/{job_id}"
 
+    safe_job_id = html.escape(job_id)
     return f'''
-    <div id="sync-log-area">
+    <div id="sync-log-area" data-sync-job-id="{safe_job_id}">
         <div sse-connect="{sse_url}">
             <div id="sync-result" sse-swap="message" hx-swap="innerHTML" class="bg-gray-50 rounded-lg p-4 min-h-[200px] border border-gray-100">
                 <div class="mb-4">
@@ -4526,8 +4664,17 @@ def sync_stream(job_id):
 def stop_sync_job(job_id):
     """Request cancellation of a sync job owned by the authenticated user."""
     user_id = str(getattr(current_user, 'id', 'admin'))
-    changed = get_db().request_sync_job_cancel(job_id, user_id)
+    repo = get_db()
+    changed = repo.request_sync_job_cancel(job_id, user_id)
     if not changed:
+        existing = repo.get_sync_job(job_id) if hasattr(repo, 'get_sync_job') else None
+        if (
+            isinstance(existing, dict)
+            and str(existing.get('owner_id')) == user_id
+            and existing.get('status') in ('queued', 'running')
+            and existing.get('cancel_requested')
+        ):
+            return '', 204
         return jsonify({'error': 'Active sync job not found or not owned by this user.'}), 404
     return '', 204
 
@@ -4567,7 +4714,7 @@ def activity_detail(activity_id):
 
     # Load athlete profile
     profile = repo.get_profile()
-    athlete_id = session.get('athlete_id') or (profile.get('athlete_id') if profile else None) or activity.get('athlete_id')
+    _ = session.get('athlete_id') or _profile_id(profile) or activity.get('profile_id')
 
     # Configured agents
     agents_cfg = _strava_agents_config(profile) if profile else {'enabled': True, 'agents': []}
@@ -4683,7 +4830,7 @@ def activity_ai_analyze(activity_id):
         return jsonify({'success': False, 'error': 'Activity not found.'}), 404
 
     profile = repo.get_profile()
-    athlete_id = session.get('athlete_id') or (profile.get('athlete_id') if profile else None) or activity.get('athlete_id')
+    athlete_id = session.get('athlete_id') or _profile_id(profile) or activity.get('profile_id') or activity.get('athlete_id')
     agents_cfg = _strava_agents_config(profile) if profile else {'enabled': True, 'agents': []}
     configured_agents = {a.get('name', '').lower(): a.get('prompt', '') for a in agents_cfg.get('agents', [])}
 
@@ -4873,9 +5020,13 @@ def poster_photo_get(activity_id):
     cached = cache_dir / f"{activity_id}.png"
     if cached.exists():
         return Response(cached.read_bytes(), mimetype=PNG_MIMETYPE)
-    # Try to fetch from Strava
+    # Try to fetch from Strava if a linked strava_activity_id exists
     try:
-        photo_url = _fetch_strava_activity_photo(activity_id)
+        act = get_db().get_activity_detail(activity_id)
+        strava_id = act.get('strava_activity_id') if act else None
+        if not strava_id:
+            return '', 404
+        photo_url = _fetch_strava_activity_photo(str(strava_id))
         if photo_url:
             img_data = _download_and_convert_to_png(photo_url)
             if img_data:
@@ -4892,7 +5043,7 @@ def poster_photo_reload(activity_id):
     """Force re-download of the activity photo from Strava and cache it.
 
     Args:
-        activity_id (str): Activity identifier whose photo should be reloaded.
+        activity_id (str): Internal activity identifier whose photo should be reloaded.
 
     Returns:
         Response: PNG bytes on success or a JSON error payload on failure.
@@ -4901,7 +5052,11 @@ def poster_photo_reload(activity_id):
     cache_dir.mkdir(exist_ok=True)
     cached = cache_dir / f"{activity_id}.png"
     try:
-        photo_url = _fetch_strava_activity_photo(activity_id)
+        act = get_db().get_activity_detail(activity_id)
+        strava_id = act.get('strava_activity_id') if act else None
+        if not strava_id:
+            return jsonify({'error': 'Activity is not linked to Strava'}), 404
+        photo_url = _fetch_strava_activity_photo(str(strava_id))
         if photo_url:
             img_data = _download_and_convert_to_png(photo_url)
             if img_data:
@@ -6165,6 +6320,558 @@ async def latest_version():
     from kinetiqo.version_check import check_for_new_version
     message = await check_for_new_version()
     return jsonify({'message': message})
+
+
+# ---------------------------------------------------------------------------
+# Sync Options, Provider Connections & Match Review APIs
+# ---------------------------------------------------------------------------
+
+def _parse_epoch_or_iso(value) -> Optional[datetime]:
+    """Convert a numeric Unix timestamp or ISO-8601 string into an aware UTC datetime."""
+    if value is None or value == "":
+        return None
+    if isinstance(value, (int, float)):
+        return datetime.fromtimestamp(float(value), tz=timezone.utc)
+    text = str(value).strip()
+    try:
+        return datetime.fromtimestamp(float(text), tz=timezone.utc)
+    except ValueError:
+        pass
+    try:
+        dt = datetime.fromisoformat(text.replace("Z", "+00:00"))
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt.astimezone(timezone.utc)
+    except ValueError:
+        return None
+
+
+def _extract_garmin_token_status(garmin_acct: dict, profile_id: int) -> dict:
+    """Safely extract non-secret Garmin token expiry metadata for Sync Options."""
+    from kinetiqo.garmin.crypto import decrypt_garmin_secret, resolve_garmin_key_material
+
+    now = datetime.now(timezone.utc)
+    account_id = garmin_acct.get("id") or "primary"
+    updated_dt = garmin_acct.get("updated_at")
+    updated_iso = (
+        (updated_dt.replace(tzinfo=timezone.utc) if updated_dt.tzinfo is None else updated_dt.astimezone(timezone.utc)).isoformat()
+        if isinstance(updated_dt, datetime)
+        else (str(updated_dt) if updated_dt else None)
+    )
+    status: dict = {
+        "oauth1_present": False,
+        "oauth2_present": False,
+        "oauth2_expires_at": None,
+        "oauth2_expires_in_seconds": None,
+        "oauth2_refresh_expires_at": None,
+        "oauth2_refresh_expires_in_seconds": None,
+        "personal_api_present": False,
+        "personal_api_access_present": False,
+        "personal_api_refresh_present": False,
+        "personal_api_expires_at": None,
+        "personal_api_expires_in_seconds": None,
+        "mfa_expires_at": None,
+        "mfa_expires_in_seconds": None,
+        "updated_at": updated_iso,
+    }
+
+    def _decrypt_any(cipher_text: Optional[str]) -> dict:
+        if not cipher_text:
+            return {}
+        key_mat = resolve_garmin_key_material(config)
+        for aid in ("primary", account_id):
+            try:
+                parsed = json_module.loads(
+                    decrypt_garmin_secret(
+                        str(cipher_text),
+                        key_mat,
+                        profile_id=profile_id,
+                        account_id=aid,
+                    )
+                )
+                return parsed if isinstance(parsed, dict) else {}
+            except Exception:
+                continue
+        return {}
+
+    try:
+        tok_payload = _decrypt_any(garmin_acct.get("oauth_tokens_enc"))
+        oauth1 = tok_payload.get("oauth1_token") if isinstance(tok_payload.get("oauth1_token"), dict) else {}
+        oauth2 = tok_payload.get("oauth2_token") if isinstance(tok_payload.get("oauth2_token"), dict) else {}
+
+        status["oauth1_present"] = bool(oauth1.get("oauth_token"))
+        status["oauth2_present"] = bool(oauth2.get("access_token"))
+
+        mfa_exp = _parse_epoch_or_iso(oauth1.get("mfa_expiration_timestamp"))
+        if mfa_exp is not None:
+            status["mfa_expires_at"] = mfa_exp.isoformat()
+            status["mfa_expires_in_seconds"] = int((mfa_exp - now).total_seconds())
+
+        o2_exp = _parse_epoch_or_iso(oauth2.get("expires_at"))
+        if o2_exp is not None:
+            status["oauth2_expires_at"] = o2_exp.isoformat()
+            status["oauth2_expires_in_seconds"] = int((o2_exp - now).total_seconds())
+
+        o2_ref_exp = _parse_epoch_or_iso(oauth2.get("refresh_token_expires_at"))
+        if o2_ref_exp is not None:
+            status["oauth2_refresh_expires_at"] = o2_ref_exp.isoformat()
+            status["oauth2_refresh_expires_in_seconds"] = int((o2_ref_exp - now).total_seconds())
+
+        personal_raw = _decrypt_any(garmin_acct.get("personal_api_key_enc"))
+        personal = (
+            personal_raw.get("personal_api")
+            if isinstance(personal_raw.get("personal_api"), dict)
+            else personal_raw
+        )
+        if isinstance(personal, dict) and (personal.get("access_token") or personal.get("refresh_token")):
+            status["personal_api_present"] = True
+            status["personal_api_access_present"] = bool(personal.get("access_token"))
+            status["personal_api_refresh_present"] = bool(personal.get("refresh_token"))
+            p_exp = _parse_epoch_or_iso(personal.get("expires_at"))
+            if p_exp is not None:
+                status["personal_api_expires_at"] = p_exp.isoformat()
+                status["personal_api_expires_in_seconds"] = int((p_exp - now).total_seconds())
+    except Exception:
+        pass
+    return status
+
+
+def _sync_options_payload(repo, profile: Optional[dict]) -> dict:
+    from kinetiqo.sync_settings import STRAVA_RISK_POLICY_VERSION, parse_sync_settings
+
+    profile_id = _profile_id(profile) or 1
+    strava_configured = bool(
+        getattr(config, 'strava_client_id', '')
+        and getattr(config, 'strava_client_secret', '')
+        and (getattr(config, 'strava_refresh_token', '') or (profile or {}).get('refresh_token'))
+    )
+    raw_settings = repo.get_sync_settings(profile_id)
+    settings = parse_sync_settings(raw_settings, strava_enabled_fallback=strava_configured)
+
+    garmin_acct = repo.get_active_provider_account(profile_id, 'garmin')
+    safe_garmin = None
+    if isinstance(garmin_acct, dict):
+        region = str(garmin_acct.get('personal_api_region') or 'com').strip().lower()
+        domain = str(garmin_acct.get('domain') or ('garmin.cn' if region == 'cn' else 'garmin.com'))
+        has_personal = bool(garmin_acct.get('personal_api_key_enc'))
+        has_connect = bool(garmin_acct.get('oauth_tokens_enc') or garmin_acct.get('password_enc'))
+        auth_mode = garmin_acct.get('auth_mode') or (
+            'official_personal_api' if has_personal and not has_connect else 'unofficial_connect'
+        )
+        token_status = _extract_garmin_token_status(garmin_acct, profile_id)
+        safe_garmin = {
+            'id': garmin_acct.get('id'),
+            'auth_mode': auth_mode,
+            'external_user_id': garmin_acct.get('external_account_id') or garmin_acct.get('external_user_id'),
+            'display_name': garmin_acct.get('display_name'),
+            'domain': domain,
+            'status': garmin_acct.get('status'),
+            'has_personal_api': has_personal,
+            'has_unofficial_connect': has_connect,
+            'has_password': bool(garmin_acct.get('password_enc')),
+            'has_personal_access_token': bool(token_status.get('personal_api_access_present')),
+            'has_personal_refresh_token': bool(token_status.get('personal_api_refresh_present')),
+            'token_status': token_status,
+        }
+
+    return {
+        'settings': settings.model_dump(mode='json'),
+        'garmin_account': safe_garmin,
+        'strava_configured': strava_configured,
+        'strava_acknowledged': bool(
+            profile and profile.get('strava_sync_acknowledged_version') == STRAVA_RISK_POLICY_VERSION
+        ),
+        'strava_policy_version': STRAVA_RISK_POLICY_VERSION,
+    }
+
+
+@app.route('/sync-options', methods=['GET'])
+@login_required
+def sync_options_page():
+    """Render the dedicated Sync Options configuration & provider control center."""
+    return render_template('sync_options.html', title='Sync Options')
+
+
+@app.route('/api/sync-options', methods=['GET', 'PUT'])
+@login_required
+def sync_options_api():
+    """Read or update validated synchronization settings."""
+    from kinetiqo.profile_sync import ensure_default_profile
+    from kinetiqo.sync_settings import (
+        STRAVA_RISK_POLICY_VERSION,
+        SyncSettings,
+        serialize_sync_settings,
+    )
+
+    repo = get_db()
+    profile = repo.get_profile() or ensure_default_profile(config, repo)
+    profile_id = _profile_id(profile) or 1
+
+    if request.method == 'GET':
+        return jsonify(_sync_options_payload(repo, profile))
+
+    data = request.get_json(silent=True) or {}
+    raw_settings = data.get('settings') if isinstance(data.get('settings'), dict) else data
+    try:
+        validated = SyncSettings.model_validate(raw_settings)
+    except Exception as exc:
+        return jsonify({'error': f'Invalid sync settings: {exc}', 'field': 'settings'}), 422
+
+    if validated.providers.strava.enabled:
+        already_ack = bool(
+            profile and profile.get('strava_sync_acknowledged_version') == STRAVA_RISK_POLICY_VERSION
+        )
+        ack_requested = bool(data.get('acknowledge_strava_terms'))
+        if not already_ack and not ack_requested:
+            return jsonify({
+                'error': 'Acknowledge the Strava API policy-risk notice before enabling Strava sync.',
+                'field': 'strava_acknowledged',
+            }), 422
+        if ack_requested and not already_ack:
+            repo.record_strava_sync_acknowledgement(profile_id, STRAVA_RISK_POLICY_VERSION)
+
+    repo.save_sync_settings(profile_id, serialize_sync_settings(validated))
+    updated_profile = repo.get_profile() or profile
+    return jsonify(_sync_options_payload(repo, updated_profile))
+
+
+@app.route('/api/sync-options/reset', methods=['POST'])
+@login_required
+def reset_sync_options_api():
+    """Reset synchronization settings back to safe defaults."""
+    from kinetiqo.profile_sync import ensure_default_profile
+    from kinetiqo.sync_settings import default_sync_settings, serialize_sync_settings
+
+    repo = get_db()
+    profile = repo.get_profile() or ensure_default_profile(config, repo)
+    profile_id = _profile_id(profile) or 1
+    strava_configured = bool(getattr(config, 'strava_client_id', '') and getattr(config, 'strava_refresh_token', ''))
+    defaults = default_sync_settings(strava_enabled=strava_configured)
+    repo.save_sync_settings(profile_id, serialize_sync_settings(defaults))
+    return jsonify(_sync_options_payload(repo, profile))
+
+
+@app.route('/api/providers/garmin/connect/login', methods=['POST'])
+@login_required
+def garmin_connect_login_api():
+    """Authenticate Garmin Connect credentials and store AES-256-GCM encrypted session tokens."""
+    from kinetiqo.garmin.crypto import encrypt_garmin_secret, redact_secrets, resolve_garmin_key_material
+    from kinetiqo.garmin.unofficial_connect import GarminUnofficialClient
+    from kinetiqo.profile_sync import ensure_default_profile
+
+    data = request.get_json(silent=True) or {}
+    email = str(data.get('email') or '').strip()
+    password = str(data.get('password') or '')
+    use_stored_pw = bool(data.get('use_stored_password'))
+    domain = 'garmin.cn' if str(data.get('domain') or '').strip().lower() == 'garmin.cn' else 'garmin.com'
+    confirm_switch = bool(data.get('confirm_account_switch'))
+
+    repo = get_db()
+    profile = repo.get_profile() or ensure_default_profile(config, repo)
+    profile_id = _profile_id(profile) or 1
+
+    if not password and use_stored_pw:
+        from kinetiqo.garmin.crypto import decrypt_garmin_secret
+
+        existing_acct = repo.get_active_provider_account(profile_id, 'garmin')
+        if isinstance(existing_acct, dict) and existing_acct.get('password_enc'):
+            key_mat = resolve_garmin_key_material(config)
+            for aid in ('primary', existing_acct.get('id') or 'primary'):
+                try:
+                    password = decrypt_garmin_secret(
+                        str(existing_acct['password_enc']),
+                        key_mat,
+                        profile_id=profile_id,
+                        account_id=aid,
+                    )
+                    break
+                except Exception:
+                    continue
+
+    if not email or not password:
+        return jsonify({'error': 'Garmin email and password are required.', 'field': 'email'}), 422
+
+    try:
+        client = GarminUnofficialClient(domain=domain)
+        auth_res = client.login(email, password)
+        if auth_res.requires_mfa:
+            mfa_state = dict(auth_res.mfa_state or {})
+            try:
+                key_mat = resolve_garmin_key_material(config)
+                mfa_state['username_enc'] = encrypt_garmin_secret(
+                    email,
+                    key_mat,
+                    profile_id=profile_id,
+                    account_id='primary',
+                )
+                mfa_state['password_enc'] = encrypt_garmin_secret(
+                    password,
+                    key_mat,
+                    profile_id=profile_id,
+                    account_id='primary',
+                )
+            except Exception:
+                pass
+            return jsonify({'requires_mfa': True, 'mfa_state': mfa_state}), 202
+
+        existing = repo.get_active_provider_account(profile_id, 'garmin')
+        existing_ext_id = (
+            existing.get('external_account_id') or existing.get('external_user_id')
+            if isinstance(existing, dict)
+            else None
+        )
+        if existing_ext_id and auth_res.user_id and str(existing_ext_id) != str(auth_res.user_id):
+            if not confirm_switch:
+                return jsonify({
+                    'requires_confirmation': True,
+                    'error': 'Connecting a different Garmin account archives prior credentials.',
+                }), 409
+            if existing.get('id') is not None:
+                repo.archive_provider_account(profile_id, int(existing['id']))
+
+        key_mat = resolve_garmin_key_material(config)
+        user_enc = encrypt_garmin_secret(email, key_mat, profile_id=profile_id, account_id='primary')
+        pw_enc = encrypt_garmin_secret(password, key_mat, profile_id=profile_id, account_id='primary')
+        tok_enc = encrypt_garmin_secret(
+            json_module.dumps(auth_res.tokens),
+            key_mat,
+            profile_id=profile_id,
+            account_id='primary',
+        )
+        repo.upsert_provider_account(
+            profile_id=profile_id,
+            provider='garmin',
+            external_account_id=auth_res.user_id,
+            display_name=auth_res.display_name or None,
+            personal_api_region='cn' if domain == 'garmin.cn' else 'com',
+            status='connected',
+            username_enc=user_enc,
+            password_enc=pw_enc,
+            oauth_tokens_enc=tok_enc,
+        )
+        return jsonify({'connected': True, 'user_id': auth_res.user_id, 'display_name': auth_res.display_name})
+    except Exception as exc:
+        return jsonify({'error': redact_secrets(str(exc), (password,))}), 401
+
+
+@app.route('/api/providers/garmin/connect/mfa', methods=['POST'])
+@login_required
+def garmin_connect_mfa_api():
+    """Verify Garmin Connect MFA code and persist encrypted tokens."""
+    from kinetiqo.garmin.crypto import encrypt_garmin_secret, redact_secrets, resolve_garmin_key_material
+    from kinetiqo.garmin.unofficial_connect import GarminUnofficialClient
+    from kinetiqo.profile_sync import ensure_default_profile
+
+    data = request.get_json(silent=True) or {}
+    mfa_code = str(data.get('mfa_code') or '').strip()
+    mfa_state = data.get('mfa_state') or {}
+    if not mfa_code:
+        return jsonify({'error': 'MFA verification code is required.', 'field': 'mfa_code'}), 422
+
+    domain = 'garmin.cn' if str(mfa_state.get('domain') or '').strip().lower() == 'garmin.cn' else 'garmin.com'
+    repo = get_db()
+    profile = repo.get_profile() or ensure_default_profile(config, repo)
+    profile_id = _profile_id(profile) or 1
+
+    try:
+        client = GarminUnofficialClient(domain=domain)
+        auth_res = client.submit_mfa(mfa_code, mfa_state)
+        key_mat = resolve_garmin_key_material(config)
+        tok_enc = encrypt_garmin_secret(
+            json_module.dumps(auth_res.tokens),
+            key_mat,
+            profile_id=profile_id,
+            account_id='primary',
+        )
+        username_enc = mfa_state.get('username_enc') if isinstance(mfa_state, dict) else None
+        password_enc = (
+            (mfa_state.get('password_enc') or mfa_state.get('credentials_enc'))
+            if isinstance(mfa_state, dict)
+            else None
+        )
+        repo.upsert_provider_account(
+            profile_id=profile_id,
+            provider='garmin',
+            external_account_id=auth_res.user_id,
+            display_name=auth_res.display_name or None,
+            personal_api_region='cn' if domain == 'garmin.cn' else 'com',
+            status='connected',
+            username_enc=username_enc,
+            password_enc=password_enc,
+            oauth_tokens_enc=tok_enc,
+        )
+        logger.info("Garmin Connect MFA connected for profile=%s domain=%s user=%r.", profile_id, domain, auth_res.user_id)
+        return jsonify({'connected': True, 'user_id': auth_res.user_id, 'display_name': auth_res.display_name})
+    except Exception as exc:
+        safe_err = redact_secrets(str(exc), (mfa_code,))
+        logger.warning("Garmin Connect MFA failed for profile=%s domain=%s: %s", profile_id, domain, safe_err)
+        return jsonify({'error': safe_err}), 401
+
+
+@app.route('/api/providers/garmin/personal-api', methods=['POST', 'DELETE'])
+@login_required
+def garmin_personal_api_save():
+    """Save or clear encrypted Garmin Official Personal API OAuth2 credentials."""
+    from kinetiqo.garmin.crypto import decrypt_garmin_secret, encrypt_garmin_secret, resolve_garmin_key_material
+    from kinetiqo.profile_sync import ensure_default_profile
+
+    repo = get_db()
+    profile = repo.get_profile() or ensure_default_profile(config, repo)
+    profile_id = _profile_id(profile) or 1
+
+    data = request.get_json(silent=True) or {}
+    if request.method == 'DELETE' or bool(data.get('clear')):
+        repo.disconnect_provider_account(profile_id, 'garmin', mode='personal_api')
+        return jsonify({'connected': False, 'cleared': True})
+
+    access_token = str(data.get('access_token') or '').strip()
+    refresh_token = str(data.get('refresh_token') or '').strip()
+    keep_access = bool(data.get('keep_existing_access'))
+    keep_refresh = bool(data.get('keep_existing_refresh'))
+    domain = 'garmin.cn' if str(data.get('domain') or '').strip().lower() == 'garmin.cn' else 'garmin.com'
+
+    key_mat = resolve_garmin_key_material(config)
+
+    if keep_access or keep_refresh:
+        existing_acct = repo.get_active_provider_account(profile_id, 'garmin')
+        if isinstance(existing_acct, dict) and existing_acct.get('personal_api_key_enc'):
+            for aid in ('primary', existing_acct.get('id') or 'primary'):
+                try:
+                    raw = json_module.loads(
+                        decrypt_garmin_secret(
+                            str(existing_acct['personal_api_key_enc']),
+                            key_mat,
+                            profile_id=profile_id,
+                            account_id=aid,
+                        )
+                    )
+                    stored_p = raw.get('personal_api') if isinstance(raw.get('personal_api'), dict) else raw
+                    if isinstance(stored_p, dict):
+                        if keep_access and not access_token:
+                            access_token = str(stored_p.get('access_token') or '')
+                        if keep_refresh and not refresh_token:
+                            refresh_token = str(stored_p.get('refresh_token') or '')
+                    break
+                except Exception:
+                    continue
+
+    if not access_token:
+        return jsonify({'error': 'Personal API access token is required.', 'field': 'access_token'}), 422
+
+    tok_enc = encrypt_garmin_secret(
+        json_module.dumps({'personal_api': {'access_token': access_token, 'refresh_token': refresh_token}}),
+        key_mat,
+        profile_id=profile_id,
+        account_id='primary',
+    )
+    repo.upsert_provider_account(
+        profile_id=profile_id,
+        provider='garmin',
+        personal_api_region='cn' if domain == 'garmin.cn' else 'com',
+        status='connected',
+        personal_api_key_enc=tok_enc,
+    )
+    return jsonify({'connected': True})
+
+
+@app.route('/api/providers/garmin/test', methods=['POST'])
+@login_required
+def garmin_test_connection_api():
+    """Verify live Garmin connectivity for the active profile."""
+    from kinetiqo.multi_sync import build_garmin_adapter_from_account
+    from kinetiqo.profile_sync import ensure_default_profile
+    from kinetiqo.sync_settings import parse_sync_settings
+
+    repo = get_db()
+    profile = repo.get_profile() or ensure_default_profile(config, repo)
+    profile_id = _profile_id(profile) or 1
+    acct = repo.get_active_provider_account(profile_id, 'garmin')
+    if not acct:
+        return jsonify({'connected': False, 'error': 'No Garmin account connected.'}), 404
+    settings = parse_sync_settings(repo.get_sync_settings(profile_id))
+    adapter = build_garmin_adapter_from_account(config, repo, acct, settings, profile_id=profile_id)
+    if adapter is None:
+        return jsonify({'connected': False, 'error': 'Garmin credentials are not usable.'}), 400
+    try:
+        info = adapter.verify_connection()
+        return jsonify(info)
+    except Exception as exc:
+        return jsonify({'connected': False, 'error': str(exc)}), 502
+
+
+@app.route('/api/providers/garmin/disconnect', methods=['POST'])
+@login_required
+def garmin_disconnect_api():
+    """Disconnect Garmin credentials, clear GARMINTOKENS workspace, and preserve local history."""
+    from kinetiqo.garmin.mcp_bridge import wipe_garmintokens_dir
+    from kinetiqo.profile_sync import ensure_default_profile
+
+    repo = get_db()
+    profile = repo.get_profile() or ensure_default_profile(config, repo)
+    profile_id = _profile_id(profile) or 1
+    repo.disconnect_provider_account(profile_id, 'garmin')
+    wipe_garmintokens_dir()
+    return jsonify({'disconnected': True})
+
+
+@app.route('/api/sync/match-review', methods=['GET'])
+@login_required
+def sync_match_review_list_api():
+    """List pending ambiguous cross-provider activity matches."""
+    repo = get_db()
+    profile = repo.get_profile()
+    pid = _profile_id(profile) or 1
+    items = repo.list_match_review_queue(pid, status='pending')
+    return jsonify({'items': items})
+
+
+@app.route('/api/sync/match-review/<int:item_id>/resolve', methods=['POST'])
+@login_required
+def sync_match_review_resolve_api(item_id: int):
+    """Resolve an ambiguous match review item (confirm_link or reject/keep separate)."""
+    data = request.get_json(silent=True) or {}
+    action = str(data.get('action') or 'reject').strip().lower()
+    if action not in ('confirm_link', 'reject'):
+        return jsonify({'error': 'Action must be confirm_link or reject.'}), 422
+
+    repo = get_db()
+    profile = repo.get_profile()
+    pid = _profile_id(profile) or 1
+    status_val = 'confirmed' if action == 'confirm_link' else 'rejected'
+    repo.resolve_match_review_item(item_id, pid, status_val, data.get('matched_activity_id'))
+    return jsonify({'resolved': True, 'status': status_val})
+
+
+@app.route('/api/sync/failed-uploads', methods=['GET'])
+@login_required
+def sync_failed_uploads_list_api():
+    """List local activities whose Kinetiqo -> Garmin upload failed."""
+    repo = get_db()
+    profile = repo.get_profile()
+    pid = _profile_id(profile) or 1
+    return jsonify({'items': repo.list_failed_garmin_uploads(pid)})
+
+
+@app.route('/api/sync/failed-uploads/<int:activity_id>/retry', methods=['POST'])
+@login_required
+def sync_failed_upload_retry_api(activity_id: int):
+    """Clear failed retry counter so the next outbound sync re-attempts upload."""
+    repo = get_db()
+    profile = repo.get_profile()
+    pid = _profile_id(profile) or 1
+    acct = repo.get_active_provider_account(pid, 'garmin')
+    acc_id = int(acct['id']) if isinstance(acct, dict) and acct.get('id') is not None else 0
+    repo.upsert_provider_activity_association(
+        profile_id=pid,
+        provider_account_id=acc_id,
+        provider='garmin',
+        external_activity_id=f'pending:{activity_id}',
+        activity_id=activity_id,
+        sync_status='pending',
+        retry_count=0,
+        last_error=None,
+    )
+    return jsonify({'queued': True, 'activity_id': activity_id})
 
 
 # Context processor to inject version into all templates

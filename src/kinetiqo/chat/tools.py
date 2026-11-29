@@ -145,53 +145,104 @@ def to_openai_schema(prop: Any) -> dict[str, Any]:
     return out
 
 
-_TOOL_DECLARATIONS_CACHE: dict[str, list[dict[str, Any]]] = {}
+_TOOL_DECLARATIONS_CACHE: dict[tuple[str, str, bool], list[dict[str, Any]]] = {}
+
+
+def resolve_ai_data_source(repo: Any) -> tuple[str, bool, int]:
+    """Resolve active global AI data source (``garmin_mcp`` vs ``kinetiqo_mcp``).
+
+    Returns ``(ai_data_source, garmin_mcp_unlock_all_tools, profile_id)``.
+    When *repo* is None or unconfigured (e.g. unit-test mocks without sync settings),
+    defaults cleanly to ``kinetiqo_mcp`` without invoking Garmin MCP.
+    """
+    if repo is None:
+        return ("kinetiqo_mcp", False, 1)
+    profile_id = 1
+    if hasattr(repo, "get_profile"):
+        try:
+            prof = repo.get_profile()
+            if isinstance(prof, dict) and isinstance(prof.get("id"), int):
+                profile_id = int(prof["id"])
+        except Exception:
+            pass
+    if hasattr(repo, "get_sync_settings"):
+        try:
+            raw = repo.get_sync_settings(profile_id)
+            if isinstance(raw, (str, dict)) and raw:
+                from kinetiqo.sync_settings import parse_sync_settings
+
+                parsed = parse_sync_settings(raw)
+                return (parsed.ai_data_source, parsed.garmin_mcp_unlock_all_tools, profile_id)
+        except Exception:
+            pass
+    return ("kinetiqo_mcp", False, profile_id)
+
+
+def _format_tool_declaration(norm_provider: str, name: str, description: str, raw_schema: dict[str, Any]) -> dict[str, Any]:
+    if norm_provider in ("openai", "mistral", "openrouter", "ollama", "vercel", "kilo", "payperq", "ppq", "poe", "magnetapi", "magnet"):
+        return {
+            "type": "function",
+            "function": {
+                "name": name,
+                "description": description,
+                "parameters": to_openai_schema(raw_schema),
+            },
+        }
+    if norm_provider in ("anthropic", "claude"):
+        return {
+            "name": name,
+            "description": description,
+            "input_schema": to_openai_schema(raw_schema),
+        }
+    return {
+        "name": name,
+        "description": description,
+        "parameters": to_gemini_schema(raw_schema),
+    }
 
 
 def get_chat_tools(provider: str = "gemini", config: Any = None, repo_factory: Callable[[], Any] | None = None, force_refresh: bool = False) -> list[dict[str, Any]]:
-    """Discover read-only MCP tools in-process and format declarations for the target provider (Gemini, OpenAI, Mistral)."""
+    """Discover read-only MCP tools from the exclusively selected AI data source."""
     norm_provider = provider.lower()
-    if norm_provider in _TOOL_DECLARATIONS_CACHE and not force_refresh:
-        return _TOOL_DECLARATIONS_CACHE[norm_provider]
-
     sample_repo = repo_factory() if repo_factory else None
+    source_mode, unlock_all, profile_id = resolve_ai_data_source(sample_repo)
+    cache_key = (norm_provider, source_mode, unlock_all)
+    if cache_key in _TOOL_DECLARATIONS_CACHE and not force_refresh:
+        return _TOOL_DECLARATIONS_CACHE[cache_key]
+
     cfg = config or _FallbackConfig(sample_repo)
-    server = create_mcp_server(cfg, repo_factory=repo_factory)
-    all_tools = _run_coroutine(server.list_tools())
-
     declarations: list[dict[str, Any]] = []
-    for tool in all_tools:
-        name = tool.name
-        if name in MUTATING_TOOL_NAMES or name.startswith(("kinetiqo_update_", "kinetiqo_trigger_")):
-            continue
-        description = getattr(tool, "description", "") or ""
-        raw_schema = getattr(tool, "inputSchema", {})
 
-        if norm_provider in ("openai", "mistral", "openrouter", "ollama", "vercel", "kilo", "payperq", "ppq", "poe", "magnetapi", "magnet"):
-            declarations.append({
-                "type": "function",
-                "function": {
-                    "name": name,
-                    "description": description,
-                    "parameters": to_openai_schema(raw_schema),
-                },
-            })
-        elif norm_provider in ("anthropic", "claude"):
-            declarations.append({
-                "name": name,
-                "description": description,
-                "input_schema": to_openai_schema(raw_schema),
-            })
-        else:
-            # Default / Gemini format
-            declarations.append({
-                "name": name,
-                "description": description,
-                "parameters": to_gemini_schema(raw_schema),
-            })
+    if source_mode == "garmin_mcp":
+        from kinetiqo.chat.garmin_mcp_client import list_garmin_mcp_tools
 
-    _TOOL_DECLARATIONS_CACHE[norm_provider] = declarations
-    logger.info("Discovered and cached %d read-only MCP tools for provider=%s", len(declarations), norm_provider)
+        for g_tool in list_garmin_mcp_tools(cfg, sample_repo, profile_id=profile_id, unlock_all=unlock_all):
+            declarations.append(
+                _format_tool_declaration(
+                    norm_provider,
+                    str(g_tool.get("name") or ""),
+                    str(g_tool.get("description") or ""),
+                    g_tool.get("inputSchema") or {},
+                )
+            )
+    else:
+        server = create_mcp_server(cfg, repo_factory=repo_factory)
+        all_tools = _run_coroutine(server.list_tools())
+        for tool in all_tools:
+            name = tool.name
+            if name in MUTATING_TOOL_NAMES or name.startswith(("kinetiqo_update_", "kinetiqo_trigger_")):
+                continue
+            description = getattr(tool, "description", "") or ""
+            raw_schema = getattr(tool, "inputSchema", {})
+            declarations.append(_format_tool_declaration(norm_provider, name, description, raw_schema))
+
+    _TOOL_DECLARATIONS_CACHE[cache_key] = declarations
+    logger.info(
+        "Discovered and cached %d read-only MCP tools for provider=%s source=%s",
+        len(declarations),
+        norm_provider,
+        source_mode,
+    )
     return declarations
 
 
@@ -271,15 +322,31 @@ def execute_chat_tool(
     arguments: dict[str, Any],
     config: Any = None,
 ) -> tuple[dict[str, Any], int]:
-    """Execute a single MCP tool in-process and return bounded result and elapsed ms."""
+    """Execute a single MCP tool against the exclusively configured AI data source."""
     if tool_name in MUTATING_TOOL_NAMES or tool_name.startswith(("kinetiqo_update_", "kinetiqo_trigger_")):
         logger.warning("Attempted invocation of forbidden mutating tool in chat: %s", tool_name)
         return {"error": f"Tool '{tool_name}' is not permitted in read-only chat mode.", "status": "forbidden"}, 0
 
     cfg = config or _FallbackConfig(repo)
-    server = create_mcp_server(cfg, repo_factory=lambda: repo)
+    source_mode, unlock_all, profile_id = resolve_ai_data_source(repo)
     start_time = time.perf_counter()
     norm_arguments = normalize_tool_call_arguments(arguments)
+
+    if source_mode == "garmin_mcp":
+        from kinetiqo.chat.garmin_mcp_client import execute_garmin_mcp_tool
+
+        result_dict = execute_garmin_mcp_tool(
+            cfg,
+            repo,
+            tool_name,
+            norm_arguments,
+            profile_id=profile_id,
+            unlock_all=unlock_all,
+        )
+        elapsed_ms = int((time.perf_counter() - start_time) * 1000)
+        return result_dict, elapsed_ms
+
+    server = create_mcp_server(cfg, repo_factory=lambda: repo)
 
     try:
         raw_result = _run_coroutine(server.call_tool(tool_name, norm_arguments))
