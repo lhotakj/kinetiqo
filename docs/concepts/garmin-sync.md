@@ -84,7 +84,7 @@ Garmin access is split into two separately configured connection mechanisms.
 | Official Garmin Connect Personal API | Primary activity read path | Pull activity list, activity detail and activity FIT where exposed by the Personal API | Official, personal-use-oriented, pull-only |
 | Unofficial Garmin Connect integration | Fallback read path and activity write path | Fallback activity detail/FIT retrieval, FIT upload, and supported metadata updates | Private/reverse-engineered endpoints; not an official stable API contract |
 
-The official Garmin Personal API documentation currently exposes GET operations for activities and FIT download. Garmin describes Personal API delivery as pull-only using a self-generated Personal API Key (from Garmin Connect Web) exchanged for a short-lived Bearer token (`POST https://personal.connectapi.garmin.com/personalapitoken-service/personal-api/personal-api-key/token`, or `.cn` for China regional accounts). It is not the Kinetiqo upload mechanism. See [Garmin Personal API Swagger documentation](https://developer.garmin.com/gc-developer-program/personal/swagger-docs/) and [Garmin Connect Developer Program overview](https://developer.garmin.com/gc-developer-program/overview/).
+The official Garmin Personal API documentation currently exposes GET operations for activities and FIT download. Garmin describes Personal API delivery as pull-only using a self-generated Personal API Key (from Garmin Connect Web, configurable 30-day to 1-year expiry) exchanged for a short-lived Bearer token (`POST https://personal.connectapi.garmin.com/personalapitoken-service/personal-api/personal-api-key/token`, or `.cn` for China regional accounts). Surface key expiry/401 errors prominently in Sync Options diagnostics so the user knows to regenerate the key. **Licensing boundary:** Personal API Keys are strictly for single-user personal use; a future multi-tenant SaaS tier (§2.2) must switch to Garmin's Business/Enterprise OAuth2 API. It is not the Kinetiqo upload mechanism. See [Garmin Personal API Swagger documentation](https://developer.garmin.com/gc-developer-program/personal/swagger-docs/) and [Garmin Connect Developer Program overview](https://developer.garmin.com/gc-developer-program/overview/).
 
 ### 3.1.1 Read precedence and fallback
 
@@ -105,7 +105,7 @@ The user selected credential-based authentication for the unofficial Garmin Conn
 - MFA one-time codes are transient and must never be persisted.
 - Passwords, tokens, API keys and MFA codes must never appear in logs, error messages, analytics events or API responses.
 - Encryption keys must be supplied outside the database (reusing Kinetiqo's `SECRET_KEY` via HKDF + AES-256-GCM as in `kinetiqo.chat.encryption`, with a dedicated HKDF info context, or an explicit `KINETIQO_ENCRYPTION_KEY` override); never store the master encryption key alongside encrypted credentials.
-- **Automatic `garmin_mcp` token bridge:** Whenever unofficial Garmin Connect authentication or token refresh succeeds in Kinetiqo, automatically materialize the decrypted `garth` OAuth token directory to `GARMINTOKENS` (default `/data/garmin_mcp_tokens` in Docker, `.cache/garmin_mcp_tokens` locally) so the sideloaded `taxuspt/garmin_mcp` server requires no separate `garmin-mcp-auth` login. Remove the materialized token files on disconnect.
+- **DB-authoritative encrypted tokens & ephemeral `garmin_mcp` bridge:** Keep the **database** as the single OS-independent source of truth for Garmin OAuth tokens (`garth.dumps()`/`loads()` encrypted via AES-256-GCM on `provider_accounts`, using `BLOB SUB_TYPE TEXT` on Firebird—never persisting tokens in `~/.garminconnect`). Kinetiqo's own sync client loads and saves sessions directly from the DB. For the third-party `taxuspt/garmin_mcp` process, materialize decrypted `garth` token files into an **ephemeral runtime directory** (`/tmp/kinetiqo-garmin-tokens` in Docker, `.cache/garmin_mcp_tokens` locally, `0700`/`0600` best-effort) on startup and auth/refresh; guard token sync with a lightweight lock so if `garmin_mcp` refreshes `oauth2_token.json` on disk (newer mtime), Kinetiqo re-encrypts it back into the DB rather than clobbering it. Wipe the runtime directory on disconnect.
 - The user can disconnect Garmin and remove stored credentials.
 
 The user selected automatic activation of both Garmin connection paths after Garmin is configured. The UI nevertheless presents them separately, with their own status, credentials and diagnostics. One unified unofficial-integration switch controls both unofficial fallback reads and unofficial writes; it is not split into independent read and write switches.
@@ -176,7 +176,8 @@ Current `profile.athlete_id` is Strava-oriented. Replace it with:
 - `profile.id`: new internal auto-incrementing primary key.
 - `profile.strava_athlete_id`: nullable external Strava account ID.
 - `profile.garmin_user_id` (or verified Garmin account identifier): nullable external Garmin account ID.
-- Profile-owned provider credentials, encrypted token/credential material, connection state and synchronization settings.
+- `profile.sync_settings_json`: stored as `TEXT` (PostgreSQL/MySQL) / `BLOB SUB_TYPE TEXT` (Firebird) to stay well below Firebird's 64 KB row-size limit alongside existing `update_strava_*` columns.
+- Profile-owned provider credentials, encrypted token/credential material (stored in `provider_accounts` using `BLOB SUB_TYPE TEXT` on Firebird rather than adding large `VARCHAR` columns to `profile`), connection state and synchronization settings.
 
 All profile-related tables and code must use the internal profile key where they refer to Kinetiqo ownership. External account identifiers remain provider identifiers, never primary keys for Kinetiqo-owned records.
 
@@ -488,7 +489,7 @@ After Garmin is connected and synchronization is enabled, migration runs automat
 6. Upload eligible Kinetiqo activities missing from Garmin. By default, do not wait for all ambiguous matches to be reviewed. The user can enable **Wait for ambiguous matches before Garmin uploads** to pause that upload phase.
 7. Continue with independent scheduled incremental synchronization.
 
-Retrieve all available history by default; no default date cutoff. Respect provider pagination, API limits and access constraints.
+Retrieve all available history exposed by the configured provider APIs by default; no Kinetiqo-imposed date cutoff. Use chunked date-range queries and unofficial Connect fallback where Personal API caps lookback (typically ~5 years), respecting provider pagination, API limits, and access constraints. Accounts with older archives blocked by Garmin API caps can retain historical data already in Kinetiqo/Strava or use a future manual Garmin GDPR ZIP import.
 
 ---
 
@@ -688,26 +689,34 @@ The Sync Options and AI settings UI must explicitly explain both trade-offs:
 - **Strava provenance notice:** Because Kinetiqo does not retain field-level provenance, `kinetiqo_mcp` exposes the combined warehouse and may surface Strava-derived normalized values.
 - **No automatic fallback:** Both AI Chat and AI Coach use the single selected source. If `garmin_mcp` is selected and unavailable/unauthenticated (or `kinetiqo_mcp` lacks a Garmin-only metric), report the limitation explicitly rather than silently switching sources or inferring a source from activity origin.
 
-### 10.2 `taxuspt/garmin_mcp` Runtime, Token Bridge, and Debug Execution
+### 10.2 `taxuspt/garmin_mcp` Packaging, Token Bridge, Runtime Limits, and Debug Execution
 
-1. **Automated `GARMINTOKENS` credential bridge (no manual `garmin-mcp-auth`):**
-   - `taxuspt/garmin_mcp` reads `python-garminconnect` / `garth` OAuth token files from `GARMINTOKENS` (defaulting to `/data/garmin_mcp_tokens` in Docker or `.cache/garmin_mcp_tokens` locally).
-   - Whenever the user connects or refreshes unofficial Garmin Connect in Kinetiqo's UI (including interactive MFA), Kinetiqo persists the encrypted session/OAuth tokens in the database **and** automatically materializes the `garth` token files to `GARMINTOKENS` (chmod `0700`/`0600` best-effort). Disconnecting Garmin wipes `GARMINTOKENS` alongside DB credentials.
-   - Because authentication happens once in Kinetiqo's UI, operators never need to exec into the container to run `garmin-mcp-auth`.
+1. **Isolated packaging (no `--only-binary=:all:` / `requirements.txt` conflicts):**
+   - `Dockerfile.web` and `Dockerfile.mcp` enforce `pip install --only-binary=:all:` without `git` for Kinetiqo's main Python 3.14 environment, while `taxuspt/garmin_mcp` is installed from GitHub with its own `mcp` / `garminconnect` / `fitparse` pins.
+   - **Docker:** Install `taxuspt/garmin_mcp` (pinned to an explicit commit SHA) in a separate builder stage into an isolated virtualenv **`/opt/garmin-mcp`** and copy `/opt/garmin-mcp` into the runtime image, leaving Kinetiqo's `/usr/local` environment untouched.
+   - **Local non-Docker development (Windows / Linux / macOS):** Following the same pattern as `development/download-vendor-libraries.py` (`development/bin/tailwindcss`), provide **`development/download-garmin-mcp.py`** to create a gitignored isolated virtualenv at **`development/garmin-mcp/`** (`Scripts/garmin-mcp.exe` on Windows, `bin/garmin-mcp` on Linux/macOS) pinned to the exact same commit SHA. Kinetiqo resolves `GARMIN_MCP_CMD` automatically (`GARMIN_MCP_CMD` env override → `development/garmin-mcp/...` → `/opt/garmin-mcp/bin/garmin-mcp`).
 
-2. **Docker / Production sideloading (`build/entrypoint.sh` & `Dockerfile.web`):**
-   - Install `taxuspt/garmin_mcp` in the container image alongside Kinetiqo.
-   - In `build/entrypoint.sh`, after `migrate` and before `gunicorn`, start `garmin-mcp` as a sideloaded local HTTP daemon bound to loopback only:
+2. **DB-authoritative `GARMINTOKENS` credential bridge (no manual `garmin-mcp-auth`):**
+   - Persist encrypted Garmin `garth` OAuth tokens in the database (`provider_accounts`) as the single OS-independent source of truth.
+   - At runtime, materialize decrypted `garth` token files into an **ephemeral runtime directory** (`/tmp/kinetiqo-garmin-tokens` in Docker, `.cache/garmin_mcp_tokens` locally, `0700`/`0600` best-effort) and point `GARMINTOKENS` there (or pass base64 `GARMINTOKENS` directly if verified supported in Phase 0). Sync refreshed `oauth2_token.json` updates back to the encrypted DB under a lock, and wipe the runtime directory on disconnect.
+
+3. **Docker / Production sideloading (`build/entrypoint.sh` & `Dockerfile.web`):**
+   - In `build/entrypoint.sh`, after `migrate` and before `gunicorn`, start `/opt/garmin-mcp/bin/garmin-mcp` as a sideloaded local HTTP daemon bound to loopback only:
      - `GARMIN_MCP_TRANSPORT=streamable-http`
      - `GARMIN_MCP_HOST=127.0.0.1`
      - `GARMIN_MCP_PORT=8001` (configurable via `GARMIN_MCP_PORT`)
      - `GARMIN_MCP_HTTP_TOKEN=<per-boot random secret generated in entrypoint.sh>`
-     - `GARMINTOKENS=/data/garmin_mcp_tokens`
+     - `GARMINTOKENS=/tmp/kinetiqo-garmin-tokens`
    - Export `GARMIN_MCP_URL=http://127.0.0.1:8001/mcp` and `GARMIN_MCP_HTTP_TOKEN` to the Gunicorn web process so Kinetiqo's MCP client authenticates over loopback with zero public exposure.
 
-3. **Local Debug Mode (while developing/coding):**
-   - **Zero-config default (`GARMIN_MCP_URL` unset):** When `ai_data_source == "garmin_mcp"` and `GARMIN_MCP_URL` is not set, Kinetiqo's MCP client (`chat/tools.py`) automatically spawns `garmin-mcp` on demand as a child process over **`stdio` transport** (passing `GARMINTOKENS=.cache/garmin_mcp_tokens`). Running `python src/kinetiqo.py web` or Flask debug mode works immediately without starting a second terminal.
-   - **Attached daemon mode (`GARMIN_MCP_URL` set):** For debugging `garmin_mcp` independently with live logs/breakpoints, start `garmin-mcp` in a separate terminal (e.g., `GARMIN_MCP_TRANSPORT=streamable-http GARMIN_MCP_PORT=8001 GARMINTOKENS=.cache/garmin_mcp_tokens garmin-mcp`) and set `GARMIN_MCP_URL=http://127.0.0.1:8001/mcp` (plus `GARMIN_MCP_HTTP_TOKEN` if enabled) in Kinetiqo's environment. Kinetiqo connects to that running server instead of spawning `stdio`.
+4. **Local Debug Mode (while developing/coding without Docker):**
+   - **Zero-config default (`GARMIN_MCP_URL` unset):** Run `python development/download-garmin-mcp.py` once. When `ai_data_source == "garmin_mcp"` and `GARMIN_MCP_URL` is unset, `chat/tools.py` automatically spawns the local `development/garmin-mcp` binary on demand over **`stdio` transport** (passing `GARMINTOKENS=.cache/garmin_mcp_tokens`). Running `python src/kinetiqo.py web` works immediately with no extra terminal.
+   - **Attached daemon mode (`GARMIN_MCP_URL` set):** For debugging `garmin_mcp` independently with live logs/breakpoints, start `development/garmin-mcp/.../garmin-mcp` in a separate terminal with `GARMIN_MCP_TRANSPORT=streamable-http GARMIN_MCP_PORT=8001 GARMINTOKENS=.cache/garmin_mcp_tokens` and set `GARMIN_MCP_URL=http://127.0.0.1:8001/mcp`.
+
+5. **Runtime timeouts, tool-schema budget, and unmatched activities:**
+   - **Tool timeout:** Use a **30s** per-tool timeout for remote `garmin_mcp` calls (keeping `kinetiqo_mcp` at **10s** in `chat/config.py`).
+   - **Tool allowlist:** Expose a curated default `garmin_mcp` tool allowlist in `chat/tools.py` (with an optional setting to unlock all `taxuspt/garmin_mcp` tools) so smaller LLMs are not overwhelmed by 25–30+ tool schemas.
+   - **Unmatched activities in AI Coach:** If `ai_data_source == "garmin_mcp"` and the user invokes AI Coach on an activity with `garmin_activity_id IS NULL`, pass the activity's already-loaded Kinetiqo summary context (or return a clear notice explaining no Garmin record is linked and offering no automatic switch to `kinetiqo_mcp`).
 
 ---
 
@@ -747,9 +756,10 @@ All settings are profile-persisted. Existing Strava enablement is preserved.
 - Retry transient network errors, HTTP 5xx, recoverable rate limits and temporary service failures.
 - Maximum **5 retries after the initial attempt** (maximum 6 total attempts) by default.
 - Use exponential backoff and respect provider Retry-After/anti-bot instructions where available.
+- **Bulk upload pacing & HTTP 409 duplicate handling:** Enforce configurable inter-upload delay and optional max-uploads-per-run batch size in Sync Options so large historical migrations do not trigger Garmin Connect anti-bot locks. Treat **HTTP 409 / Garmin duplicate-activity responses** during upload as a **non-error link signal**—query Garmin for the matching activity by timestamp/sport and attach its `garmin_activity_id` (or queue for conflict review if ambiguous) rather than consuming retries.
 - Do not retry permanent authentication errors, unsupported activity types, malformed FIT or deterministic validation errors until the user fixes the issue.
 - A failed upload does not block other activities. Continue the bulk migration and record each failed activity for manual retry.
-- Expose retry limit and relevant pacing values in Sync Options, with 5 as the default retry count.
+- Expose retry limit, upload delay, and batch-size pacing values in Sync Options, with 5 as the default retry count.
 
 ## 11.4 Checkpointing and idempotency
 
@@ -877,8 +887,8 @@ Conceptual steps:
 4. Populate `strava_activity_id` from the old activity ID for legacy rows, unless a validated existing external ID is already present.
 5. Generate a new internal ID for every existing activity (do not preserve old numeric activity IDs as internal IDs).
 6. Add/backfill `profile_id` using the existing single profile; create/assign internal `profile.id` and map the old Strava athlete key to `profile.strava_athlete_id`.
-7. Remap every child relation and every application-owned activity reference to new `activities.id` using the mapping.
-8. Rebuild indexes, primary keys, unique constraints, FKs and sequences/identity generators.
+7. Remap every child relation and every application-owned activity reference to new `activities.id` using the mapping. For multi-million-row `streams` tables, drop `streams` foreign keys and secondary indexes before bulk-remapping via the mapping table (or batched chunks), recreate indexes/FK afterward, and emit periodic progress logs during backup, test-restore, and remap so container orchestrators see liveness. (Normal startups with no pending migration skip backup and remap in <1s.)
+8. Rebuild indexes, primary keys, unique constraints, FKs and sequences/identity generators. Also remap `posters-cache/verified_koms.json` and `verified_trophies.json` keys where present (and allow persisting them under `/data` when mounted).
 9. Validate row counts, unique constraints, FK integrity, no orphans and sample records/streams.
 10. Switch application code to the new identity model as one coordinated release; do not run mixed old/new application versions against a partially migrated DB.
 11. Mark migration complete only after all validations pass.
@@ -1338,10 +1348,10 @@ Ambiguity Report:
   Goals:        0.0   ✓ clear
   Acceptance:   0.0   ✓ clear
   Boundaries:   0.0   ✓ clear
-  Alternatives: 0.25  ✓ clear
+  Alternatives: 0.0   ✓ clear
   Assumptions:  0.25  ✓ clear (Phase 0 live-endpoint/FIT fixture checks remain engineering tasks)
   ──────────────────────────────
-  Aggregate:    0.10  ✓ below threshold (0.2 spec)
+  Aggregate:    0.05  ✓ below threshold (0.2 spec)
 ```
 
-All architectural decisions, schema additions (`description`, `commute`, `visibility`), preserved `UPDATE_STRAVA_*` exceptions, `taxuspt/garmin_mcp` Docker/debug execution and `GARMINTOKENS` bridge, in-app DB-locked scheduler (replacing `cron`), streaming `.tar.gz` pure-Python backup format, and anti-reupload rules are resolved. The remaining Phase 0 items in §19 (live Garmin Connect PUT/POST shapes, Personal API rate behavior, FIT cadence/summary-only fixtures) are empirical engineering verification tasks rather than product ambiguities.
+All architectural decisions, schema additions (`description`, `commute`, `visibility` + Firebird 64 KB row-limit placement on `provider_accounts` / `BLOB SUB_TYPE TEXT`), preserved `UPDATE_STRAVA_*` exceptions, isolated `taxuspt/garmin_mcp` packaging (`development/download-garmin-mcp.py` + Docker `/opt/garmin-mcp`), DB-authoritative `GARMINTOKENS` bridge, 30s AI timeout/allowlist, in-app DB-locked scheduler (replacing `cron`), streaming `.tar.gz` pure-Python backup format + bulk `streams` remap, HTTP 409/pacing controls, and anti-reupload rules are resolved. The remaining Phase 0 items in §19 (live Garmin Connect PUT/POST shapes, Personal API rate behavior, FIT cadence/summary-only fixtures) are empirical engineering verification tasks rather than product ambiguities.
