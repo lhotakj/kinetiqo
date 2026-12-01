@@ -103,7 +103,7 @@ class TestOutboundGarminMatchingSettings(unittest.TestCase):
         conservative = score_match_candidate(
             remote,
             self.local_activity,
-            self._outbound_relaxed_settings(outbound_max_distance_difference_pct=5.0),
+            self._outbound_relaxed_settings(max_distance_difference_pct=5.0),
         )
         permissive = score_match_candidate(
             remote,
