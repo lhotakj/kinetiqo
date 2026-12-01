@@ -24,7 +24,7 @@ There is no general Kinetiqo → Strava activity upload/edit/delete adapter. Exi
 
 Garmin access is provided by a combined adapter:
 
-- **Official Personal API:** optional preferred read source for activity lists/detail/FIT where supported. It is pull-only and cannot upload FIT or update Garmin metadata.
+- **Official Personal API:** optional preferred read source for bounded/incremental activity listing (when an `after_epoch` is supplied) and activity detail/FIT where supported. Unbounded full-history enumeration uses the unofficial Connect listing path when enabled. It is pull-only and cannot upload FIT or update Garmin metadata.
 - **Unofficial Garmin Connect:** fallback/alternative reads and the write path for FIT uploads and supported metadata updates. It supports the Connect login/MFA flow and Garmin regional domains configured in the UI.
 - **Capability gating:** reads are available when either configured client is enabled; FIT uploads and metadata updates require the unofficial Connect client.
 - **Authentication fallback:** an official Personal API authentication failure (401/403) disables that client for the remainder of the current run when the unofficial client is available, allowing Connect fallback.
