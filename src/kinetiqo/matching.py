@@ -159,8 +159,10 @@ def score_match_candidate(
 
     # Weighted sub-scores (softens small clock-skew within tolerance while rewarding alignment)
     time_score = max(0.0, 1.0 - 0.5 * (time_diff_s / max_time))
-    dist_score = max(0.0, 1.0 - (distance_diff_pct / max(max_distance_pct, 0.0001)))
-    dur_score = max(0.0, 1.0 - (duration_diff_pct / max(max_duration_pct, 0.0001)))
+    # Keep the original 25% scoring scale even when a stricter candidate
+    # rejection limit is configured (notably the 5% outbound duplicate guard).
+    dist_score = max(0.0, 1.0 - (distance_diff_pct / max(max_distance_pct, 25.0)))
+    dur_score = max(0.0, 1.0 - (duration_diff_pct / max(max_duration_pct, 25.0)))
     sport_score = 1.0 if in_sport == cand_sport else 0.85
 
     score = (0.45 * time_score) + (0.25 * dist_score) + (0.20 * dur_score) + (0.10 * sport_score)
