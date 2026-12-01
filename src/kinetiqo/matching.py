@@ -140,7 +140,8 @@ def score_match_candidate(
     cand_dist = float(candidate.get("distance") or 0.0)
     max_dist_ref = max(in_dist, cand_dist, 1.0)
     distance_diff_pct = (abs(in_dist - cand_dist) / max_dist_ref) * 100.0 if (in_dist > 0 or cand_dist > 0) else 0.0
-    if distance_diff_pct > 25.0:
+    max_distance_pct = float(settings.max_distance_difference_pct)
+    if distance_diff_pct > max_distance_pct:
         return None
 
     in_dur = float(incoming.elapsed_time or incoming.moving_time or 0)
@@ -148,13 +149,18 @@ def score_match_candidate(
     max_dur_ref = max(in_dur, cand_dur, 1.0)
     duration_diff_pct = (abs(in_dur - cand_dur) / max_dur_ref) * 100.0 if (in_dur > 0 or cand_dur > 0) else 0.0
     end_diff_s = abs((in_ts + in_dur) - (cand_ts + cand_dur))
-    if settings.end_tolerance_seconds > 0 and end_diff_s > float(settings.end_tolerance_seconds) and duration_diff_pct > 25.0:
+    max_duration_pct = float(settings.max_duration_difference_pct)
+    if (
+        settings.end_tolerance_seconds > 0
+        and end_diff_s > float(settings.end_tolerance_seconds)
+        and duration_diff_pct > max_duration_pct
+    ):
         return None
 
     # Weighted sub-scores (softens small clock-skew within tolerance while rewarding alignment)
     time_score = max(0.0, 1.0 - 0.5 * (time_diff_s / max_time))
-    dist_score = max(0.0, 1.0 - (distance_diff_pct / 25.0))
-    dur_score = max(0.0, 1.0 - (duration_diff_pct / 25.0))
+    dist_score = max(0.0, 1.0 - (distance_diff_pct / max(max_distance_pct, 0.0001)))
+    dur_score = max(0.0, 1.0 - (duration_diff_pct / max(max_duration_pct, 0.0001)))
     sport_score = 1.0 if in_sport == cand_sport else 0.85
 
     score = (0.45 * time_score) + (0.25 * dist_score) + (0.20 * dur_score) + (0.10 * sport_score)
