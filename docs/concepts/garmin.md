@@ -55,7 +55,7 @@ The shared matcher is implemented in `matching.py`:
 | Start tolerance | 60 s |
 | End tolerance | 120 s |
 | Maximum distance difference | 25% |
-| Maximum duration difference | 25% |
+| Duration-difference cutoff | 25% |
 | Auto-match confidence | 0.85 |
 | Minimum margin between top candidates | 0.15 |
 | External-ID fast path | enabled |
