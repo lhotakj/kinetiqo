@@ -642,14 +642,23 @@ class MultiProviderSyncCoordinator:
                 if cand is not None and cand.score >= best_score:
                     best_score = cand.score
                     best_id = str(r_item.external_id)
-            if best_id and best_score >= min(float(settings.matching.confidence_threshold), 0.7):
+            if best_id and best_score >= float(settings.matching.outbound_exact_confidence_threshold):
                 return best_id
 
-            # 2. Outbound anti-duplication pass (handles Strava vs Garmin 1-3 min start/GPS lock drift)
+            # Outbound anti-duplication pass. Defaults preserve the former
+            # 180s/240s time windows and strict 5%/15% distance/duration limits.
             relaxed_matching = settings.matching.model_copy(
                 update={
-                    "start_tolerance_seconds": max(int(settings.matching.start_tolerance_seconds), 180),
-                    "end_tolerance_seconds": max(int(settings.matching.end_tolerance_seconds), 240),
+                    "start_tolerance_seconds": max(
+                        int(settings.matching.start_tolerance_seconds),
+                        int(settings.matching.outbound_start_tolerance_seconds),
+                    ),
+                    "end_tolerance_seconds": max(
+                        int(settings.matching.end_tolerance_seconds),
+                        int(settings.matching.outbound_end_tolerance_seconds),
+                    ),
+                    "max_distance_difference_pct": float(settings.matching.outbound_max_distance_difference_pct),
+                    "max_duration_difference_pct": float(settings.matching.outbound_max_duration_difference_pct),
                 }
             )
             best_relaxed_id: str | None = None
@@ -658,18 +667,25 @@ class MultiProviderSyncCoordinator:
                 cand = score_match_candidate(r_item, act_probe, relaxed_matching)
                 if cand is None:
                     continue
-                if cand.distance_diff_pct <= 5.0 and cand.duration_diff_pct <= 15.0:
-                    if cand.score >= 0.60 or cand.time_diff_s <= 180.0:
-                        existing_owner = (
-                            self.repo.get_activity_id_by_garmin_id(profile_id, str(r_item.external_id))
-                            if hasattr(self.repo, "get_activity_id_by_garmin_id")
-                            else None
-                        )
-                        unowned_bonus = 0.2 if not (isinstance(existing_owner, int) and not isinstance(existing_owner, bool)) else 0.0
-                        rank = cand.score + unowned_bonus
-                        if rank > best_relaxed_rank:
-                            best_relaxed_rank = rank
-                            best_relaxed_id = str(r_item.external_id)
+                within_time_fallback = (
+                    int(settings.matching.outbound_time_fallback_seconds) > 0
+                    and cand.time_diff_s <= float(settings.matching.outbound_time_fallback_seconds)
+                )
+                if (
+                    cand.distance_diff_pct <= float(settings.matching.outbound_max_distance_difference_pct)
+                    and cand.duration_diff_pct <= float(settings.matching.outbound_max_duration_difference_pct)
+                    and (cand.score >= float(settings.matching.outbound_min_confidence) or within_time_fallback)
+                ):
+                    existing_owner = (
+                        self.repo.get_activity_id_by_garmin_id(profile_id, str(r_item.external_id))
+                        if hasattr(self.repo, "get_activity_id_by_garmin_id")
+                        else None
+                    )
+                    unowned_bonus = 0.2 if not (isinstance(existing_owner, int) and not isinstance(existing_owner, bool)) else 0.0
+                    rank = cand.score + unowned_bonus
+                    if rank > best_relaxed_rank:
+                        best_relaxed_rank = rank
+                        best_relaxed_id = str(r_item.external_id)
             return best_relaxed_id
 
         def _clear_pending_failed_assoc(activity_id: int) -> None:
