@@ -675,7 +675,12 @@ class TestMCPTools(unittest.TestCase):
         self.assertEqual(res_neg["data_status"], "unavailable")
         self.assertIn("negative", res_neg["data"]["message"])
 
-    def test_update_strava_description_with_custom_description(self):
+    @patch("kinetiqo.strava.StravaClient")
+    def test_update_strava_description_with_custom_description(self, mock_strava_client):
+        self.mock_config.strava_client_id = "client-id"
+        self.mock_config.strava_client_secret = "client-secret"
+        self.mock_config.strava_refresh_token = "refresh-token"
+
         # 1. Custom description directly passed (no preview_id required)
         res_custom = operations.kinetiqo_update_strava_description(
             self.mock_repo,
@@ -688,6 +693,11 @@ class TestMCPTools(unittest.TestCase):
         self.assertTrue(res_custom["data"]["published"])
         self.assertEqual(res_custom["data"]["activity_id"], "20749829518")
         self.assertEqual(res_custom["data"]["description"], "Awesome tempo ride with sustained 250W blocks! 🚴💨")
+        mock_strava_client.assert_called_with(self.mock_config)
+        mock_strava_client.return_value.update_activity_description.assert_called_with(
+            "20749829518",
+            "Awesome tempo ride with sustained 250W blocks! 🚴💨",
+        )
 
         # 2. Preview workflow followed by preview_id update
         self.mock_repo.get_activities_by_ids.return_value = [{
@@ -720,6 +730,24 @@ class TestMCPTools(unittest.TestCase):
             allow_write=True,
         )
         self.assertEqual(res_missing["data_status"], "unavailable")
+
+    @patch("kinetiqo.strava.StravaClient")
+    def test_update_strava_description_requires_strava_credentials(self, mock_strava_client):
+        self.mock_config.strava_client_id = "client-id"
+        self.mock_config.strava_client_secret = "client-secret"
+        self.mock_config.strava_refresh_token = None
+
+        result = operations.kinetiqo_update_strava_description(
+            self.mock_repo,
+            self.mock_config,
+            activity_id="20749829518",
+            custom_description="Updated description",
+            allow_write=True,
+        )
+
+        self.assertEqual(result["data_status"], "unavailable")
+        self.assertIn("Strava credentials are not configured", result["data"]["message"])
+        mock_strava_client.assert_not_called()
 
     @patch("kinetiqo.sync.SyncService")
     def test_trigger_sync_executes_service_synchronously(self, mock_sync_service_cls):
@@ -1003,4 +1031,3 @@ class TestMCPTools(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
-

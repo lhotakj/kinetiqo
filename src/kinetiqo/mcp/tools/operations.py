@@ -12,6 +12,7 @@ from kinetiqo.mcp.contracts import (
     create_envelope,
     create_error_envelope,
     ERROR_INVALID_ARGUMENT,
+    ERROR_NOT_CONFIGURED,
     ERROR_NOT_FOUND,
     ERROR_PERMISSION_DENIED,
 )
@@ -254,17 +255,22 @@ def kinetiqo_update_strava_description(
     else:
         target_strava_id = str(activity_id)
 
-    # Attempt publishing to Strava if StravaClient is available / mocked
-    strava_response = None
+    # Do not report a successful publish unless a Strava request was made.
+    credentials = (
+        getattr(config, "strava_client_id", None),
+        getattr(config, "strava_client_secret", None),
+        getattr(config, "strava_refresh_token", None),
+    )
+    if not all(credentials):
+        return create_error_envelope(
+            ERROR_NOT_CONFIGURED,
+            "Strava credentials are not configured; description was not published",
+        )
+
     try:
         from kinetiqo.strava import StravaClient
-        if isinstance(StravaClient, MagicMock) or (
-            config is not None
-            and not isinstance(config, MagicMock)
-            and getattr(config, "client_id", None)
-        ):
-            client = StravaClient(config, repo)
-            strava_response = client.update_activity_description(target_strava_id, text_to_publish)
+        client = StravaClient(config)
+        strava_response = client.update_activity_description(target_strava_id, text_to_publish)
     except Exception as e:
         logger.warning(f"Strava update description failed: {e}")
         return create_error_envelope(ERROR_INVALID_ARGUMENT, f"Failed updating Strava description: {e}")

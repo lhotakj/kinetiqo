@@ -22,6 +22,7 @@
 ### 2.1 Security & Isolation
 - **Encrypted Credentials**: Provider API keys are encrypted at rest with **AES-256-GCM** (HKDF-SHA256) and never returned in HTML/JSON responses or logs.
 - **Strict Read-Only Web Chat Gates**: `/chat` strictly excludes mutating MCP tools (sync trigger, FTP edits, Strava writes).
+- **Explicit External MCP Write Gate**: `kinetiqo_update_strava_description` is available only when `KINETIQO_MCP_ALLOW_STRAVA_WRITE=1` is set and valid Strava client ID, client secret, and refresh-token credentials are configured. Missing credentials or a failed Strava request return an error rather than a false success.
 - **Athlete Isolation**: All SQL queries scope strictly by `athlete_id = current_user.id`.
 
 ### 2.2 Supported Providers & Model Discovery

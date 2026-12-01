@@ -951,6 +951,7 @@ For external AI assistants connecting via the FastMCP server (`kinetiqo mcp` via
 2. **`kinetiqo_update_strava_description`** (`KINETIQO_MCP_ALLOW_STRAVA_WRITE=1`):
    - Parameters: `activity_id: Union[str, int]`, `preview_id: Optional[Union[str, int]] = None`, `custom_description: Optional[str] = None`.
    - Allows updating Strava activity descriptions using either a pre-rendered template preview (`preview_id`) or an evidence-based custom description text formulated directly as part of an AI prompt or debrief.
+   - Requires configured `strava_client_id`, `strava_client_secret`, and `strava_refresh_token`; missing credentials return an error without claiming publication. A successful response is returned only after the Strava client update call succeeds.
 3. **`kinetiqo_update_athlete_profile`** (`KINETIQO_MCP_ALLOW_PROFILE_WRITE=1`):
    - Parameters: `weight_kg: Optional[float] = None`, `ftp_watts: Optional[float] = None` (with strict physiological validation bounds).
 4. **`kinetiqo_update_training_goals`** (`KINETIQO_MCP_ALLOW_PROFILE_WRITE=1`):
