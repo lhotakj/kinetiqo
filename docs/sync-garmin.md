@@ -53,7 +53,7 @@ Kinetiqo uses one configurable matcher for inbound cross-provider identity resol
 - Sport modes: `canonical_group` (default; e.g. Ride/VirtualRide/GravelRide are compatible), `exact_sport` (exact normalized sport string), and `any` (no sport rejection). A missing sport on either side is treated as compatible.
 - Candidate confidence is a weighted score: start-time alignment 45%, distance similarity 25%, duration similarity 20%, and sport similarity 10%. A GPS start-point distance of at most 150 m adds 0.05; a distance over 2 km subtracts 0.15. This is **start-coordinate proximity only**; route/track geometry is not compared.
 - Auto-link requires the configured confidence threshold (default 0.85). If the best candidate is too close to the second-best candidate (default minimum margin 0.15), or its score is in the review band, it is queued for manual review rather than linked. The review band starts at max(0.35, confidence threshold − 0.30). Exact external-ID matches bypass fuzzy scoring.
-- The end-time tolerance is not an independent hard cutoff: a candidate is rejected for end-time drift only when the end drift exceeds the configured end tolerance **and** the duration difference also exceeds its configured maximum. Setting end tolerance to 0 disables this end-drift check.
+- The end-time and duration settings work together: a candidate is rejected only when the end drift exceeds its tolerance **and** the duration percentage difference exceeds its configured cutoff. The duration percentage is not an independent hard rejection. Setting end tolerance to 0 disables this combined rejection check.
 
 **Outbound duplicate guard (Kinetiqo → Garmin)**
 
@@ -76,7 +76,7 @@ Settings are validated by `SyncSettings` in `src/kinetiqo/sync_settings.py`, sto
 | `start_tolerance_seconds` | 60 s | General inbound start drift |
 | `end_tolerance_seconds` | 120 s | General inbound end drift |
 | `max_distance_difference_pct` | 25% | General inbound distance rejection limit |
-| `max_duration_difference_pct` | 25% | General inbound duration rejection limit |
+| `max_duration_difference_pct` | 25% | Duration-difference cutoff used together with end-time drift |
 | `confidence_threshold` | 0.85 | General inbound auto-link score |
 | `minimum_candidate_margin` | 0.15 | Required separation between top candidates |
 | `outbound_start_tolerance_seconds` | 180 s | Outbound duplicate-guard start drift |
