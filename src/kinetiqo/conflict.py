@@ -145,6 +145,8 @@ def build_garmin_metadata_patch(
         if not _is_non_empty(s_val):
             continue
         desired = _resolve_metadata_value(fname, rule, s_val, t_val)
+        if fname == "description" and isinstance(desired, str):
+            desired = desired[:2000]
         if desired != t_val and _is_non_empty(desired):
             patch[fname] = desired
     return patch

@@ -823,6 +823,230 @@ class TestMultiProviderCoordinatorAndScheduler(unittest.TestCase):
         repo.set_activity_garmin_link.assert_any_call(1, 101, None, sync_state="duplicate_at_target")
         garmin_adapter.update_metadata.assert_called_once()
 
+    def test_kinetiqo_to_garmin_links_existing_garmin_with_minute_drift_without_uploading(self):
+        t_garmin = datetime(2026, 12, 1, 10, 34, 0, tzinfo=timezone.utc)
+        t_strava = datetime(2026, 12, 1, 10, 35, 20, tzinfo=timezone.utc)  # 80s drift (> default 60s tolerance)
+
+        garmin_adapter = MagicMock()
+        garmin_adapter.capabilities = MagicMock(can_upload_fit=True, can_update_metadata=True)
+        garmin_adapter.unofficial_client = MagicMock()
+        garmin_adapter.unofficial_client.get_activity_summary.return_value = {
+            "activityId": 25258714671,
+            "activityName": "Prague Hiking",
+            "activityTypeDTO": {"typeKey": "hiking"},
+        }
+        garmin_pa = ProviderActivity(
+            provider="garmin",
+            external_id="25258714671",
+            start_date=t_garmin,
+            sport="Hike",
+            name="Prague Hiking",
+            distance=1090.0,
+            moving_time=900,
+            elapsed_time=920,
+        )
+        garmin_adapter._from_connect_json.return_value = garmin_pa
+        garmin_adapter.find_existing_activities.return_value = [garmin_pa]
+
+        act_3962 = {
+            "id": 3962,
+            "name": "DBG - metro",
+            "sport": "Hike",
+            "start_date": t_strava,
+            "distance": 1090.0,
+            "moving_time": 900,
+            "elapsed_time": 900,
+        }
+
+        linked_id: dict[str, str] = {}
+
+        def fake_set_link(pid, aid, gid, sync_state="linked"):
+            if gid:
+                linked_id[str(aid)] = str(gid)
+
+        repo = MagicMock()
+        repo.get_profile.return_value = {"id": 1}
+        settings = default_sync_settings(strava_enabled=True)
+        settings.providers.garmin.enabled = True
+        settings.providers.garmin.upload_missing_activities = True
+        settings.directions.kinetiqo_to_garmin.source_only_action = "upload"
+        repo.get_sync_settings.return_value = serialize_sync_settings(settings)
+        repo.get_active_provider_account.return_value = {"id": 9, "provider": "garmin", "status": "connected"}
+        repo.acquire_named_lock.return_value = True
+        repo.clear_invalid_garmin_duplicate_links.return_value = 0
+        repo.list_match_review_queue.return_value = []
+        repo.get_activity_stream_window.return_value = []
+        repo.get_provider_activity_association.return_value = None
+        repo.get_activity_id_by_garmin_id.return_value = None
+        repo.set_activity_garmin_link.side_effect = fake_set_link
+        repo.list_activities_missing_garmin.return_value = [act_3962]
+        repo.list_activities_for_matching.side_effect = lambda pid, **kw: [
+            {**act_3962, "garmin_activity_id": linked_id["3962"]}
+        ] if "3962" in linked_id else []
+
+        coord = MultiProviderSyncCoordinator(
+            MagicMock(),
+            repo,
+            garmin_adapter=garmin_adapter,
+            sleep_fn=lambda _: None,
+        )
+        res = coord.run(source="garmin", direction="kinetiqo-to-garmin", dry_run=False)
+        k2g_stats = res["directions"]["kinetiqo_to_garmin"]
+        self.assertEqual(k2g_stats["uploaded"], 0)
+        self.assertEqual(k2g_stats["duplicate_linked"], 1)
+        self.assertEqual(k2g_stats["metadata_updated"], 1)
+        garmin_adapter.upload_activity.assert_not_called()
+        repo.set_activity_garmin_link.assert_called_once_with(1, 3962, "25258714671", sync_state="synced")
+        garmin_adapter.update_metadata.assert_called_once_with("25258714671", {"name": "DBG - metro"})
+
+    def test_kinetiqo_to_garmin_relinks_404_deleted_duplicate_id_and_updates_original(self):
+        from kinetiqo.garmin.personal_api import GarminApiError
+
+        t_garmin = datetime(2026, 12, 1, 10, 34, 0, tzinfo=timezone.utc)
+        t_strava = datetime(2026, 12, 1, 10, 35, 20, tzinfo=timezone.utc)
+
+        garmin_pa = ProviderActivity(
+            provider="garmin",
+            external_id="25258714671",
+            start_date=t_garmin,
+            sport="Hike",
+            name="Prague Hiking",
+            distance=1090.0,
+            moving_time=900,
+            elapsed_time=920,
+        )
+
+        garmin_adapter = MagicMock()
+        garmin_adapter.capabilities = MagicMock(can_upload_fit=True, can_update_metadata=True)
+        garmin_adapter._from_connect_json.return_value = garmin_pa
+        garmin_adapter.find_existing_activities.return_value = [garmin_pa]
+        garmin_adapter.unofficial_client = MagicMock()
+
+        def detail_lookup(gid):
+            if str(gid) == "25261774275":
+                raise GarminApiError("Garmin Connect detail failed (404) for 25261774275.", status_code=404)
+            return {
+                "activityId": 25258714671,
+                "activityName": "Prague Hiking",
+                "activityTypeDTO": {"typeKey": "hiking"},
+            }
+
+        garmin_adapter.unofficial_client.get_activity_summary.side_effect = detail_lookup
+
+        repo = MagicMock()
+        repo.get_profile.return_value = {"id": 1}
+        settings = default_sync_settings(strava_enabled=True)
+        settings.providers.garmin.enabled = True
+        settings.providers.garmin.upload_missing_activities = True
+        settings.directions.kinetiqo_to_garmin.source_only_action = "upload"
+        repo.get_sync_settings.return_value = serialize_sync_settings(settings)
+        repo.get_active_provider_account.return_value = {"id": 9, "provider": "garmin", "status": "connected"}
+        repo.acquire_named_lock.return_value = True
+        repo.clear_invalid_garmin_duplicate_links.return_value = 0
+        repo.list_match_review_queue.return_value = []
+        repo.list_activities_missing_garmin.return_value = []
+        repo.get_provider_activity_association.return_value = None
+        repo.get_activity_id_by_garmin_id.return_value = None
+        repo.list_activities_for_matching.return_value = [
+            {
+                "id": 3962,
+                "name": "DBG - metro",
+                "sport": "Hike",
+                "start_date": t_strava,
+                "distance": 1090.0,
+                "moving_time": 900,
+                "elapsed_time": 900,
+                "garmin_activity_id": "25261774275",
+            }
+        ]
+
+        coord = MultiProviderSyncCoordinator(
+            MagicMock(),
+            repo,
+            garmin_adapter=garmin_adapter,
+            sleep_fn=lambda _: None,
+        )
+        res = coord.run(source="garmin", direction="kinetiqo-to-garmin", dry_run=False)
+        k2g_stats = res["directions"]["kinetiqo_to_garmin"]
+        self.assertEqual(k2g_stats["duplicate_linked"], 1)
+        self.assertEqual(k2g_stats["metadata_updated"], 1)
+        self.assertEqual(res["warnings"], [])
+        repo.set_activity_garmin_link.assert_called_once_with(1, 3962, "25258714671", sync_state="synced")
+        garmin_adapter.update_metadata.assert_called_once_with("25258714671", {"name": "DBG - metro"})
+
+    def test_kinetiqo_to_garmin_backfills_missing_local_description_from_strava_and_updates_garmin_notes(self):
+        t_act = datetime(2026, 11, 28, 11, 44, 0, tzinfo=timezone.utc)
+        garmin_pa = ProviderActivity(
+            provider="garmin",
+            external_id="25250000001",
+            start_date=t_act,
+            sport="Hike",
+            name="Short LIDL shopping",
+            description="",
+            distance=1720.0,
+            moving_time=1976,
+            elapsed_time=1976,
+        )
+        garmin_adapter = MagicMock()
+        garmin_adapter.capabilities = MagicMock(can_upload_fit=True, can_update_metadata=True)
+        garmin_adapter._from_connect_json.return_value = garmin_pa
+        garmin_adapter.unofficial_client = MagicMock()
+        garmin_adapter.unofficial_client.get_activity_summary.return_value = {
+            "activityId": 25250000001,
+            "activityName": "Short LIDL shopping",
+            "description": None,
+            "activityTypeDTO": {"typeKey": "hiking"},
+        }
+
+        strava_client = MagicMock()
+        strava_client.get_activity_detail.return_value = {
+            "id": 99887766,
+            "description": "✨ Kinetiqo: Overcast, around -1°C",
+        }
+        strava_adapter = MagicMock()
+        strava_adapter.client = strava_client
+
+        repo = MagicMock()
+        repo.get_profile.return_value = {"id": 1}
+        settings = default_sync_settings(strava_enabled=True)
+        settings.providers.garmin.enabled = True
+        settings.providers.garmin.upload_missing_activities = False
+        repo.get_sync_settings.return_value = serialize_sync_settings(settings)
+        repo.get_active_provider_account.return_value = {"id": 9, "provider": "garmin", "status": "connected"}
+        repo.acquire_named_lock.return_value = True
+        repo.clear_invalid_garmin_duplicate_links.return_value = 0
+        repo.list_match_review_queue.return_value = []
+        repo.list_activities_for_matching.return_value = [
+            {
+                "id": 4001,
+                "name": "Short LIDL shopping",
+                "description": None,
+                "sport": "Hike",
+                "start_date": t_act,
+                "distance": 1720.0,
+                "moving_time": 1976,
+                "elapsed_time": 1976,
+                "strava_activity_id": 99887766,
+                "garmin_activity_id": "25250000001",
+            }
+        ]
+
+        coord = MultiProviderSyncCoordinator(
+            MagicMock(),
+            repo,
+            garmin_adapter=garmin_adapter,
+            strava_adapter=strava_adapter,
+            sleep_fn=lambda _: None,
+        )
+        res = coord.run(source="garmin", direction="kinetiqo-to-garmin", dry_run=False)
+        k2g_stats = res["directions"]["kinetiqo_to_garmin"]
+        self.assertEqual(k2g_stats["metadata_updated"], 1)
+        repo.update_activity_description.assert_called_once_with(4001, "✨ Kinetiqo: Overcast, around -1°C")
+        garmin_adapter.update_metadata.assert_called_once_with(
+            "25250000001",
+            {"description": "✨ Kinetiqo: Overcast, around -1°C"},
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

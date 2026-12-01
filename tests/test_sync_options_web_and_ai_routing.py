@@ -367,6 +367,12 @@ class TestSyncOptionsWebAndApi(unittest.TestCase):
             self.assertIn('data-direction="add_weather_info"', weather_html)
             self.assertIn("img/visual_crossing_logo.png", weather_html)
 
+            full_resp = self.client.get("/fullsync")
+            self.assertEqual(full_resp.status_code, 200)
+            full_html = full_resp.get_data(as_text=True)
+            self.assertIn('<option value="7">Last 7 days</option>', full_html)
+            self.assertIn('<option value="14">Last 14 days</option>', full_html)
+
     @patch("flask_login.utils._get_user")
     @patch("kinetiqo.web.app.get_db")
     def test_sync_options_api_persists_and_validates_sync_order(self, mock_get_db, mock_get_user):

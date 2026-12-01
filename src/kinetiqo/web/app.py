@@ -719,6 +719,8 @@ def get_dynamic_limit_days():
 
     return {
         'this_week': this_week,
+        'last_7_days': 7,
+        'last_14_days': 14,
         'this_month': this_month,
         'last_month': last_month,
         'last_2_months': last_2_months,

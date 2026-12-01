@@ -444,6 +444,63 @@ class TestGarminAndStravaAdapters(unittest.TestCase):
             client.upload_fit(fit_bytes, filename="test.fit")
         self.assertIsNone(ctx_text_only.exception.existing_garmin_id)
 
+    def test_unofficial_upload_fit_polls_upload_id_when_async_202(self):
+        from unittest.mock import patch
+
+        t0 = datetime(2026, 12, 1, 10, 35, 0, tzinfo=timezone.utc)
+        fit_bytes = encode_fit(
+            {"id": 3962, "name": "DBG - metro", "sport": "Hike", "start_date": t0, "distance": 1090.0, "moving_time": 900, "elapsed_time": 900},
+            streams=None,
+            garmin_sport=17,
+            garmin_sub_sport=0,
+        )
+
+        sess = MagicMock()
+        r_post_202 = MagicMock(status_code=202, content=b"{}")
+        r_post_202.json.return_value = {"detailedImportResult": {"uploadId": 555001, "successes": []}}
+        r_poll_ok = MagicMock(status_code=200, content=b"{}")
+        r_poll_ok.json.return_value = {"detailedImportResult": {"successes": [{"internalId": 25258714671}]}}
+        sess.request.side_effect = [r_post_202, r_poll_ok]
+
+        client = GarminUnofficialClient(tokens={"oauth2_token": {"access_token": "tok"}}, session=sess)
+        with patch("kinetiqo.garmin.unofficial_connect.time.sleep", return_value=None):
+            ext_id = client.upload_fit(fit_bytes, filename="act.fit")
+        self.assertEqual(ext_id, "25258714671")
+
+        # GarminAdapter.find_existing_activities delegates to list_activities
+        unofficial = MagicMock()
+        unofficial.list_activities.return_value = []
+        adapter = GarminAdapter(unofficial_client=unofficial)
+        self.assertEqual(adapter.find_existing_activities(after_epoch=1700000000), [])
+        unofficial.list_activities.assert_called_once()
+
+    def test_update_activity_metadata_includes_activity_id_and_clamps_notes_to_2000_chars(self):
+        sess = MagicMock()
+        resp = MagicMock(status_code=200, content=b'{"updated":true}')
+        resp.json.return_value = {"updated": True}
+        sess.request.return_value = resp
+
+        client = GarminUnofficialClient(tokens={"oauth2_token": {"access_token": "tok"}}, session=sess)
+        long_note = "N" * 2500
+        client.update_activity_metadata("25258714671", {"name": "Short LIDL shopping", "description": long_note})
+
+        call_kw = sess.request.call_args[1]
+        sent_body = call_kw["json"]
+        self.assertEqual(sent_body["activityId"], 25258714671)
+        self.assertEqual(sent_body["activityName"], "Short LIDL shopping")
+        self.assertEqual(len(sent_body["description"]), 2000)
+
+        # Adapter reads nested metadataDTO.description when top-level description is absent
+        adapter = GarminAdapter(unofficial_client=MagicMock())
+        pa = adapter._from_connect_json({
+            "activityId": 25258714671,
+            "activityName": "Short LIDL shopping",
+            "activityTypeDTO": {"typeKey": "hiking"},
+            "startTimeGMT": "2026-11-28 11:44:00",
+            "metadataDTO": {"description": "Existing Garmin Note"},
+        })
+        self.assertEqual(pa.description, "Existing Garmin Note")
+
 
 if __name__ == "__main__":
     unittest.main()

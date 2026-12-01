@@ -195,6 +195,8 @@
                     <label for="syncLimit" class="block text-sm font-medium text-gray-700 dark:text-gray-300">Limit scope:</label>
                     <select id="syncLimit" name="limit_days" class="h-10 px-3 border border-gray-200 dark:border-gray-600 bg-white dark:bg-gray-700 text-gray-900 dark:text-gray-100 rounded-lg text-sm">
                         <option value="{{ limits.this_week }}">This week</option>
+                        <option value="{{ limits.last_7_days }}">Last 7 days</option>
+                        <option value="{{ limits.last_14_days }}">Last 14 days</option>
                         <option value="{{ limits.this_month }}">This month</option>
                         <option value="{{ limits.last_month }}">Last month</option>
                         <option value="{{ limits.last_2_months }}">Last 2 months</option>

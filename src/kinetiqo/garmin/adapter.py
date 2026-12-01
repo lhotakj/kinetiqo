@@ -112,7 +112,11 @@ class GarminAdapter(ProviderAdapter):
             start_date=start_dt,
             sport=sport,
             name=str(raw.get("activityName") or raw.get("name") or "Garmin Activity"),
-            description=raw.get("description"),
+            description=(
+                raw.get("description")
+                or (raw.get("metadataDTO") or {}).get("description")
+                or (raw.get("summaryDTO") or {}).get("description")
+            ),
             commute=raw.get("commute"),
             visibility=str(vis) if vis else None,
             distance=float(raw.get("distance") or raw.get("distanceInMeters") or 0.0),
@@ -187,6 +191,20 @@ class GarminAdapter(ProviderAdapter):
                 start_offset += len(batch)
 
         return sorted(items_by_id.values(), key=lambda x: x.start_date, reverse=True)
+
+    def find_existing_activities(
+        self,
+        *,
+        after_epoch: int | None = None,
+        before_epoch: int | None = None,
+        limit: int | None = None,
+    ) -> list[ProviderActivity]:
+        """List existing Garmin activities for pre-upload deduplication."""
+        return self.list_activities(
+            after_epoch=after_epoch,
+            before_epoch=before_epoch,
+            limit=limit,
+        )
 
     def fetch_activity(
         self,

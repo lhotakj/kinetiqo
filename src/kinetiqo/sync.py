@@ -202,9 +202,32 @@ class SyncService:
             )
             if getattr(description_context, "last_weather_placeholder_missing", False):
                 return DESC_DEFERRED, None
+            internal_row_id = activity.get("internal_id")
             if new_description is None or new_description == existing_description:
+                if (
+                    existing_description
+                    and not str(activity.get("description") or "").strip()
+                    and isinstance(internal_row_id, int)
+                    and not isinstance(internal_row_id, bool)
+                    and hasattr(self.db, "update_activity_description")
+                ):
+                    activity["description"] = existing_description
+                    try:
+                        self.db.update_activity_description(internal_row_id, existing_description)
+                    except Exception as desc_err:
+                        logger.debug(f"Could not sync local description for activity {activity_id}: {desc_err}")
                 return DESC_UNCHANGED, None
             self.strava.update_activity_description(activity_id, new_description)
+            activity["description"] = new_description
+            if (
+                isinstance(internal_row_id, int)
+                and not isinstance(internal_row_id, bool)
+                and hasattr(self.db, "update_activity_description")
+            ):
+                try:
+                    self.db.update_activity_description(internal_row_id, new_description)
+                except Exception as desc_err:
+                    logger.debug(f"Could not persist updated description locally for activity {activity_id}: {desc_err}")
             logger.info(f"Updated Strava description for activity {activity_id}.")
             return DESC_UPDATED, None
         except requests.exceptions.HTTPError as e:
@@ -1379,6 +1402,9 @@ class SyncService:
                     except Exception as det_err:
                         logger.warning(f"Failed to fetch activity detail for {activity_id}: {det_err}")
 
+                if detail and detail.get("description") and not str(activity.get("description") or "").strip():
+                    activity["description"] = detail["description"]
+
                 if detail and (needs_new_trophies or (ach_count > 0 and not already_scanned)):
                     efforts = detail.get("segment_efforts", [])
                     t_dict = extract_trophies_from_segment_efforts(efforts) if efforts else {r: 0 for r in range(1, 11)}
@@ -1396,6 +1422,8 @@ class SyncService:
                 try:
                     written_id = self.db.write_activity(activity)
                     stream_internal_id = written_id if isinstance(written_id, int) else None
+                    if stream_internal_id is not None:
+                        activity["internal_id"] = stream_internal_id
                     if is_existing:
                         updated_count += 1
                     else:

@@ -585,7 +585,10 @@ class GarminUnofficialClient:
         """Fetch Connect JSON activity detail."""
         resp = self._connect_request("GET", f"/activity-service/activity/{garmin_activity_id}")
         if resp.status_code >= 400:
-            raise GarminApiError(f"Garmin Connect detail failed ({resp.status_code}) for {garmin_activity_id}.")
+            raise GarminApiError(
+                f"Garmin Connect detail failed ({resp.status_code}) for {garmin_activity_id}.",
+                status_code=resp.status_code,
+            )
         return resp.json() or {}
 
     def download_fit(self, garmin_activity_id: str) -> bytes | None:
@@ -675,10 +678,29 @@ class GarminUnofficialClient:
         successes = import_res.get("successes") or []
         if successes and isinstance(successes, list):
             ext_id = successes[0].get("internalId") or successes[0].get("externalId")
-            if ext_id is not None:
-                return str(ext_id)
-        if body.get("activityId"):
-            return str(body["activityId"])
+            if ext_id is not None and re.fullmatch(r"\d+", str(ext_id).strip()):
+                return str(ext_id).strip()
+        if body.get("activityId") is not None and re.fullmatch(r"\d+", str(body["activityId"]).strip()):
+            return str(body["activityId"]).strip()
+
+        upload_id = import_res.get("uploadId")
+        if upload_id is not None and re.fullmatch(r"\d+", str(upload_id).strip()):
+            uid_str = str(upload_id).strip()
+            for _poll in range(3):
+                time.sleep(0.75)
+                try:
+                    status_resp = self._connect_request("GET", f"/upload-service/upload/json/{uid_str}")
+                    if status_resp.status_code < 400 and getattr(status_resp, "content", None):
+                        status_body = status_resp.json() or {}
+                        st_res = status_body.get("detailedImportResult") or status_body
+                        st_succ = (st_res.get("successes") or []) if isinstance(st_res, dict) else []
+                        if st_succ and isinstance(st_succ, list):
+                            ext_id = st_succ[0].get("internalId") or st_succ[0].get("externalId")
+                            if ext_id is not None and re.fullmatch(r"\d+", str(ext_id).strip()):
+                                return str(ext_id).strip()
+                except Exception:
+                    break
+
         detail = _extract_upload_failure_detail(resp)
         if detail:
             raise GarminApiError(
@@ -696,7 +718,8 @@ class GarminUnofficialClient:
         if "name" in patch and patch["name"] is not None:
             payload["activityName"] = str(patch["name"])
         if "description" in patch and patch["description"] is not None:
-            payload["description"] = str(patch["description"])
+            # Garmin Connect Notes UI accepts up to 2000 characters
+            payload["description"] = str(patch["description"])[:2000]
         if "sport" in patch and patch["sport"]:
             from kinetiqo.providers.sport_mapping import kinetiqo_to_garmin_connect_type
 
@@ -708,6 +731,10 @@ class GarminUnofficialClient:
 
         if not payload:
             return {"updated": False}
+
+        gid_str = str(garmin_activity_id).strip()
+        if gid_str.isdigit():
+            payload["activityId"] = int(gid_str)
 
         resp = self._connect_request(
             "PUT",

@@ -1980,6 +1980,19 @@ class DatabaseRepository(ABC):
                 pass
             raise
 
+    def update_activity_description(self, activity_id: int, description: Optional[str]) -> None:
+        """Persist updated *description* on an activity row by internal ID."""
+        self._ensure_connected()
+        ph = "?" if self.db_type == "firebird" else "%s"
+        with self.conn.cursor() as cur:
+            cur.execute(
+                f"UPDATE {self._weather_ident('activities')} SET "
+                f"{self._weather_ident('description')} = {ph} "
+                f"WHERE {self._weather_ident('id')} = {ph}",
+                (description, int(activity_id)),
+            )
+        self.conn.commit()
+
     def list_failed_garmin_uploads(self, profile_id: int) -> List[Dict[str, Any]]:
         """Return failed Garmin upload records and tombstone-excluded activities for UI retry."""
         self._ensure_connected()

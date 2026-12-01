@@ -583,10 +583,116 @@ class MultiProviderSyncCoordinator:
             if before_epoch is not None
             else None
         )
+        garmin_acct_id = self._get_provider_account_id(profile_id, "garmin")
+        remote_dup_cache: list[ProviderActivity] | None = None
+
+        def _fetch_remote_garmin_candidates(
+            ts_rows: list[dict[str, Any]],
+            *,
+            allow_list_fallback: bool = False,
+            force_refresh: bool = False,
+        ) -> list[ProviderActivity]:
+            nonlocal remote_dup_cache
+            if remote_dup_cache is not None and not force_refresh:
+                return remote_dup_cache
+            ts_vals = [_activity_start_timestamp(c) for c in ts_rows if _activity_start_timestamp(c) > 0]
+            lookup_after = int(min(ts_vals) - 86400) if ts_vals else (after_epoch - 86400 if after_epoch else None)
+            lookup_before = int(max(ts_vals) + 86400) if ts_vals else (before_epoch + 86400 if before_epoch else None)
+            items: Any = None
+            try:
+                if hasattr(adapter, "find_existing_activities"):
+                    probe = adapter.find_existing_activities(after_epoch=lookup_after, before_epoch=lookup_before)
+                    if isinstance(probe, list):
+                        items = probe
+                if items is None and allow_list_fallback and hasattr(adapter, "list_activities"):
+                    probe = adapter.list_activities(after_epoch=lookup_after, before_epoch=lookup_before)
+                    if isinstance(probe, list):
+                        items = probe
+            except Exception as lookup_err:
+                logger.debug("Garmin pre-upload duplicate lookup skipped: %s", lookup_err)
+                items = []
+            if isinstance(items, list):
+                remote_dup_cache = items
+            elif allow_list_fallback:
+                remote_dup_cache = []
+            return remote_dup_cache or []
+
+        def _lookup_existing_garmin_id(
+            target_act: dict[str, Any],
+            *,
+            ts_rows: list[dict[str, Any]] | None = None,
+            allow_list_fallback: bool = False,
+            force_refresh: bool = False,
+        ) -> str | None:
+            remote_items = _fetch_remote_garmin_candidates(
+                ts_rows if ts_rows is not None else [target_act],
+                allow_list_fallback=allow_list_fallback,
+                force_refresh=force_refresh,
+            )
+            if not remote_items:
+                return None
+            act_probe = dict(target_act)
+            act_probe.pop("garmin_activity_id", None)
+
+            # 1. Exact configured matching pass
+            best_id: str | None = None
+            best_score = 0.0
+            for r_item in remote_items:
+                cand = score_match_candidate(r_item, act_probe, settings.matching)
+                if cand is not None and cand.score >= best_score:
+                    best_score = cand.score
+                    best_id = str(r_item.external_id)
+            if best_id and best_score >= min(float(settings.matching.confidence_threshold), 0.7):
+                return best_id
+
+            # 2. Outbound anti-duplication pass (handles Strava vs Garmin 1-3 min start/GPS lock drift)
+            relaxed_matching = settings.matching.model_copy(
+                update={
+                    "start_tolerance_seconds": max(int(settings.matching.start_tolerance_seconds), 180),
+                    "end_tolerance_seconds": max(int(settings.matching.end_tolerance_seconds), 240),
+                }
+            )
+            best_relaxed_id: str | None = None
+            best_relaxed_rank = -1.0
+            for r_item in remote_items:
+                cand = score_match_candidate(r_item, act_probe, relaxed_matching)
+                if cand is None:
+                    continue
+                if cand.distance_diff_pct <= 5.0 and cand.duration_diff_pct <= 15.0:
+                    if cand.score >= 0.60 or cand.time_diff_s <= 180.0:
+                        existing_owner = (
+                            self.repo.get_activity_id_by_garmin_id(profile_id, str(r_item.external_id))
+                            if hasattr(self.repo, "get_activity_id_by_garmin_id")
+                            else None
+                        )
+                        unowned_bonus = 0.2 if not (isinstance(existing_owner, int) and not isinstance(existing_owner, bool)) else 0.0
+                        rank = cand.score + unowned_bonus
+                        if rank > best_relaxed_rank:
+                            best_relaxed_rank = rank
+                            best_relaxed_id = str(r_item.external_id)
+            return best_relaxed_id
+
+        def _clear_pending_failed_assoc(activity_id: int) -> None:
+            if not hasattr(self.repo, "upsert_provider_activity_association"):
+                return
+            if hasattr(self.repo, "get_provider_activity_association"):
+                pending_assoc = self.repo.get_provider_activity_association(
+                    garmin_acct_id, f"pending:{activity_id}"
+                )
+                if isinstance(pending_assoc, dict) and pending_assoc.get("sync_status") == "failed":
+                    self.repo.upsert_provider_activity_association(
+                        profile_id=profile_id,
+                        provider_account_id=garmin_acct_id,
+                        provider="garmin",
+                        external_activity_id=f"pending:{activity_id}",
+                        activity_id=activity_id,
+                        sync_status="synced",
+                        retry_count=0,
+                        last_error=None,
+                    )
 
         # 1. Upload local activities missing garmin_activity_id from latest to earliest (respecting tombstone, retries & sync window)
         if can_upload:
-            garmin_acct_id = self._get_provider_account_id(profile_id, "garmin")
             if hasattr(self.repo, "list_activities_missing_garmin"):
                 missing_kwargs: dict[str, Any] = {"max_retries": g_cfg.retry_limit}
                 if start_after_dt is not None:
@@ -606,51 +712,61 @@ class MultiProviderSyncCoordinator:
             )
             uploads_done = 0
             total_cands = len(candidates)
-            remote_dup_cache: list[ProviderActivity] | None = None
 
-            def _lookup_existing_garmin_id(target_act: dict[str, Any]) -> str | None:
-                nonlocal remote_dup_cache
-                if remote_dup_cache is None:
-                    ts_vals = [_activity_start_timestamp(c) for c in candidates if _activity_start_timestamp(c) > 0]
-                    lookup_after = int(min(ts_vals) - 86400) if ts_vals else (after_epoch - 86400 if after_epoch else None)
-                    lookup_before = int(max(ts_vals) + 86400) if ts_vals else (before_epoch + 86400 if before_epoch else None)
-                    try:
-                        items = adapter.list_activities(after_epoch=lookup_after, before_epoch=lookup_before)
-                        remote_dup_cache = items if isinstance(items, list) else []
-                    except Exception as lookup_err:
-                        logger.debug("Duplicate Garmin lookup skipped: %s", lookup_err)
-                        remote_dup_cache = []
-                best_id: str | None = None
-                best_score = 0.0
-                act_probe = dict(target_act)
-                act_probe.pop("garmin_activity_id", None)
-                for r_item in remote_dup_cache:
-                    cand = score_match_candidate(r_item, act_probe, settings.matching)
-                    if cand is not None and cand.score >= best_score:
-                        best_score = cand.score
-                        best_id = str(r_item.external_id)
-                if best_id and best_score >= min(float(settings.matching.confidence_threshold), 0.7):
-                    return best_id
-                return None
-
-            def _clear_pending_failed_assoc(activity_id: int) -> None:
-                if not hasattr(self.repo, "upsert_provider_activity_association"):
-                    return
-                if hasattr(self.repo, "get_provider_activity_association"):
-                    pending_assoc = self.repo.get_provider_activity_association(
-                        garmin_acct_id, f"pending:{activity_id}"
+            def _record_or_link_duplicate(
+                *,
+                idx: int,
+                act: dict[str, Any],
+                act_id: int,
+                linked_ext_id: str | None,
+                action_label: str,
+            ) -> str:
+                if linked_ext_id:
+                    existing_owner_id = (
+                        self.repo.get_activity_id_by_garmin_id(profile_id, linked_ext_id)
+                        if hasattr(self.repo, "get_activity_id_by_garmin_id")
+                        else None
                     )
-                    if isinstance(pending_assoc, dict) and pending_assoc.get("sync_status") == "failed":
+                    if (
+                        isinstance(existing_owner_id, int)
+                        and not isinstance(existing_owner_id, bool)
+                        and existing_owner_id != act_id
+                    ):
+                        if hasattr(self.repo, "set_activity_garmin_link"):
+                            self.repo.set_activity_garmin_link(
+                                profile_id, act_id, None, sync_state="duplicate_at_target"
+                            )
+                        _clear_pending_failed_assoc(act_id)
+                        stats["duplicate_linked"] += 1
+                        return (
+                            f"Garmin upload [{idx}/{total_cands}] #{act_id} ({act.get('name', '')}) "
+                            f"-> duplicate (Garmin {linked_ext_id} already linked to #{existing_owner_id})"
+                        )
+
+                    if hasattr(self.repo, "set_activity_garmin_link"):
+                        self.repo.set_activity_garmin_link(
+                            profile_id, act_id, linked_ext_id, sync_state="synced"
+                        )
+                    if hasattr(self.repo, "upsert_provider_activity_association"):
                         self.repo.upsert_provider_activity_association(
                             profile_id=profile_id,
                             provider_account_id=garmin_acct_id,
                             provider="garmin",
-                            external_activity_id=f"pending:{activity_id}",
-                            activity_id=activity_id,
+                            external_activity_id=linked_ext_id,
+                            activity_id=act_id,
                             sync_status="synced",
-                            retry_count=0,
-                            last_error=None,
                         )
+                        _clear_pending_failed_assoc(act_id)
+                    stats["duplicate_linked"] += 1
+                    return f"Garmin upload [{idx}/{total_cands}] #{act_id} ({act.get('name', '')}) -> {action_label} ({linked_ext_id})"
+
+                if hasattr(self.repo, "set_activity_garmin_link"):
+                    self.repo.set_activity_garmin_link(
+                        profile_id, act_id, None, sync_state="duplicate_at_target"
+                    )
+                _clear_pending_failed_assoc(act_id)
+                stats["duplicate_linked"] += 1
+                return f"Garmin upload [{idx}/{total_cands}] #{act_id} ({act.get('name', '')}) -> duplicate on Garmin (no ID returned; skipped)"
 
             for idx, act in enumerate(candidates, 1):
                 if should_stop and should_stop():
@@ -664,6 +780,18 @@ class MultiProviderSyncCoordinator:
                     uploads_done += 1
                     continue
 
+                # Pre-upload anti-duplication match against existing Garmin activities
+                pre_matched_gid = _lookup_existing_garmin_id(act, ts_rows=candidates, allow_list_fallback=False)
+                if pre_matched_gid:
+                    yield _record_or_link_duplicate(
+                        idx=idx,
+                        act=act,
+                        act_id=act_id,
+                        linked_ext_id=pre_matched_gid,
+                        action_label="matched existing",
+                    )
+                    continue
+
                 streams = self._normalize_existing_streams(act_id)
                 attempts = max(1, int(g_cfg.retry_limit) + 1)
                 last_err = ""
@@ -673,6 +801,22 @@ class MultiProviderSyncCoordinator:
                         stats["stopped"] = True
                         return stats
                     try:
+                        if attempt > 0:
+                            # Before retrying a failed/ambiguous upload, re-check Garmin Connect so we never create a second copy
+                            retry_gid = _lookup_existing_garmin_id(
+                                act, ts_rows=candidates, allow_list_fallback=True, force_refresh=True
+                            )
+                            if retry_gid:
+                                yield _record_or_link_duplicate(
+                                    idx=idx,
+                                    act=act,
+                                    act_id=act_id,
+                                    linked_ext_id=retry_gid,
+                                    action_label="matched existing",
+                                )
+                                succeeded = True
+                                break
+
                         # Validate encoded FIT before network call
                         sport = str(act.get("sport") or act.get("type") or "Workout")
                         g_sport, g_sub = kinetiqo_to_garmin_fit_sport(sport)
@@ -683,32 +827,20 @@ class MultiProviderSyncCoordinator:
                         uploads_done += 1
                         linked_ext_id = res.duplicate_existing_id if res.status == "duplicate_linked" else res.external_id
                         if res.status == "duplicate_linked" and not linked_ext_id:
-                            linked_ext_id = _lookup_existing_garmin_id(act)
+                            linked_ext_id = _lookup_existing_garmin_id(act, ts_rows=candidates, allow_list_fallback=True)
+
+                        if res.status == "duplicate_linked":
+                            yield _record_or_link_duplicate(
+                                idx=idx,
+                                act=act,
+                                act_id=act_id,
+                                linked_ext_id=linked_ext_id,
+                                action_label="duplicate linked",
+                            )
+                            succeeded = True
+                            break
 
                         if linked_ext_id:
-                            existing_owner_id = (
-                                self.repo.get_activity_id_by_garmin_id(profile_id, linked_ext_id)
-                                if hasattr(self.repo, "get_activity_id_by_garmin_id")
-                                else None
-                            )
-                            if (
-                                isinstance(existing_owner_id, int)
-                                and not isinstance(existing_owner_id, bool)
-                                and existing_owner_id != act_id
-                            ):
-                                if hasattr(self.repo, "set_activity_garmin_link"):
-                                    self.repo.set_activity_garmin_link(
-                                        profile_id, act_id, None, sync_state="duplicate_at_target"
-                                    )
-                                _clear_pending_failed_assoc(act_id)
-                                stats["duplicate_linked"] += 1
-                                yield (
-                                    f"Garmin upload [{idx}/{total_cands}] #{act_id} ({act.get('name', '')}) "
-                                    f"-> duplicate (Garmin {linked_ext_id} already linked to #{existing_owner_id})"
-                                )
-                                succeeded = True
-                                break
-
                             if hasattr(self.repo, "set_activity_garmin_link"):
                                 self.repo.set_activity_garmin_link(
                                     profile_id, act_id, linked_ext_id, sync_state="synced"
@@ -723,23 +855,8 @@ class MultiProviderSyncCoordinator:
                                     sync_status="synced",
                                 )
                                 _clear_pending_failed_assoc(act_id)
-                            if res.status == "duplicate_linked":
-                                stats["duplicate_linked"] += 1
-                                yield f"Garmin upload [{idx}/{total_cands}] #{act_id} ({act.get('name', '')}) -> duplicate linked ({linked_ext_id})"
-                            else:
-                                stats["uploaded"] += 1
-                                yield f"Garmin upload [{idx}/{total_cands}] #{act_id} ({act.get('name', '')}) -> uploaded ({linked_ext_id})"
-                            succeeded = True
-                            break
-
-                        if res.status == "duplicate_linked":
-                            if hasattr(self.repo, "set_activity_garmin_link"):
-                                self.repo.set_activity_garmin_link(
-                                    profile_id, act_id, None, sync_state="duplicate_at_target"
-                                )
-                            _clear_pending_failed_assoc(act_id)
-                            stats["duplicate_linked"] += 1
-                            yield f"Garmin upload [{idx}/{total_cands}] #{act_id} ({act.get('name', '')}) -> duplicate on Garmin (no ID returned; skipped)"
+                            stats["uploaded"] += 1
+                            yield f"Garmin upload [{idx}/{total_cands}] #{act_id} ({act.get('name', '')}) -> uploaded ({linked_ext_id})"
                             succeeded = True
                             break
                     except GarminRateLimitError as rate_err:
@@ -810,12 +927,87 @@ class MultiProviderSyncCoordinator:
                     stats["stopped"] = True
                     return stats
                 gid = str(row["garmin_activity_id"])
+                local_row_id = int(row["id"]) if row.get("id") is not None else 0
                 try:
-                    remote_raw = (
-                        adapter.unofficial_client.get_activity_summary(gid)
-                        if adapter.unofficial_client is not None
-                        else {}
-                    )
+                    if (
+                        not dry_run
+                        and k2g.metadata.get("description") not in ("target", "skip")
+                        and not str(row.get("description") or "").strip()
+                        and row.get("strava_activity_id")
+                        and self.strava_adapter is not None
+                    ):
+                        strava_client = getattr(self.strava_adapter, "client", None)
+                        detail_fn = getattr(strava_client, "get_activity_detail", None) or getattr(
+                            strava_client, "get_activity", None
+                        )
+                        if callable(detail_fn):
+                            try:
+                                s_detail = detail_fn(row["strava_activity_id"])
+                                s_desc = s_detail.get("description") if isinstance(s_detail, dict) else None
+                                if isinstance(s_desc, str) and s_desc.strip():
+                                    row["description"] = s_desc
+                                    if local_row_id and hasattr(self.repo, "update_activity_description"):
+                                        self.repo.update_activity_description(local_row_id, row["description"])
+                            except Exception as desc_err:
+                                logger.debug(
+                                    "Could not backfill Strava description for local #%s: %s",
+                                    local_row_id,
+                                    desc_err,
+                                )
+
+                    try:
+                        remote_raw = (
+                            adapter.unofficial_client.get_activity_summary(gid)
+                            if adapter.unofficial_client is not None
+                            else {}
+                        )
+                    except GarminApiError as detail_err:
+                        is_404 = getattr(detail_err, "status_code", None) == 404 or "(404)" in str(detail_err)
+                        if not is_404 or dry_run:
+                            raise
+                        replacement_gid = _lookup_existing_garmin_id(
+                            row,
+                            ts_rows=linked_rows,
+                            allow_list_fallback=True,
+                        )
+                        existing_owner = (
+                            self.repo.get_activity_id_by_garmin_id(profile_id, replacement_gid)
+                            if replacement_gid and hasattr(self.repo, "get_activity_id_by_garmin_id")
+                            else None
+                        )
+                        owner_conflict = (
+                            isinstance(existing_owner, int)
+                            and not isinstance(existing_owner, bool)
+                            and existing_owner != local_row_id
+                        )
+                        if replacement_gid and replacement_gid != gid and not owner_conflict:
+                            old_gid = gid
+                            gid = replacement_gid
+                            if local_row_id and hasattr(self.repo, "set_activity_garmin_link"):
+                                self.repo.set_activity_garmin_link(
+                                    profile_id, local_row_id, gid, sync_state="synced"
+                                )
+                            if local_row_id and hasattr(self.repo, "upsert_provider_activity_association"):
+                                self.repo.upsert_provider_activity_association(
+                                    profile_id=profile_id,
+                                    provider_account_id=garmin_acct_id,
+                                    provider="garmin",
+                                    external_activity_id=gid,
+                                    activity_id=local_row_id,
+                                    sync_status="synced",
+                                )
+                                _clear_pending_failed_assoc(local_row_id)
+                            stats["duplicate_linked"] += 1
+                            yield f"Garmin metadata: relinked #{local_row_id} ({row.get('name', '')}) from missing {old_gid} -> {gid}"
+                            remote_raw = (
+                                adapter.unofficial_client.get_activity_summary(gid)
+                                if adapter.unofficial_client is not None
+                                else {}
+                            )
+                        else:
+                            if local_row_id and hasattr(self.repo, "mark_garmin_deleted_at_target"):
+                                self.repo.mark_garmin_deleted_at_target(profile_id, local_row_id)
+                            raise detail_err
                     if not remote_raw:
                         continue
                     remote_pa = adapter._from_connect_json(remote_raw)
