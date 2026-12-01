@@ -919,7 +919,7 @@
             <output id="match-end-tol-value" for="match-end-tol" class="text-xs tabular-nums text-gray-600 dark:text-gray-300"></output>
         </div>
         <input id="match-end-tol" data-range-output="s" type="range" min="0" max="600" step="5" class="w-full accent-orange-600">
-        <p class="text-[11px] text-gray-500 dark:text-gray-400">Maximum end-time drift (default 120 seconds).</p>
+        <p class="text-[11px] text-gray-500 dark:text-gray-400">If end drift exceeds this value, a candidate is rejected only when duration difference also exceeds its cutoff. 0 disables this check (default 120 seconds).</p>
     </div>
 <div>
         <div class="flex items-center justify-between gap-2 mb-1">
@@ -935,7 +935,7 @@
             <output id="match-max-duration-value" for="match-max-duration" class="text-xs tabular-nums text-gray-600 dark:text-gray-300"></output>
         </div>
         <input id="match-max-duration" data-range-output="%" type="range" min="0" max="50" step="1" class="w-full accent-orange-600">
-        <p class="text-[11px] text-gray-500 dark:text-gray-400">General candidate duration threshold (default 25%).</p>
+        <p class="text-[11px] text-gray-500 dark:text-gray-400">Duration cutoff used together with end-time drift; not a standalone rejection (default 25%).</p>
     </div>
 <div>
         <div class="flex items-center justify-between gap-2 mb-1">
