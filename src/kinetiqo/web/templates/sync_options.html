@@ -53,10 +53,6 @@
         position: relative;
         z-index: 1;
     }
-    .sync-order-flow-list .sync-order-item {
-        position: relative;
-        z-index: 1;
-    }
     .sync-order-flow-list .sync-order-connector {
         position: absolute;
         left: 50%;
@@ -83,12 +79,6 @@
         border-right: 2px solid var(--workflow-line);
         border-bottom: 2px solid var(--workflow-line);
         transform: rotate(45deg);
-    }
-    @media (prefers-reduced-motion: no-preference) {
-        .sync-order-flow-list .sync-order-item::before,
-        .sync-order-flow-list .sync-order-item::after {
-            transition: border-color .15s ease;
-        }
     }
 </style>
 {% endblock %}
