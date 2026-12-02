@@ -2,6 +2,87 @@
 
 {% block head %}
 <script src="{{ url_for('static', filename='vendor/sortable/sortable-1.15.7.min.js', v=app_version) }}"></script>
+<style>
+    /* Jira-style, strictly serial workflow path. The cards themselves remain sortable. */
+    .sync-order-flow-list {
+        --workflow-line: #94a3b8;
+        --workflow-node-bg: #f8fafc;
+        --workflow-node-border: #94a3b8;
+        position: relative;
+        overflow: visible;
+    }
+    .dark .sync-order-flow-list {
+        --workflow-line: #64748b;
+        --workflow-node-bg: #1f2937;
+        --workflow-node-border: #64748b;
+    }
+    .sync-order-flow-list::before,
+    .sync-order-flow-list::after {
+        align-self: center;
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        min-width: 76px;
+        min-height: 25px;
+        padding: 3px 12px;
+        border: 1px solid var(--workflow-node-border);
+        border-radius: 9999px;
+        background: var(--workflow-node-bg);
+        color: #64748b;
+        font-size: 10px;
+        font-weight: 700;
+        letter-spacing: .08em;
+        line-height: 1;
+        z-index: 1;
+    }
+    .sync-order-flow-list::before {
+        content: "NEW";
+        margin-bottom: 12px;
+    }
+    .sync-order-flow-list::after {
+        content: "END";
+        margin-top: 12px;
+    }
+    .sync-order-flow-list.is-empty::after {
+        display: none;
+    }
+    .sync-order-flow-list.is-empty::before {
+        margin-bottom: 0;
+    }
+    .sync-order-flow-list .sync-order-item {
+        position: relative;
+        z-index: 1;
+    }
+    .sync-order-flow-list .sync-order-item::before {
+        content: "";
+        position: absolute;
+        z-index: -1;
+        left: 50%;
+        top: -13px;
+        height: 12px;
+        border-left: 2px solid var(--workflow-line);
+        transform: translateX(-50%);
+        pointer-events: none;
+    }
+    .sync-order-flow-list .sync-order-item::after {
+        content: "";
+        position: absolute;
+        left: 50%;
+        top: -5px;
+        width: 7px;
+        height: 7px;
+        border-right: 2px solid var(--workflow-line);
+        border-bottom: 2px solid var(--workflow-line);
+        transform: translateX(-50%) rotate(45deg);
+        pointer-events: none;
+    }
+    @media (prefers-reduced-motion: no-preference) {
+        .sync-order-flow-list .sync-order-item::before,
+        .sync-order-flow-list .sync-order-item::after {
+            transition: border-color .15s ease;
+        }
+    }
+</style>
 {% endblock %}
 
 {% block content %}
@@ -471,7 +552,7 @@
                     <span class="text-[11px] text-gray-500 dark:text-gray-400">Runs top → bottom</span>
                 </div>
                 <div id="sync-order-active-list"
-                    class="sync-order-dropzone flex flex-col gap-2.5 min-h-[200px] p-3 rounded-xl border border-dashed"
+                    class="sync-order-dropzone sync-order-flow-list flex flex-col gap-2.5 min-h-[200px] p-3 rounded-xl border border-dashed"
                     role="list" aria-label="Active sync workflow order">
                     <div id="sync-order-active-empty"
                         class="hidden text-center py-8 text-xs text-gray-500 dark:text-gray-400 select-none">
@@ -1459,6 +1540,7 @@
             const activeItems = Array.from(activeList.querySelectorAll('.sync-order-item[data-direction]'));
             const availItems = Array.from(availList.querySelectorAll('.sync-order-item[data-direction]'));
 
+            activeList.classList.toggle('is-empty', activeItems.length === 0);
             document.getElementById('sync-order-active-empty')?.classList.toggle('hidden', activeItems.length > 0);
             document.getElementById('sync-order-available-empty')?.classList.toggle('hidden', availItems.length > 0);
 
