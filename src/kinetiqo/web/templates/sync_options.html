@@ -37,11 +37,11 @@
     }
     .sync-order-flow-list::before {
         content: "NEW";
-        margin-bottom: 12px;
+        margin-bottom: 0;
     }
     .sync-order-flow-list::after {
         content: "END";
-        margin-top: 12px;
+        margin-top: 0;
     }
     .sync-order-flow-list.is-empty::after {
         display: none;
@@ -53,10 +53,11 @@
         position: relative;
         z-index: 1;
     }
-    .sync-order-flow-list .sync-order-item::before {
+    /* The first step receives the incoming connector from NEW. */
+    .sync-order-flow-list .sync-order-item:nth-child(2)::before {
         content: "";
         position: absolute;
-        z-index: -1;
+        z-index: 2;
         left: 50%;
         top: -13px;
         height: 12px;
@@ -64,9 +65,10 @@
         transform: translateX(-50%);
         pointer-events: none;
     }
-    .sync-order-flow-list .sync-order-item::after {
+    .sync-order-flow-list .sync-order-item:nth-child(2)::after {
         content: "";
         position: absolute;
+        z-index: 2;
         left: 50%;
         top: -5px;
         width: 7px;
@@ -75,6 +77,23 @@
         border-bottom: 2px solid var(--workflow-line);
         transform: translateX(-50%) rotate(45deg);
         pointer-events: none;
+    }
+    /* Each card emits one downward connector; the final one reaches END. */
+    .sync-order-flow-list .sync-order-item::after {
+        content: "";
+        position: absolute;
+        z-index: 2;
+        left: 50%;
+        bottom: -13px;
+        height: 12px;
+        width: 7px;
+        border-left: 2px solid var(--workflow-line);
+        border-bottom: 2px solid var(--workflow-line);
+        transform: translateX(-50%);
+        pointer-events: none;
+    }
+    .sync-order-flow-list .sync-order-item:last-of-type::after {
+        height: 12px;
     }
     @media (prefers-reduced-motion: no-preference) {
         .sync-order-flow-list .sync-order-item::before,
