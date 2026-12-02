@@ -149,7 +149,7 @@ class TestSyncSettings(unittest.TestCase):
 
     def test_defaults_and_invariants(self):
         settings = default_sync_settings(strava_enabled=False)
-        self.assertEqual(settings.schema_version, 1)
+        self.assertEqual(settings.schema_version, 2)
         self.assertEqual(settings.ai_data_source, "garmin_mcp")
         self.assertTrue(settings.providers.garmin.enabled)
         self.assertFalse(settings.providers.strava.enabled)
@@ -157,6 +157,9 @@ class TestSyncSettings(unittest.TestCase):
         self.assertFalse(settings.directions.kinetiqo_to_garmin.replace_existing_garmin_fit)
         self.assertEqual(settings.providers.garmin.max_uploads_per_run, 25)
         self.assertEqual(settings.providers.garmin.upload_delay_seconds, 2.0)
+        self.assertTrue(settings.step_options.add_weather_info.skip_on_full_sync)
+        self.assertFalse(settings.step_options.add_weather_info.resync_weather)
+        self.assertFalse(settings.step_options.run_agent.retrigger_ai_agents)
         self.assertEqual(
             settings.sync_order,
             [
@@ -165,6 +168,7 @@ class TestSyncSettings(unittest.TestCase):
                 "kinetiqo_to_garmin",
                 "add_weather_info",
                 "run_agent",
+                "update_strava_description",
             ],
         )
 
@@ -183,7 +187,25 @@ class TestSyncSettings(unittest.TestCase):
         })
         self.assertEqual(
             migrated.sync_order,
-            ["strava_to_kinetiqo", "kinetiqo_to_garmin", "garmin_to_kinetiqo", "add_weather_info", "run_agent"],
+            [
+                "strava_to_kinetiqo",
+                "kinetiqo_to_garmin",
+                "garmin_to_kinetiqo",
+                "add_weather_info",
+                "run_agent",
+                "update_strava_description",
+            ],
+        )
+
+        # v1 schema_version payloads migrate once to include update_strava_description
+        migrated_v1 = SyncSettings.model_validate({
+            "schema_version": 1,
+            "sync_order": ["garmin_to_kinetiqo", "strava_to_kinetiqo", "add_weather_info", "run_agent"],
+        })
+        self.assertEqual(migrated_v1.schema_version, 2)
+        self.assertEqual(
+            migrated_v1.sync_order,
+            ["garmin_to_kinetiqo", "strava_to_kinetiqo", "add_weather_info", "run_agent", "update_strava_description"],
         )
 
         # Reject duplicate, unknown, or non-list sync_order

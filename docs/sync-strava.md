@@ -20,7 +20,7 @@
   - **Fast Sync**: Queries Strava activities starting two days prior to the latest local activity timestamp (minus midnight rounding) to catch late edits and recent deletions within a minimal API budget.
   - **Full Sync**: Audits full history or scoped `--period` windows, backfilling streams and up to 10 historical segment trophy scans per run (`MAX_NEW_TROPHY_FETCHES = 10`).
 - **Safe External-ID Mapping (`strava_activity_id`)**: Compares Strava API activity IDs strictly against `activities.strava_activity_id` (via `get_synced_strava_id_map()`), preventing unchanged Strava workouts from being treated as stale and deleted/re-downloaded, and protecting Garmin-only workouts (`strava_activity_id IS NULL`) from Strava stale deletion checks.
-- **Optional Strava Description Updates (`UPDATE_STRAVA_*`)**: Renders per-sport statistics blocks, weather placeholders, and cached/retriggered AI Agent outputs onto Strava descriptions when enabled (see [docs/UPDATE_STRAVA.md](UPDATE_STRAVA.md)).
+- **Optional Strava Description Updates (`Update Strava description` workflow step / `UPDATE_STRAVA_*`)**: Configured as a standalone step (`update_strava_description`) in **Sync Order** (placed after `Add weather info` and `Run agent` by default). Renders per-sport statistics blocks, weather placeholders, and cached/retriggered AI Agent outputs onto Strava descriptions when enabled (see [docs/UPDATE_STRAVA.md](UPDATE_STRAVA.md)).
 
 ---
 

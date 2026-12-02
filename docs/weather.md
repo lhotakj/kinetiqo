@@ -13,7 +13,7 @@
 - **Monochromatic Skin-Adaptive Weather Column (`/activities`)**: Displays thermometer icon, min-max/steady temperature (`14-20°C` / `18°C`), condition icon (duration-weighted with severe condition promotion), rotated wind direction arrow, gusts (`>= 10 m/s` or `>= spd + 3 m/s`), and precipitation accumulations (`Rain (1.8mm)`).
 - **Route-Relative Headwind Calculation**: Computes travel bearing from GPS track coordinates vs. wind vector direction to report headwind percentage.
 - **Privacy-First Zero Coordinate Persistence**: Coordinates are transmitted transiently to Visual Crossing in UTC and never stored in weather JSON documents, logs, or MCP/AI payloads.
-- **Unconfigured Key Safeguards**: When `VISUAL_CROSSING_API_KEY` is unset, "Fetch weather data" and "Resync weather" UI toggles are disabled/unchecked with explicit `(i)` alerts, and server sync endpoints ignore weather enrichment.
+- **Workflow Single Source of Truth & Quota Safeguards**: Weather enrichment runs whenever `Add weather info` (`add_weather_info`) is present in **Active Workflow** (`sync_order`). Its step flags — `Skip on Full Sync` (default `true`, protecting the 1,000/day Visual Crossing quota) and `Overwrite cached weather` (`resync_weather`, default `false`) — are stored permanently in the user profile (`SyncSettings.step_options.add_weather_info`) and editable on both `/sync-options` and `/fastsync` / `/fullsync` (read-only while a sync is running). When `VISUAL_CROSSING_API_KEY` is unset, `Add weather info` is locked in Available Actions and server sync endpoints skip weather enrichment.
 
 ---
 
@@ -51,8 +51,9 @@
 |---|---|---|
 | `/activities` | GET | Grid with toggleable, numerically sortable (`weather-temp`) Weather column |
 | `/api/activities` | GET | Includes structured `weather` telemetry payload per workout |
-| `/fastsync`, `/fullsync` | GET | Displays weather checkboxes (auto-disabled if key missing) |
-| `/sync/start/<type>` | POST | Launches sync passing weather & resync preferences |
+| `/fastsync`, `/fullsync` | GET | Displays `Add weather info` step card with profile-persisted `Skip on Full Sync` & `Overwrite cached weather` flags |
+| `/api/sync-options/step-options` | PUT | Persists `add_weather_info` and `run_agent` step flags to `profile.sync_settings_json` (read-only `409` during sync) |
+| `/sync/start/<type>` | POST | Launches sync resolving weather & resync behavior from `SyncSettings` |
 
 ```bash
 # Backfill scalar weather columns from cached raw JSON

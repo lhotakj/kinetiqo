@@ -9,8 +9,8 @@
 
 ## 1. Functional Overview
 
-- **Multi-Provider Execution Pipeline**: Coordinates 5 independent steps — `Garmin → Kinetiqo`, `Strava → Kinetiqo` (one-way download), `Kinetiqo → Garmin` (latest-to-earliest outbound FIT/metadata backport), `Add weather info`, and `Run agent` (AI enrichment) — in the user-configured `sync_order` persisted under `profile.sync_settings_json` and respected across Web UI, CLI, MCP, and Scheduler runs.
-- **Two-Column Sync Page & Read-Only Sync Order**: Both `/fastsync` and `/fullsync` split the top panel into a read-only **Sync Order** workflow card (`#sync-directions-summary`, stacked top-to-bottom with Visual Crossing logo, matching colored step badges/arrows, and harmonized `Active` status pills) on the left and **Sync Controls** (`#sync-controls-panel`) on the right.
+- **Multi-Provider Execution Pipeline**: Coordinates 6 independent steps — `Garmin → Kinetiqo`, `Strava → Kinetiqo` (one-way download), `Kinetiqo → Garmin` (latest-to-earliest outbound FIT/metadata backport), `Add weather info`, `Run agent` (AI enrichment), and `Update Strava description` — in the user-configured `sync_order` persisted under `profile.sync_settings_json` and respected across Web UI, CLI, MCP, and Scheduler runs.
+- **Split 1/3 + 2/3 Sync Page & Step Levers**: Both `/fastsync` and `/fullsync` use a responsive `.sync-page-grid` layout: the **left column (1/3 width)** combines **Sync Controls** (`#sync-controls-panel`) and the vertical **Sync Order** workflow (`#sync-directions-summary`, displaying `START` → steps → `END` flow arrows shared via `sync_workflow.js` / `common.css`), while the **right column (2/3 width)** hosts the **Sync Status** SSE log progress panel (`#sync-status-panel`, `#sync-log-area`, `.sync-log-scroll`) with horizontal overflow truncation (`...`). Each active workflow card on the Sync page includes an on/off lever toggle (`step_enabled` in `sync_settings_json`, Web UI only — CLI always runs saved settings without lever flags), inline per-step options without divider lines or `Active` lozenges, a live glowing highlight while executing (`#sync-step-states-marker`), and total step duration shown beneath the lever upon completion. Per-step flags — `Add weather info` (`Skip on Full Sync`, `Overwrite cached weather`), `Run agent` (`Retrigger AI agents`), and `step_enabled` — are stored in the user profile (`sync_settings_json`) and become read-only while a sync job is running.
 - **Fast Sync vs. Full Sync (Unified Time Window)**:
   - **Fast Sync**: Computes a single pre-sync time window (`_compute_sync_after_window()`, starting at `day prior to latest` minus midnight rounding) and applies it uniformly across Strava ingestion, Garmin inbound/outbound (`garmin_to_kinetiqo` and `kinetiqo_to_garmin`), `Add weather info`, and `Run agent`.
   - **Full Sync**: Full-history or `--period` / `limit_days` reconciliation updating metadata, missing streams, trophies, and database statistics across the same shared window (`No Limit` runs full history).
@@ -42,11 +42,11 @@ Per-activity progress output uses normalized status tags:
 
 | Component | Path | Key Symbols |
 |---|---|---|
-| Unified Sync Service | `src/kinetiqo/sync.py` | `SyncService`, `sync()`, `_compute_sync_after_window()`, `_run_garmin_direction_step()`, `_run_weather_step()`, `_run_agent_step()` |
+| Unified Sync Service | `src/kinetiqo/sync.py` | `SyncService`, `sync()`, `_compute_sync_after_window()`, `_step_begin()`, `_step_end()`, `_is_step_enabled()`, `_run_garmin_direction_step()`, `_run_weather_step()`, `_run_agent_step()`, `_run_update_strava_description_step()` |
 | Bidirectional Coordinator | `src/kinetiqo/multi_sync.py` | `MultiProviderSyncCoordinator`, `_ingest_provider()`, `_run_kinetiqo_to_garmin()`, `_is_non_retryable_upload_error()` |
 | DB-Locked Scheduler | `src/kinetiqo/scheduler.py` | `SyncScheduler`, `evaluate_once()`, `cron_matches()` |
-| SSE Progress & Job Store | `src/kinetiqo/web/progress.py`, `src/kinetiqo/web/app.py` | `sync_execution_lock`, `_build_sync_flow_summary()`, `/sync/start/<type>` |
-| Sync & Options Templates | `src/kinetiqo/web/templates/sync.html`, `src/kinetiqo/web/templates/sync_options.html` | `#sync-directions-summary`, SSE stream viewer, two-column Sync Order & header toggles |
+| SSE Progress & Job Store | `src/kinetiqo/web/progress.py`, `src/kinetiqo/web/app.py` | `sync_execution_lock`, `_build_sync_flow_summary()`, `/sync/start/<type>`, `/api/sync-options/step-options` |
+| Sync & Options Templates | `src/kinetiqo/web/templates/sync.html`, `src/kinetiqo/web/templates/sync_options.html`, `src/kinetiqo/web/static/js/sync_workflow.js` | `#sync-directions-summary`, `#sync-flow-active-list`, `#sync-step-states-marker`, `kinetiqoRenderSyncWorkflowConnectors()`, `kinetiqoInitWorkflowStepOptions()`, `kinetiqoApplySyncStepStates()` |
 
 ---
 
@@ -54,7 +54,8 @@ Per-activity progress output uses normalized status tags:
 
 | URL Route / Endpoint | Method | Purpose |
 |---|---|---|
-| `/fastsync`, `/fullsync` | GET | Render Sync UI with active direction flow banner and weather/AI toggles |
+| `/fastsync`, `/fullsync` | GET | Render 1/3 + 2/3 Sync UI with integrated Sync Controls, workflow step levers (`step_enabled`), live step highlighting, and 2/3 Sync Status log panel |
+| `/api/sync-options/step-options` | PUT | Persist per-step workflow flags (`skip_on_full_sync`, `resync_weather`, `retrigger_ai_agents`) and Sync-page step levers (`step_enabled`) to user profile (returns `409` while a sync is running) |
 | `/sync/start/<type>` | POST | Start asynchronous `fast` or `full` sync job and connect SSE container |
 | `/api/sync/stream/<job_id>` | GET | Replay & stream SSE progress log events |
 | `/api/sync/stop/<job_id>` | POST | Signal active job cancellation |

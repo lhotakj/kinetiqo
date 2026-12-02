@@ -8,7 +8,7 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
-SYNC_SETTINGS_SCHEMA_VERSION = 1
+SYNC_SETTINGS_SCHEMA_VERSION = 2
 
 STRAVA_RISK_POLICY_VERSION = "2026-06-01"
 
@@ -76,6 +76,7 @@ SyncStepKey = Literal[
     "kinetiqo_to_garmin",
     "add_weather_info",
     "run_agent",
+    "update_strava_description",
 ]
 
 DEFAULT_SYNC_DIRECTION_ORDER: tuple[SyncDirectionKey, ...] = (
@@ -90,6 +91,7 @@ ALL_SYNC_STEPS: tuple[SyncStepKey, ...] = (
     "kinetiqo_to_garmin",
     "add_weather_info",
     "run_agent",
+    "update_strava_description",
 )
 
 DEFAULT_SYNC_ORDER: tuple[SyncStepKey, ...] = ALL_SYNC_STEPS
@@ -277,6 +279,36 @@ class DirectionsSettings(BaseModel):
     kinetiqo_to_garmin: KinetiqoToGarminDirectionSettings = Field(default_factory=KinetiqoToGarminDirectionSettings)
 
 
+class WeatherStepOptions(BaseModel):
+    """Per-step flags for the Add weather info workflow step."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    skip_on_full_sync: bool = True
+    resync_weather: bool = False
+
+
+class RunAgentStepOptions(BaseModel):
+    """Per-step flags for the Run agent workflow step."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    retrigger_ai_agents: bool = False
+
+
+class StepOptionsSettings(BaseModel):
+    """Profile-persisted per-step configuration flags for workflow steps."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    add_weather_info: WeatherStepOptions = Field(default_factory=WeatherStepOptions)
+    run_agent: RunAgentStepOptions = Field(default_factory=RunAgentStepOptions)
+
+
+def _default_step_enabled() -> dict[SyncStepKey, bool]:
+    return {step_key: True for step_key in ALL_SYNC_STEPS}
+
+
 class SyncSettings(BaseModel):
     """Top-level profile-scoped synchronization and AI data-source settings."""
 
@@ -288,24 +320,54 @@ class SyncSettings(BaseModel):
     sync_order: list[SyncStepKey] = Field(
         default_factory=lambda: list(DEFAULT_SYNC_ORDER)
     )
+    step_enabled: dict[SyncStepKey, bool] = Field(default_factory=_default_step_enabled)
+    step_options: StepOptionsSettings = Field(default_factory=StepOptionsSettings)
     providers: ProvidersSettings = Field(default_factory=ProvidersSettings)
     matching: MatchingSettings = Field(default_factory=MatchingSettings)
     directions: DirectionsSettings = Field(default_factory=DirectionsSettings)
 
+    @field_validator("step_enabled", mode="before")
+    @classmethod
+    def check_step_enabled(cls, value: Any) -> dict[SyncStepKey, bool]:
+        defaults: dict[SyncStepKey, bool] = _default_step_enabled()
+        if value is None:
+            return defaults
+        if not isinstance(value, dict):
+            raise ValueError("step_enabled must be a mapping of sync step keys to booleans.")
+        allowed = set(ALL_SYNC_STEPS)
+        for raw_key, raw_val in value.items():
+            key = str(raw_key)
+            if key not in allowed:
+                raise ValueError(f"Unsupported step_enabled key: {key!r}")
+            defaults[key] = bool(raw_val)  # type: ignore[index]
+        return defaults
+
     @model_validator(mode="before")
     @classmethod
     def _migrate_legacy_direction_order(cls, data: Any) -> Any:
-        if isinstance(data, dict) and "direction_order" in data:
-            copied = dict(data)
+        if not isinstance(data, dict):
+            return data
+        copied = dict(data)
+        changed = False
+        if "direction_order" in copied:
             legacy = copied.pop("direction_order")
             if "sync_order" not in copied and isinstance(legacy, (list, tuple)):
                 merged: list[str] = [str(v) for v in legacy]
-                for extra_step in ("add_weather_info", "run_agent"):
+                for extra_step in ("add_weather_info", "run_agent", "update_strava_description"):
                     if extra_step not in merged:
                         merged.append(extra_step)
                 copied["sync_order"] = merged
-            return copied
-        return data
+            copied["schema_version"] = SYNC_SETTINGS_SCHEMA_VERSION
+            changed = True
+        elif copied.get("schema_version") == 1:
+            if isinstance(copied.get("sync_order"), (list, tuple)):
+                merged = [str(v) for v in copied["sync_order"]]
+                if "update_strava_description" not in merged:
+                    merged.append("update_strava_description")
+                    copied["sync_order"] = merged
+            copied["schema_version"] = SYNC_SETTINGS_SCHEMA_VERSION
+            changed = True
+        return copied if changed else data
 
     @field_validator("sync_order", mode="before")
     @classmethod

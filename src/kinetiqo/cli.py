@@ -362,10 +362,10 @@ def _parse_bool_option(value) -> bool:
 @click.option('--enable-strava-cache', is_flag=True, help='Enable caching of Strava API responses.')
 @click.option('--cache-ttl', type=int, default=60, help='Cache TTL in minutes.')
 @click.option('--clear-cache', is_flag=True, help='Clear the cache before syncing.')
-@click.option('--update-strava-description', '--update-strava', '-U', 'update_strava_description', default='true', help='Update Strava activity descriptions (true/false, 1/0, yes/no). Default: true.')
-@click.option('--retrigger-ai-agents', is_flag=True, help='Regenerate named AI-agent responses for eligible activities in this sync scope.')
-@click.option('--weather-data/--no-weather-data', default=None, help='Fetch missing historical weather data (default: enabled for fast sync only when the profile preference is enabled).')
-@click.option('--resync-weather', is_flag=True, help='Replace stored weather data in this sync scope; uses the same rolling quota guard.')
+@click.option('--update-strava-description', '--update-strava', '-U', 'update_strava_description', default=None, help='Override Strava activity description updates (true/false, 1/0, yes/no). Defaults to Sync Options workflow.')
+@click.option('--retrigger-ai-agents', is_flag=True, flag_value=True, default=None, help='Regenerate named AI-agent responses for eligible activities in this sync scope.')
+@click.option('--weather-data/--no-weather-data', default=None, help='Override weather fetching for this run (defaults to Sync Options workflow).')
+@click.option('--resync-weather', is_flag=True, flag_value=True, default=None, help='Replace stored weather data in this sync scope; uses the same rolling quota guard.')
 @database_option
 @click.pass_context
 def sync(ctx, full_sync, fast_sync, period, source, direction, dry_run, enable_strava_cache, cache_ttl, clear_cache, update_strava_description, retrigger_ai_agents, weather_data, resync_weather, database):
@@ -390,7 +390,11 @@ def sync(ctx, full_sync, fast_sync, period, source, direction, dry_run, enable_s
     if clear_cache:
         CacheManager(config).clear()
 
-    update_strava_flag = _parse_bool_option(update_strava_description)
+    update_strava_flag = (
+        _parse_bool_option(update_strava_description)
+        if update_strava_description is not None
+        else None
+    )
     if resync_weather and weather_data is False:
         raise click.UsageError("--resync-weather cannot be combined with --no-weather-data.")
 

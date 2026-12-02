@@ -2,85 +2,7 @@
 
 {% block head %}
 <script src="{{ url_for('static', filename='vendor/sortable/sortable-1.15.7.min.js', v=app_version) }}"></script>
-<style>
-    /* Jira-style, strictly serial workflow path. The cards themselves remain sortable. */
-    .sync-order-flow-list {
-        --workflow-line: #94a3b8;
-        --workflow-node-bg: #f8fafc;
-        --workflow-node-border: #94a3b8;
-        position: relative;
-        overflow: visible;
-    }
-    .dark .sync-order-flow-list {
-        --workflow-line: #64748b;
-        --workflow-node-bg: #1f2937;
-        --workflow-node-border: #64748b;
-    }
-    .sync-order-flow-list::before,
-    .sync-order-flow-list::after {
-        align-self: center;
-        display: inline-flex;
-        align-items: center;
-        justify-content: center;
-        min-width: 76px;
-        min-height: 25px;
-        padding: 3px 12px;
-        border: 1px solid var(--workflow-node-border);
-        border-radius: 9999px;
-        background: var(--workflow-node-bg);
-        color: #64748b;
-        font-size: 10px;
-        font-weight: 700;
-        letter-spacing: .08em;
-        line-height: 1;
-        z-index: 1;
-    }
-    .sync-order-flow-list::before {
-        content: "NEW";
-        margin-bottom: 0;
-    }
-    .sync-order-flow-list::after {
-        content: "END";
-        margin-top: 0;
-    }
-    .sync-order-flow-list.is-empty::after {
-        display: none;
-    }
-    .sync-order-flow-list.is-empty::before {
-        margin-bottom: 0;
-    }
-    .sync-order-flow-list .sync-order-item {
-        position: relative;
-        z-index: 1;
-    }
-    .sync-order-flow-list .sync-order-connector {
-        position: absolute;
-        left: 50%;
-        width: 0;
-        height: 12px;
-        border-left: 2px solid var(--workflow-line);
-        transform: translateX(-50%);
-        pointer-events: none;
-        z-index: 3;
-    }
-    .sync-order-flow-list .sync-order-connector-in {
-        top: -13px;
-    }
-    .sync-order-flow-list .sync-order-connector-out {
-        bottom: -13px;
-    }
-    .sync-order-flow-list .sync-order-connector::after {
-        content: "";
-        position: absolute;
-        left: -4px;
-        bottom: -1px;
-        width: 6px;
-        height: 6px;
-        border-right: 2px solid var(--workflow-line);
-        border-bottom: 2px solid var(--workflow-line);
-        transform: rotate(45deg);
-    }
-</style>
+<script src="{{ url_for('static', filename='js/sync_workflow.js', v=app_version) }}"></script>
 {% endblock %}
 
 {% block content %}
@@ -550,7 +472,7 @@
                     <span class="text-[11px] text-gray-500 dark:text-gray-400">Runs top → bottom</span>
                 </div>
                 <div id="sync-order-active-list"
-                    class="sync-order-dropzone sync-order-flow-list flex flex-col gap-2.5 min-h-[200px] p-3 rounded-xl border border-dashed"
+                    class="sync-order-dropzone sync-order-flow-list flex flex-col min-h-[200px] rounded-xl border border-dashed"
                     role="list" aria-label="Active sync workflow order">
                     <div id="sync-order-active-empty"
                         class="hidden text-center py-8 text-xs text-gray-500 dark:text-gray-400 select-none">
@@ -771,6 +693,199 @@
                     </div>
 
                     <div data-direction="add_weather_info" role="listitem"
+                        class="sync-order-item group rounded-xl border p-3 flex flex-col gap-2 cursor-move transition-all select-none">
+                        <div class="flex items-center justify-between gap-3">
+                            <div class="flex items-center gap-2.5 min-w-0">
+                                <span class="sync-order-grip text-gray-400 dark:text-gray-400 flex-shrink-0"
+                                    aria-hidden="true" title="Drag to reorder">
+                                    <svg class="h-4 w-4" fill="currentColor" viewBox="0 0 20 20">
+                                        <path
+                                            d="M7 4a1.5 1.5 0 11-3 0 1.5 1.5 0 013 0zm0 6a1.5 1.5 0 11-3 0 1.5 1.5 0 013 0zm0 6a1.5 1.5 0 11-3 0 1.5 1.5 0 013 0zm9-12a1.5 1.5 0 11-3 0 1.5 1.5 0 013 0zm0 6a1.5 1.5 0 11-3 0 1.5 1.5 0 013 0zm0 6a1.5 1.5 0 11-3 0 1.5 1.5 0 013 0z" />
+                                    </svg>
+                                </span>
+                                <span
+                                    class="sync-order-step-badge inline-flex items-center justify-center h-6 w-6 rounded-full text-xs font-bold bg-amber-500 text-white flex-shrink-0">4</span>
+                                <div class="flex items-center gap-1.5 flex-shrink-0">
+                                    <img src="{{ url_for('static', filename='img/visual_crossing_logo.png') }}"
+                                        alt="Visual Crossing logo" class="h-6 w-6 rounded flex-shrink-0" width="24"
+                                        height="24">
+                                    <svg class="h-4 w-4 text-amber-500 dark:text-amber-400 flex-shrink-0" fill="none"
+                                        viewBox="0 0 24 24" stroke="currentColor" aria-hidden="true">
+                                        <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2"
+                                            d="M13 7l5 5m0 0l-5 5m5-5H6" />
+                                    </svg>
+                                    <img src="{{ url_for('static', filename='img/kinetiqo_logo.png') }}"
+                                        alt="Kinetiqo logo" class="h-6 w-6 rounded flex-shrink-0" width="24"
+                                        height="24">
+                                </div>
+                                <div class="min-w-0">
+                                    <div class="text-sm font-semibold truncate">Add weather info</div>
+                                    <div
+                                        class="sync-order-detail text-[11px] text-gray-500 dark:text-gray-400 truncate">
+                                        Enriches outdoor GPS activities with weather</div>
+                                </div>
+                            </div>
+                            <div class="flex items-center gap-1.5 flex-shrink-0">
+                                <span
+                                    class="sync-order-status-pill px-2 py-0.5 rounded-full text-[11px] font-semibold bg-gray-200 dark:bg-zinc-700 text-gray-700 dark:text-gray-200">Checking...</span>
+                                <button type="button"
+                                    class="sync-order-action-btn sync-order-move-up p-1 rounded border disabled:opacity-30 disabled:cursor-not-allowed"
+                                    aria-label="Move Add weather info up" title="Move up">
+                                    <svg class="h-3.5 w-3.5" fill="none" viewBox="0 0 24 24" stroke="currentColor"
+                                        aria-hidden="true">
+                                        <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2"
+                                            d="M5 15l7-7 7 7" />
+                                    </svg>
+                                </button>
+                                <button type="button"
+                                    class="sync-order-action-btn sync-order-move-down p-1 rounded border disabled:opacity-30 disabled:cursor-not-allowed"
+                                    aria-label="Move Add weather info down" title="Move down">
+                                    <svg class="h-3.5 w-3.5" fill="none" viewBox="0 0 24 24" stroke="currentColor"
+                                        aria-hidden="true">
+                                        <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2"
+                                            d="M19 9l-7 7-7-7" />
+                                    </svg>
+                                </button>
+                                <button type="button"
+                                    class="sync-order-action-btn sync-order-deactivate p-1 rounded border"
+                                    aria-label="Move Add weather info to Available Actions"
+                                    title="Remove from active workflow">
+                                    <svg class="h-3.5 w-3.5" fill="none" viewBox="0 0 24 24" stroke="currentColor"
+                                        aria-hidden="true">
+                                        <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2"
+                                            d="M13 7l5 5m0 0l-5 5m5-5H6" />
+                                    </svg>
+                                </button>
+                                <button type="button"
+                                    class="sync-order-action-btn sync-order-activate hidden p-1 rounded border disabled:opacity-30 disabled:cursor-not-allowed"
+                                    aria-label="Add Add weather info to Active Workflow" title="Add to active workflow">
+                                    <svg class="h-3.5 w-3.5" fill="none" viewBox="0 0 24 24" stroke="currentColor"
+                                        aria-hidden="true">
+                                        <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2"
+                                            d="M11 17l-5-5m0 0l5-5m-5 5h12" />
+                                    </svg>
+                                </button>
+                            </div>
+                        </div>
+                        <div
+                            class="sync-step-options flex flex-wrap items-center gap-x-4 gap-y-1.5 pl-7 pt-0.5 cursor-default">
+                            <label for="opt-weather-skip-full"
+                                class="inline-flex items-center gap-1.5 text-xs text-gray-700 dark:text-gray-300 cursor-pointer"
+                                title="Protects your 1,000/day Visual Crossing quota by skipping weather during Full Sync.">
+                                <input id="opt-weather-skip-full" type="checkbox"
+                                    class="sync-step-option-input rounded border-gray-300 dark:border-gray-600 text-amber-500 focus:ring-amber-500 h-3.5 w-3.5"
+                                    data-step-option="add_weather_info.skip_on_full_sync" data-step-enabled="true"
+                                    aria-label="Skip weather enrichment on Full Sync" checked>
+                                <span>Skip on Full Sync</span>
+                            </label>
+                            <label for="opt-weather-resync"
+                                class="inline-flex items-center gap-1.5 text-xs text-gray-700 dark:text-gray-300 cursor-pointer"
+                                title="Replaces already stored weather data for eligible activities in this sync scope (default off).">
+                                <input id="opt-weather-resync" type="checkbox"
+                                    class="sync-step-option-input rounded border-gray-300 dark:border-gray-600 text-amber-500 focus:ring-amber-500 h-3.5 w-3.5"
+                                    data-step-option="add_weather_info.resync_weather" data-step-enabled="true"
+                                    aria-label="Overwrite cached weather">
+                                <span>Overwrite cached weather</span>
+                            </label>
+                        </div>
+                    </div>
+
+                    <div data-direction="run_agent" role="listitem"
+                        class="sync-order-item group rounded-xl border p-3 flex flex-col gap-2 cursor-move transition-all select-none">
+                        <div class="flex items-center justify-between gap-3">
+                            <div class="flex items-center gap-2.5 min-w-0">
+                                <span class="sync-order-grip text-gray-400 dark:text-gray-400 flex-shrink-0"
+                                    aria-hidden="true" title="Drag to reorder">
+                                    <svg class="h-4 w-4" fill="currentColor" viewBox="0 0 20 20">
+                                        <path
+                                            d="M7 4a1.5 1.5 0 11-3 0 1.5 1.5 0 013 0zm0 6a1.5 1.5 0 11-3 0 1.5 1.5 0 013 0zm0 6a1.5 1.5 0 11-3 0 1.5 1.5 0 013 0zm9-12a1.5 1.5 0 11-3 0 1.5 1.5 0 013 0zm0 6a1.5 1.5 0 11-3 0 1.5 1.5 0 013 0zm0 6a1.5 1.5 0 11-3 0 1.5 1.5 0 013 0z" />
+                                    </svg>
+                                </span>
+                                <span
+                                    class="sync-order-step-badge inline-flex items-center justify-center h-6 w-6 rounded-full text-xs font-bold bg-purple-600 text-white flex-shrink-0">5</span>
+                                <div class="flex items-center gap-1.5 flex-shrink-0">
+                                    <span
+                                        class="inline-flex items-center justify-center h-6 w-6 rounded bg-purple-100 dark:bg-purple-900/50 text-purple-600 dark:text-purple-300 flex-shrink-0"
+                                        aria-hidden="true">
+                                        <svg class="h-4 w-4" fill="none" viewBox="0 0 24 24" stroke="currentColor"
+                                            stroke-width="1.8">
+                                            <path stroke-linecap="round" stroke-linejoin="round"
+                                                d="M9.813 15.904L9 18.75l-.813-2.846a4.5 4.5 0 00-3.09-3.09L2.25 12l2.846-.813a4.5 4.5 0 003.09-3.09L9 5.25l.813 2.846a4.5 4.5 0 003.09 3.09L15.75 12l-2.846.813a4.5 4.5 0 00-3.09 3.09z" />
+                                        </svg>
+                                    </span>
+                                    <svg class="h-4 w-4 text-purple-600 dark:text-purple-400 flex-shrink-0" fill="none"
+                                        viewBox="0 0 24 24" stroke="currentColor" aria-hidden="true">
+                                        <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2"
+                                            d="M13 7l5 5m0 0l-5 5m5-5H6" />
+                                    </svg>
+                                    <img src="{{ url_for('static', filename='img/kinetiqo_logo.png') }}"
+                                        alt="Kinetiqo logo" class="h-6 w-6 rounded flex-shrink-0" width="24"
+                                        height="24">
+                                </div>
+                                <div class="min-w-0">
+                                    <div class="text-sm font-semibold truncate">Run agent</div>
+                                    <div
+                                        class="sync-order-detail text-[11px] text-gray-500 dark:text-gray-400 truncate">
+                                        Triggers AI enrichment on synced activities</div>
+                                </div>
+                            </div>
+                            <div class="flex items-center gap-1.5 flex-shrink-0">
+                                <span
+                                    class="sync-order-status-pill px-2 py-0.5 rounded-full text-[11px] font-semibold bg-gray-200 dark:bg-zinc-700 text-gray-700 dark:text-gray-200">Checking...</span>
+                                <button type="button"
+                                    class="sync-order-action-btn sync-order-move-up p-1 rounded border disabled:opacity-30 disabled:cursor-not-allowed"
+                                    aria-label="Move Run agent up" title="Move up">
+                                    <svg class="h-3.5 w-3.5" fill="none" viewBox="0 0 24 24" stroke="currentColor"
+                                        aria-hidden="true">
+                                        <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2"
+                                            d="M5 15l7-7 7 7" />
+                                    </svg>
+                                </button>
+                                <button type="button"
+                                    class="sync-order-action-btn sync-order-move-down p-1 rounded border disabled:opacity-30 disabled:cursor-not-allowed"
+                                    aria-label="Move Run agent down" title="Move down">
+                                    <svg class="h-3.5 w-3.5" fill="none" viewBox="0 0 24 24" stroke="currentColor"
+                                        aria-hidden="true">
+                                        <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2"
+                                            d="M19 9l-7 7-7-7" />
+                                    </svg>
+                                </button>
+                                <button type="button"
+                                    class="sync-order-action-btn sync-order-deactivate p-1 rounded border"
+                                    aria-label="Move Run agent to Available Actions"
+                                    title="Remove from active workflow">
+                                    <svg class="h-3.5 w-3.5" fill="none" viewBox="0 0 24 24" stroke="currentColor"
+                                        aria-hidden="true">
+                                        <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2"
+                                            d="M13 7l5 5m0 0l-5 5m5-5H6" />
+                                    </svg>
+                                </button>
+                                <button type="button"
+                                    class="sync-order-action-btn sync-order-activate hidden p-1 rounded border disabled:opacity-30 disabled:cursor-not-allowed"
+                                    aria-label="Add Run agent to Active Workflow" title="Add to active workflow">
+                                    <svg class="h-3.5 w-3.5" fill="none" viewBox="0 0 24 24" stroke="currentColor"
+                                        aria-hidden="true">
+                                        <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2"
+                                            d="M11 17l-5-5m0 0l5-5m-5 5h12" />
+                                    </svg>
+                                </button>
+                            </div>
+                        </div>
+                        <div
+                            class="sync-step-options flex flex-wrap items-center gap-x-4 gap-y-1.5 pl-7 pt-0.5 cursor-default">
+                            <label for="opt-agent-retrigger"
+                                class="inline-flex items-center gap-1.5 text-xs text-gray-700 dark:text-gray-300 cursor-pointer"
+                                title="Regenerates cached AI agent responses for activities in this sync scope instead of reusing saved replies.">
+                                <input id="opt-agent-retrigger" type="checkbox"
+                                    class="sync-step-option-input rounded border-gray-300 dark:border-gray-600 text-purple-600 focus:ring-purple-500 h-3.5 w-3.5"
+                                    data-step-option="run_agent.retrigger_ai_agents" data-step-enabled="true"
+                                    aria-label="Retrigger AI agents">
+                                <span>Retrigger AI agents</span>
+                            </label>
+                        </div>
+                    </div>
+
+                    <div data-direction="update_strava_description" role="listitem"
                         class="sync-order-item group rounded-xl border p-3 flex items-center justify-between gap-3 cursor-move transition-all select-none">
                         <div class="flex items-center gap-2.5 min-w-0">
                             <span class="sync-order-grip text-gray-400 dark:text-gray-400 flex-shrink-0"
@@ -781,23 +896,22 @@
                                 </svg>
                             </span>
                             <span
-                                class="sync-order-step-badge inline-flex items-center justify-center h-6 w-6 rounded-full text-xs font-bold bg-amber-500 text-white flex-shrink-0">4</span>
+                                class="sync-order-step-badge inline-flex items-center justify-center h-6 w-6 rounded-full text-xs font-bold bg-orange-600 text-white flex-shrink-0">6</span>
                             <div class="flex items-center gap-1.5 flex-shrink-0">
-                                <img src="{{ url_for('static', filename='img/visual_crossing_logo.png') }}"
-                                    alt="Visual Crossing logo" class="h-6 w-6 rounded flex-shrink-0" width="24"
-                                    height="24">
-                                <svg class="h-4 w-4 text-amber-500 dark:text-amber-400 flex-shrink-0" fill="none"
+                                <img src="{{ url_for('static', filename='img/kinetiqo_logo.png') }}" alt="Kinetiqo logo"
+                                    class="h-6 w-6 rounded flex-shrink-0" width="24" height="24">
+                                <svg class="h-4 w-4 text-orange-600 dark:text-orange-400 flex-shrink-0" fill="none"
                                     viewBox="0 0 24 24" stroke="currentColor" aria-hidden="true">
                                     <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2"
                                         d="M13 7l5 5m0 0l-5 5m5-5H6" />
                                 </svg>
-                                <img src="{{ url_for('static', filename='img/kinetiqo_logo.png') }}" alt="Kinetiqo logo"
-                                    class="h-6 w-6 rounded flex-shrink-0" width="24" height="24">
+                                <img src="{{ url_for('static', filename='icons/strava.svg') }}" alt="Strava logo"
+                                    class="h-6 w-6 flex-shrink-0" width="24" height="24">
                             </div>
                             <div class="min-w-0">
-                                <div class="text-sm font-semibold truncate">Add weather info</div>
+                                <div class="text-sm font-semibold truncate">Update Strava description</div>
                                 <div class="sync-order-detail text-[11px] text-gray-500 dark:text-gray-400 truncate">
-                                    Enriches outdoor GPS activities with weather</div>
+                                    Updates Strava descriptions from templates</div>
                             </div>
                         </div>
                         <div class="flex items-center gap-1.5 flex-shrink-0">
@@ -805,7 +919,7 @@
                                 class="sync-order-status-pill px-2 py-0.5 rounded-full text-[11px] font-semibold bg-gray-200 dark:bg-zinc-700 text-gray-700 dark:text-gray-200">Checking...</span>
                             <button type="button"
                                 class="sync-order-action-btn sync-order-move-up p-1 rounded border disabled:opacity-30 disabled:cursor-not-allowed"
-                                aria-label="Move Add weather info up" title="Move up">
+                                aria-label="Move Update Strava description up" title="Move up">
                                 <svg class="h-3.5 w-3.5" fill="none" viewBox="0 0 24 24" stroke="currentColor"
                                     aria-hidden="true">
                                     <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2"
@@ -814,7 +928,7 @@
                             </button>
                             <button type="button"
                                 class="sync-order-action-btn sync-order-move-down p-1 rounded border disabled:opacity-30 disabled:cursor-not-allowed"
-                                aria-label="Move Add weather info down" title="Move down">
+                                aria-label="Move Update Strava description down" title="Move down">
                                 <svg class="h-3.5 w-3.5" fill="none" viewBox="0 0 24 24" stroke="currentColor"
                                     aria-hidden="true">
                                     <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2"
@@ -822,7 +936,7 @@
                                 </svg>
                             </button>
                             <button type="button" class="sync-order-action-btn sync-order-deactivate p-1 rounded border"
-                                aria-label="Move Add weather info to Available Actions"
+                                aria-label="Move Update Strava description to Available Actions"
                                 title="Remove from active workflow">
                                 <svg class="h-3.5 w-3.5" fill="none" viewBox="0 0 24 24" stroke="currentColor"
                                     aria-hidden="true">
@@ -832,84 +946,8 @@
                             </button>
                             <button type="button"
                                 class="sync-order-action-btn sync-order-activate hidden p-1 rounded border disabled:opacity-30 disabled:cursor-not-allowed"
-                                aria-label="Add Add weather info to Active Workflow" title="Add to active workflow">
-                                <svg class="h-3.5 w-3.5" fill="none" viewBox="0 0 24 24" stroke="currentColor"
-                                    aria-hidden="true">
-                                    <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2"
-                                        d="M11 17l-5-5m0 0l5-5m-5 5h12" />
-                                </svg>
-                            </button>
-                        </div>
-                    </div>
-
-                    <div data-direction="run_agent" role="listitem"
-                        class="sync-order-item group rounded-xl border p-3 flex items-center justify-between gap-3 cursor-move transition-all select-none">
-                        <div class="flex items-center gap-2.5 min-w-0">
-                            <span class="sync-order-grip text-gray-400 dark:text-gray-400 flex-shrink-0"
-                                aria-hidden="true" title="Drag to reorder">
-                                <svg class="h-4 w-4" fill="currentColor" viewBox="0 0 20 20">
-                                    <path
-                                        d="M7 4a1.5 1.5 0 11-3 0 1.5 1.5 0 013 0zm0 6a1.5 1.5 0 11-3 0 1.5 1.5 0 013 0zm0 6a1.5 1.5 0 11-3 0 1.5 1.5 0 013 0zm9-12a1.5 1.5 0 11-3 0 1.5 1.5 0 013 0zm0 6a1.5 1.5 0 11-3 0 1.5 1.5 0 013 0zm0 6a1.5 1.5 0 11-3 0 1.5 1.5 0 013 0z" />
-                                </svg>
-                            </span>
-                            <span
-                                class="sync-order-step-badge inline-flex items-center justify-center h-6 w-6 rounded-full text-xs font-bold bg-purple-600 text-white flex-shrink-0">5</span>
-                            <div class="flex items-center gap-1.5 flex-shrink-0">
-                                <span
-                                    class="inline-flex items-center justify-center h-6 w-6 rounded bg-purple-100 dark:bg-purple-900/50 text-purple-600 dark:text-purple-300 flex-shrink-0"
-                                    aria-hidden="true">
-                                    <svg class="h-4 w-4" fill="none" viewBox="0 0 24 24" stroke="currentColor"
-                                        stroke-width="1.8">
-                                        <path stroke-linecap="round" stroke-linejoin="round"
-                                            d="M9.813 15.904L9 18.75l-.813-2.846a4.5 4.5 0 00-3.09-3.09L2.25 12l2.846-.813a4.5 4.5 0 003.09-3.09L9 5.25l.813 2.846a4.5 4.5 0 003.09 3.09L15.75 12l-2.846.813a4.5 4.5 0 00-3.09 3.09z" />
-                                    </svg>
-                                </span>
-                                <svg class="h-4 w-4 text-purple-600 dark:text-purple-400 flex-shrink-0" fill="none"
-                                    viewBox="0 0 24 24" stroke="currentColor" aria-hidden="true">
-                                    <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2"
-                                        d="M13 7l5 5m0 0l-5 5m5-5H6" />
-                                </svg>
-                                <img src="{{ url_for('static', filename='img/kinetiqo_logo.png') }}" alt="Kinetiqo logo"
-                                    class="h-6 w-6 rounded flex-shrink-0" width="24" height="24">
-                            </div>
-                            <div class="min-w-0">
-                                <div class="text-sm font-semibold truncate">Run agent</div>
-                                <div class="sync-order-detail text-[11px] text-gray-500 dark:text-gray-400 truncate">
-                                    Triggers AI enrichment on synced activities</div>
-                            </div>
-                        </div>
-                        <div class="flex items-center gap-1.5 flex-shrink-0">
-                            <span
-                                class="sync-order-status-pill px-2 py-0.5 rounded-full text-[11px] font-semibold bg-gray-200 dark:bg-zinc-700 text-gray-700 dark:text-gray-200">Checking...</span>
-                            <button type="button"
-                                class="sync-order-action-btn sync-order-move-up p-1 rounded border disabled:opacity-30 disabled:cursor-not-allowed"
-                                aria-label="Move Run agent up" title="Move up">
-                                <svg class="h-3.5 w-3.5" fill="none" viewBox="0 0 24 24" stroke="currentColor"
-                                    aria-hidden="true">
-                                    <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2"
-                                        d="M5 15l7-7 7 7" />
-                                </svg>
-                            </button>
-                            <button type="button"
-                                class="sync-order-action-btn sync-order-move-down p-1 rounded border disabled:opacity-30 disabled:cursor-not-allowed"
-                                aria-label="Move Run agent down" title="Move down">
-                                <svg class="h-3.5 w-3.5" fill="none" viewBox="0 0 24 24" stroke="currentColor"
-                                    aria-hidden="true">
-                                    <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2"
-                                        d="M19 9l-7 7-7-7" />
-                                </svg>
-                            </button>
-                            <button type="button" class="sync-order-action-btn sync-order-deactivate p-1 rounded border"
-                                aria-label="Move Run agent to Available Actions" title="Remove from active workflow">
-                                <svg class="h-3.5 w-3.5" fill="none" viewBox="0 0 24 24" stroke="currentColor"
-                                    aria-hidden="true">
-                                    <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2"
-                                        d="M13 7l5 5m0 0l-5 5m5-5H6" />
-                                </svg>
-                            </button>
-                            <button type="button"
-                                class="sync-order-action-btn sync-order-activate hidden p-1 rounded border disabled:opacity-30 disabled:cursor-not-allowed"
-                                aria-label="Add Run agent to Active Workflow" title="Add to active workflow">
+                                aria-label="Add Update Strava description to Active Workflow"
+                                title="Add to active workflow">
                                 <svg class="h-3.5 w-3.5" fill="none" viewBox="0 0 24 24" stroke="currentColor"
                                     aria-hidden="true">
                                     <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2"
@@ -973,8 +1011,10 @@
                         Threshold hint', 'right') }}
                     </div>
                     <div class="flex items-center justify-between gap-2">
-                        <input id="match-confidence" data-range-output="" type="range" step="0.05" min="0.1" max="1.0" class="w-full accent-orange-600">
-                        <output id="match-confidence-value" for="match-confidence" class="text-xs tabular-nums text-gray-600 dark:text-gray-300 min-w-10 text-right"></output>
+                        <input id="match-confidence" data-range-output="" type="range" step="0.05" min="0.1" max="1.0"
+                            class="w-full accent-orange-600">
+                        <output id="match-confidence-value" for="match-confidence"
+                            class="text-xs tabular-nums text-gray-600 dark:text-gray-300 min-w-10 text-right"></output>
                     </div>
                 </div>
                 <div>
@@ -987,103 +1027,165 @@
                         'Start Time Tolerance hint') }}
                     </div>
                     <div class="flex items-center justify-between gap-2">
-                        <input id="match-start-tol" data-range-output="s" type="range" min="0" max="600" step="5" class="w-full accent-orange-600">
-                        <output id="match-start-tol-value" for="match-start-tol" class="text-xs tabular-nums text-gray-600 dark:text-gray-300 min-w-12 text-right"></output>
+                        <input id="match-start-tol" data-range-output="s" type="range" min="0" max="600" step="5"
+                            class="w-full accent-orange-600">
+                        <output id="match-start-tol-value" for="match-start-tol"
+                            class="text-xs tabular-nums text-gray-600 dark:text-gray-300 min-w-12 text-right"></output>
                     </div>
                 </div>
-                <div class="sm:col-span-2 grid grid-cols-1 sm:grid-cols-2 gap-4 border-t border-gray-200 dark:border-gray-700 pt-4 mt-2">
+                <div
+                    class="sm:col-span-2 grid grid-cols-1 sm:grid-cols-2 gap-4 border-t border-gray-200 dark:border-gray-700 pt-4 mt-2">
                     <div>
-        <div class="flex items-center justify-between gap-2 mb-1">
-            <label for="match-end-tol" class="block text-xs font-medium text-gray-700 dark:text-gray-300">End Time Tolerance</label>
-            <output id="match-end-tol-value" for="match-end-tol" class="text-xs tabular-nums text-gray-600 dark:text-gray-300"></output>
-        </div>
-        <input id="match-end-tol" data-range-output="s" type="range" min="0" max="600" step="5" class="w-full accent-orange-600">
-        <p class="text-[11px] text-gray-500 dark:text-gray-400">If end drift exceeds this value, a candidate is rejected only when duration difference also exceeds its cutoff. 0 disables this check (default 120 seconds).</p>
-    </div>
-<div>
-        <div class="flex items-center justify-between gap-2 mb-1">
-            <label for="match-max-distance" class="block text-xs font-medium text-gray-700 dark:text-gray-300">General Distance Difference</label>
-            <output id="match-max-distance-value" for="match-max-distance" class="text-xs tabular-nums text-gray-600 dark:text-gray-300"></output>
-        </div>
-        <input id="match-max-distance" data-range-output="%" type="range" min="0" max="50" step="1" class="w-full accent-orange-600">
-        <p class="text-[11px] text-gray-500 dark:text-gray-400">General candidate distance threshold (default 25%).</p>
-    </div>
-<div>
-        <div class="flex items-center justify-between gap-2 mb-1">
-            <label for="match-max-duration" class="block text-xs font-medium text-gray-700 dark:text-gray-300">General Duration Difference</label>
-            <output id="match-max-duration-value" for="match-max-duration" class="text-xs tabular-nums text-gray-600 dark:text-gray-300"></output>
-        </div>
-        <input id="match-max-duration" data-range-output="%" type="range" min="0" max="50" step="1" class="w-full accent-orange-600">
-        <p class="text-[11px] text-gray-500 dark:text-gray-400">Duration cutoff used together with end-time drift; not a standalone rejection (default 25%).</p>
-    </div>
-<div>
-        <div class="flex items-center justify-between gap-2 mb-1">
-            <label for="match-min-margin" class="block text-xs font-medium text-gray-700 dark:text-gray-300">Ambiguous Candidate Margin</label>
-            <output id="match-min-margin-value" for="match-min-margin" class="text-xs tabular-nums text-gray-600 dark:text-gray-300"></output>
-        </div>
-        <input id="match-min-margin" data-range-output="" type="range" min="0" max="0.5" step="0.01" class="w-full accent-orange-600">
-        <p class="text-[11px] text-gray-500 dark:text-gray-400">Minimum score gap between top candidates (default 0.15).</p>
-    </div>
-<div class="sm:col-span-2 border-t border-gray-200 dark:border-gray-700 pt-3">
-    <h3 class="text-sm font-semibold text-gray-800 dark:text-gray-200">Kinetiqo → Garmin Duplicate Guard</h3>
-    <p class="text-xs text-gray-500 dark:text-gray-400 mt-1">These checks run before a FIT upload. A match links to the existing Garmin activity and updates its writable metadata instead of uploading a duplicate FIT file.</p>
- </div>
-<div>
-        <div class="flex items-center justify-between gap-2 mb-1">
-            <label for="outbound-start-tol" class="block text-xs font-medium text-gray-700 dark:text-gray-300">Outbound Start Window</label>
-            <output id="outbound-start-tol-value" for="outbound-start-tol" class="text-xs tabular-nums text-gray-600 dark:text-gray-300"></output>
-        </div>
-        <input id="outbound-start-tol" data-range-output="s" type="range" min="0" max="600" step="5" class="w-full accent-orange-600">
-        <p class="text-[11px] text-gray-500 dark:text-gray-400">Maximum start-time drift (default 180 seconds).</p>
-    </div>
-<div>
-        <div class="flex items-center justify-between gap-2 mb-1">
-            <label for="outbound-end-tol" class="block text-xs font-medium text-gray-700 dark:text-gray-300">Outbound End Window</label>
-            <output id="outbound-end-tol-value" for="outbound-end-tol" class="text-xs tabular-nums text-gray-600 dark:text-gray-300"></output>
-        </div>
-        <input id="outbound-end-tol" data-range-output="s" type="range" min="0" max="900" step="5" class="w-full accent-orange-600">
-        <p class="text-[11px] text-gray-500 dark:text-gray-400">Maximum end-time drift (default 240 seconds).</p>
-    </div>
-<div>
-        <div class="flex items-center justify-between gap-2 mb-1">
-            <label for="outbound-distance-diff" class="block text-xs font-medium text-gray-700 dark:text-gray-300">Outbound Distance Difference</label>
-            <output id="outbound-distance-diff-value" for="outbound-distance-diff" class="text-xs tabular-nums text-gray-600 dark:text-gray-300"></output>
-        </div>
-        <input id="outbound-distance-diff" data-range-output="%" type="range" min="0" max="25" step="0.5" class="w-full accent-orange-600">
-        <p class="text-[11px] text-gray-500 dark:text-gray-400">Maximum distance difference (default 5%).</p>
-    </div>
-<div>
-        <div class="flex items-center justify-between gap-2 mb-1">
-            <label for="outbound-duration-diff" class="block text-xs font-medium text-gray-700 dark:text-gray-300">Outbound Duration Difference</label>
-            <output id="outbound-duration-diff-value" for="outbound-duration-diff" class="text-xs tabular-nums text-gray-600 dark:text-gray-300"></output>
-        </div>
-        <input id="outbound-duration-diff" data-range-output="%" type="range" min="0" max="50" step="0.5" class="w-full accent-orange-600">
-        <p class="text-[11px] text-gray-500 dark:text-gray-400">Maximum duration difference (default 15%).</p>
-    </div>
-<div>
-        <div class="flex items-center justify-between gap-2 mb-1">
-            <label for="outbound-exact-confidence" class="block text-xs font-medium text-gray-700 dark:text-gray-300">Exact-Pass Confidence</label>
-            <output id="outbound-exact-confidence-value" for="outbound-exact-confidence" class="text-xs tabular-nums text-gray-600 dark:text-gray-300"></output>
-        </div>
-        <input id="outbound-exact-confidence" data-range-output="" type="range" min="0" max="1" step="0.05" class="w-full accent-orange-600">
-        <p class="text-[11px] text-gray-500 dark:text-gray-400">Confidence required for the first pass (default 0.70).</p>
-    </div>
-<div>
-        <div class="flex items-center justify-between gap-2 mb-1">
-            <label for="outbound-min-confidence" class="block text-xs font-medium text-gray-700 dark:text-gray-300">Relaxed-Pass Confidence</label>
-            <output id="outbound-min-confidence-value" for="outbound-min-confidence" class="text-xs tabular-nums text-gray-600 dark:text-gray-300"></output>
-        </div>
-        <input id="outbound-min-confidence" data-range-output="" type="range" min="0" max="1" step="0.05" class="w-full accent-orange-600">
-        <p class="text-[11px] text-gray-500 dark:text-gray-400">Minimum score for relaxed matching (default 0.60).</p>
-    </div>
-<div>
-        <div class="flex items-center justify-between gap-2 mb-1">
-            <label for="outbound-time-fallback" class="block text-xs font-medium text-gray-700 dark:text-gray-300">Relaxed Time Fallback</label>
-            <output id="outbound-time-fallback-value" for="outbound-time-fallback" class="text-xs tabular-nums text-gray-600 dark:text-gray-300"></output>
-        </div>
-        <input id="outbound-time-fallback" data-range-output="s" type="range" min="0" max="600" step="5" class="w-full accent-orange-600">
-        <p class="text-[11px] text-gray-500 dark:text-gray-400">Time-only fallback when score is low; 0 disables it (default 180 seconds).</p>
-    </div>
+                        <div class="flex items-center justify-between gap-2 mb-1">
+                            <label for="match-end-tol"
+                                class="block text-xs font-medium text-gray-700 dark:text-gray-300">End Time
+                                Tolerance</label>
+                            <output id="match-end-tol-value" for="match-end-tol"
+                                class="text-xs tabular-nums text-gray-600 dark:text-gray-300"></output>
+                        </div>
+                        <input id="match-end-tol" data-range-output="s" type="range" min="0" max="600" step="5"
+                            class="w-full accent-orange-600">
+                        <p class="text-[11px] text-gray-500 dark:text-gray-400">If end drift exceeds this value, a
+                            candidate is rejected only when duration difference also exceeds its cutoff. 0 disables this
+                            check (default 120 seconds).</p>
+                    </div>
+                    <div>
+                        <div class="flex items-center justify-between gap-2 mb-1">
+                            <label for="match-max-distance"
+                                class="block text-xs font-medium text-gray-700 dark:text-gray-300">General Distance
+                                Difference</label>
+                            <output id="match-max-distance-value" for="match-max-distance"
+                                class="text-xs tabular-nums text-gray-600 dark:text-gray-300"></output>
+                        </div>
+                        <input id="match-max-distance" data-range-output="%" type="range" min="0" max="50" step="1"
+                            class="w-full accent-orange-600">
+                        <p class="text-[11px] text-gray-500 dark:text-gray-400">General candidate distance threshold
+                            (default 25%).</p>
+                    </div>
+                    <div>
+                        <div class="flex items-center justify-between gap-2 mb-1">
+                            <label for="match-max-duration"
+                                class="block text-xs font-medium text-gray-700 dark:text-gray-300">General Duration
+                                Difference</label>
+                            <output id="match-max-duration-value" for="match-max-duration"
+                                class="text-xs tabular-nums text-gray-600 dark:text-gray-300"></output>
+                        </div>
+                        <input id="match-max-duration" data-range-output="%" type="range" min="0" max="50" step="1"
+                            class="w-full accent-orange-600">
+                        <p class="text-[11px] text-gray-500 dark:text-gray-400">Duration cutoff used together with
+                            end-time drift; not a standalone rejection (default 25%).</p>
+                    </div>
+                    <div>
+                        <div class="flex items-center justify-between gap-2 mb-1">
+                            <label for="match-min-margin"
+                                class="block text-xs font-medium text-gray-700 dark:text-gray-300">Ambiguous Candidate
+                                Margin</label>
+                            <output id="match-min-margin-value" for="match-min-margin"
+                                class="text-xs tabular-nums text-gray-600 dark:text-gray-300"></output>
+                        </div>
+                        <input id="match-min-margin" data-range-output="" type="range" min="0" max="0.5" step="0.01"
+                            class="w-full accent-orange-600">
+                        <p class="text-[11px] text-gray-500 dark:text-gray-400">Minimum score gap between top candidates
+                            (default 0.15).</p>
+                    </div>
+                    <div class="sm:col-span-2 border-t border-gray-200 dark:border-gray-700 pt-3">
+                        <h3 class="text-sm font-semibold text-gray-800 dark:text-gray-200">Kinetiqo → Garmin Duplicate
+                            Guard</h3>
+                        <p class="text-xs text-gray-500 dark:text-gray-400 mt-1">These checks run before a FIT upload. A
+                            match links to the existing Garmin activity and updates its writable metadata instead of
+                            uploading a duplicate FIT file.</p>
+                    </div>
+                    <div>
+                        <div class="flex items-center justify-between gap-2 mb-1">
+                            <label for="outbound-start-tol"
+                                class="block text-xs font-medium text-gray-700 dark:text-gray-300">Outbound Start
+                                Window</label>
+                            <output id="outbound-start-tol-value" for="outbound-start-tol"
+                                class="text-xs tabular-nums text-gray-600 dark:text-gray-300"></output>
+                        </div>
+                        <input id="outbound-start-tol" data-range-output="s" type="range" min="0" max="600" step="5"
+                            class="w-full accent-orange-600">
+                        <p class="text-[11px] text-gray-500 dark:text-gray-400">Maximum start-time drift (default 180
+                            seconds).</p>
+                    </div>
+                    <div>
+                        <div class="flex items-center justify-between gap-2 mb-1">
+                            <label for="outbound-end-tol"
+                                class="block text-xs font-medium text-gray-700 dark:text-gray-300">Outbound End
+                                Window</label>
+                            <output id="outbound-end-tol-value" for="outbound-end-tol"
+                                class="text-xs tabular-nums text-gray-600 dark:text-gray-300"></output>
+                        </div>
+                        <input id="outbound-end-tol" data-range-output="s" type="range" min="0" max="900" step="5"
+                            class="w-full accent-orange-600">
+                        <p class="text-[11px] text-gray-500 dark:text-gray-400">Maximum end-time drift (default 240
+                            seconds).</p>
+                    </div>
+                    <div>
+                        <div class="flex items-center justify-between gap-2 mb-1">
+                            <label for="outbound-distance-diff"
+                                class="block text-xs font-medium text-gray-700 dark:text-gray-300">Outbound Distance
+                                Difference</label>
+                            <output id="outbound-distance-diff-value" for="outbound-distance-diff"
+                                class="text-xs tabular-nums text-gray-600 dark:text-gray-300"></output>
+                        </div>
+                        <input id="outbound-distance-diff" data-range-output="%" type="range" min="0" max="25"
+                            step="0.5" class="w-full accent-orange-600">
+                        <p class="text-[11px] text-gray-500 dark:text-gray-400">Maximum distance difference (default
+                            5%).</p>
+                    </div>
+                    <div>
+                        <div class="flex items-center justify-between gap-2 mb-1">
+                            <label for="outbound-duration-diff"
+                                class="block text-xs font-medium text-gray-700 dark:text-gray-300">Outbound Duration
+                                Difference</label>
+                            <output id="outbound-duration-diff-value" for="outbound-duration-diff"
+                                class="text-xs tabular-nums text-gray-600 dark:text-gray-300"></output>
+                        </div>
+                        <input id="outbound-duration-diff" data-range-output="%" type="range" min="0" max="50"
+                            step="0.5" class="w-full accent-orange-600">
+                        <p class="text-[11px] text-gray-500 dark:text-gray-400">Maximum duration difference (default
+                            15%).</p>
+                    </div>
+                    <div>
+                        <div class="flex items-center justify-between gap-2 mb-1">
+                            <label for="outbound-exact-confidence"
+                                class="block text-xs font-medium text-gray-700 dark:text-gray-300">Exact-Pass
+                                Confidence</label>
+                            <output id="outbound-exact-confidence-value" for="outbound-exact-confidence"
+                                class="text-xs tabular-nums text-gray-600 dark:text-gray-300"></output>
+                        </div>
+                        <input id="outbound-exact-confidence" data-range-output="" type="range" min="0" max="1"
+                            step="0.05" class="w-full accent-orange-600">
+                        <p class="text-[11px] text-gray-500 dark:text-gray-400">Confidence required for the first pass
+                            (default 0.70).</p>
+                    </div>
+                    <div>
+                        <div class="flex items-center justify-between gap-2 mb-1">
+                            <label for="outbound-min-confidence"
+                                class="block text-xs font-medium text-gray-700 dark:text-gray-300">Relaxed-Pass
+                                Confidence</label>
+                            <output id="outbound-min-confidence-value" for="outbound-min-confidence"
+                                class="text-xs tabular-nums text-gray-600 dark:text-gray-300"></output>
+                        </div>
+                        <input id="outbound-min-confidence" data-range-output="" type="range" min="0" max="1"
+                            step="0.05" class="w-full accent-orange-600">
+                        <p class="text-[11px] text-gray-500 dark:text-gray-400">Minimum score for relaxed matching
+                            (default 0.60).</p>
+                    </div>
+                    <div>
+                        <div class="flex items-center justify-between gap-2 mb-1">
+                            <label for="outbound-time-fallback"
+                                class="block text-xs font-medium text-gray-700 dark:text-gray-300">Relaxed Time
+                                Fallback</label>
+                            <output id="outbound-time-fallback-value" for="outbound-time-fallback"
+                                class="text-xs tabular-nums text-gray-600 dark:text-gray-300"></output>
+                        </div>
+                        <input id="outbound-time-fallback" data-range-output="s" type="range" min="0" max="600" step="5"
+                            class="w-full accent-orange-600">
+                        <p class="text-[11px] text-gray-500 dark:text-gray-400">Time-only fallback when score is low; 0
+                            disables it (default 180 seconds).</p>
+                    </div>
                 </div>
                 <div>
                     <div class="flex items-center gap-1.5 mb-1">
@@ -1414,8 +1516,27 @@
             }
         }
 
-        const ALL_SYNC_STEPS = ['garmin_to_kinetiqo', 'strava_to_kinetiqo', 'kinetiqo_to_garmin', 'add_weather_info', 'run_agent'];
+        const ALL_SYNC_STEPS = [
+            'garmin_to_kinetiqo',
+            'strava_to_kinetiqo',
+            'kinetiqo_to_garmin',
+            'add_weather_info',
+            'run_agent',
+            'update_strava_description',
+        ];
         let syncOrderSaveTimer = null;
+        const stepOptionsController = (typeof window.kinetiqoInitWorkflowStepOptions === 'function')
+            ? window.kinetiqoInitWorkflowStepOptions({
+                container: document.getElementById('sync-order-card'),
+                statusEl: document.getElementById('status-sync-order'),
+                onSaved: (payload) => {
+                    if (payload && payload.settings) {
+                        currentPayload = payload;
+                        currentSettings = payload.settings;
+                    }
+                },
+            })
+            : null;
 
         function getSelectedSyncOrder() {
             const activeList = document.getElementById('sync-order-active-list');
@@ -1483,12 +1604,21 @@
             if (!aiAgentsEnabled) agentBadge = 'Disabled';
             else if (!aiAgentsConfigured) agentBadge = 'No Agents';
 
+            const hasStravaTemplates = Boolean(currentPayload?.has_strava_templates);
+            const usdActive = stravaEnabled && stravaConfigured && hasStravaTemplates;
+            let usdBadge = 'Disabled';
+            if (!stravaConfigured) usdBadge = 'Not Configured';
+            else if (!stravaEnabled) usdBadge = 'Disabled';
+            else if (!hasStravaTemplates) usdBadge = 'No Templates';
+            else usdBadge = 'Active';
+
             return {
                 garmin_to_kinetiqo: { active: g2kActive, badge: g2kBadge, accent: 'emerald' },
                 strava_to_kinetiqo: { active: s2kActive, badge: s2kBadge, accent: 'orange' },
                 kinetiqo_to_garmin: { active: k2gActive, badge: k2gBadge, accent: 'sky' },
                 add_weather_info: { active: weatherActive, badge: weatherBadge, accent: 'amber' },
                 run_agent: { active: agentActive, badge: agentBadge, accent: 'purple' },
+                update_strava_description: { active: usdActive, badge: usdBadge, accent: 'orange' },
             };
         }
 
@@ -1539,24 +1669,12 @@
             const availItems = Array.from(availList.querySelectorAll('.sync-order-item[data-direction]'));
 
             // Rebuild connector pins after every reorder/activation so the diagram
-            // always represents one serial path from NEW through each active step to END.
-            for (const item of [...activeItems, ...availItems]) {
-                item.querySelectorAll('.sync-order-connector').forEach((connector) => connector.remove());
+            // always represents one serial path from START through each active step to END.
+            if (typeof window.kinetiqoRenderSyncWorkflowConnectors === 'function') {
+                window.kinetiqoRenderSyncWorkflowConnectors(activeList, availList);
+            } else {
+                activeList.classList.toggle('is-empty', activeItems.length === 0);
             }
-            activeItems.forEach((item, index) => {
-                if (index === 0) {
-                    const incoming = document.createElement('span');
-                    incoming.className = 'sync-order-connector sync-order-connector-in';
-                    incoming.setAttribute('aria-hidden', 'true');
-                    item.appendChild(incoming);
-                }
-                const outgoing = document.createElement('span');
-                outgoing.className = 'sync-order-connector sync-order-connector-out';
-                outgoing.setAttribute('aria-hidden', 'true');
-                item.appendChild(outgoing);
-            });
-
-            activeList.classList.toggle('is-empty', activeItems.length === 0);
             document.getElementById('sync-order-active-empty')?.classList.toggle('hidden', activeItems.length > 0);
             document.getElementById('sync-order-available-empty')?.classList.toggle('hidden', availItems.length > 0);
 
@@ -1604,9 +1722,11 @@
 
                 if (pill) {
                     pill.textContent = st.badge;
-                    pill.className = st.active
-                        ? (activeBadgeClasses[st.accent] || activeBadgeClasses.emerald)
-                        : 'sync-order-status-pill px-2 py-0.5 rounded-full text-[11px] font-semibold bg-gray-200 dark:bg-zinc-700 text-gray-600 dark:text-gray-300';
+                    if (st.active) {
+                        pill.className = 'sync-order-status-pill hidden';
+                    } else {
+                        pill.className = 'sync-order-status-pill px-2 py-0.5 rounded-full text-[11px] font-semibold bg-gray-200 dark:bg-zinc-700 text-gray-600 dark:text-gray-300';
+                    }
                 }
             };
 
@@ -1799,6 +1919,12 @@
             updateProviderCardVisualState('garmin');
             updateProviderCardVisualState('strava');
             renderSyncOrder(s.sync_order);
+            if (stepOptionsController) {
+                stepOptionsController.applyStepOptions(s.step_options, s.step_enabled);
+                stepOptionsController.setStepCapable('add_weather_info', Boolean(payload.weather_configured));
+                stepOptionsController.setStepCapable('run_agent', Boolean(payload.ai_agents_configured));
+                stepOptionsController.setSyncRunning(Boolean(payload.has_active_sync));
+            }
         }
 
         function updateProviderCardVisualState(provider) {
@@ -1970,6 +2096,9 @@
             draft.ai_data_source = document.getElementById('ai-data-source-select').value;
             draft.garmin_mcp_unlock_all_tools = document.getElementById('garmin-mcp-unlock-all').checked;
             draft.sync_order = getSelectedSyncOrder();
+            if (stepOptionsController) {
+                draft.step_options = stepOptionsController.readStepOptionsPayload();
+            }
             draft.providers.garmin.enabled = document.getElementById('garmin-enabled').checked;
             draft.providers.garmin.official_personal_api_enabled = document.getElementById('garmin-official-enabled').checked;
             draft.providers.garmin.unofficial_connect_enabled = document.getElementById('garmin-unofficial-enabled').checked;

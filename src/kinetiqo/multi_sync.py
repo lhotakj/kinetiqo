@@ -938,39 +938,23 @@ class MultiProviderSyncCoordinator:
                 key=_activity_start_timestamp,
                 reverse=True,
             )
-            for row in linked_rows:
+            allow_strava_backfill = (
+                self.strava_adapter is not None
+                and bool(settings.providers.strava.enabled)
+                and bool(settings.step_enabled.get("strava_to_kinetiqo", True))
+                and ("strava_to_kinetiqo" in settings.sync_order)
+            )
+            total_meta = len(linked_rows)
+            if total_meta > 0:
+                yield f"Garmin metadata: checking {total_meta} linked activity(ies)..."
+            for meta_idx, row in enumerate(linked_rows, 1):
                 if should_stop and should_stop():
                     stats["stopped"] = True
                     return stats
                 gid = str(row["garmin_activity_id"])
                 local_row_id = int(row["id"]) if row.get("id") is not None else 0
+                yielded_in_iter = False
                 try:
-                    if (
-                        not dry_run
-                        and k2g.metadata.get("description") not in ("target", "skip")
-                        and not str(row.get("description") or "").strip()
-                        and row.get("strava_activity_id")
-                        and self.strava_adapter is not None
-                    ):
-                        strava_client = getattr(self.strava_adapter, "client", None)
-                        detail_fn = getattr(strava_client, "get_activity_detail", None) or getattr(
-                            strava_client, "get_activity", None
-                        )
-                        if callable(detail_fn):
-                            try:
-                                s_detail = detail_fn(row["strava_activity_id"])
-                                s_desc = s_detail.get("description") if isinstance(s_detail, dict) else None
-                                if isinstance(s_desc, str) and s_desc.strip():
-                                    row["description"] = s_desc
-                                    if local_row_id and hasattr(self.repo, "update_activity_description"):
-                                        self.repo.update_activity_description(local_row_id, row["description"])
-                            except Exception as desc_err:
-                                logger.debug(
-                                    "Could not backfill Strava description for local #%s: %s",
-                                    local_row_id,
-                                    desc_err,
-                                )
-
                     try:
                         remote_raw = (
                             adapter.unofficial_client.get_activity_summary(gid)
@@ -1015,6 +999,7 @@ class MultiProviderSyncCoordinator:
                                 _clear_pending_failed_assoc(local_row_id)
                             stats["duplicate_linked"] += 1
                             yield f"Garmin metadata: relinked #{local_row_id} ({row.get('name', '')}) from missing {old_gid} -> {gid}"
+                            yielded_in_iter = True
                             remote_raw = (
                                 adapter.unofficial_client.get_activity_summary(gid)
                                 if adapter.unofficial_client is not None
@@ -1025,6 +1010,8 @@ class MultiProviderSyncCoordinator:
                                 self.repo.mark_garmin_deleted_at_target(profile_id, local_row_id)
                             raise detail_err
                     if not remote_raw:
+                        if meta_idx % 10 == 0 or meta_idx == total_meta:
+                            yield f"Garmin metadata [{meta_idx}/{total_meta}] checked (updated={stats['metadata_updated']})..."
                         continue
                     remote_pa = adapter._from_connect_json(remote_raw)
                     remote_dict = {
@@ -1034,20 +1021,55 @@ class MultiProviderSyncCoordinator:
                         "commute": remote_pa.commute,
                         "visibility": remote_pa.visibility,
                     }
+
+                    desc_rule = k2g.metadata.get("description")
+                    if (
+                        allow_strava_backfill
+                        and not dry_run
+                        and desc_rule not in ("target", "skip")
+                        and row.get("description") is None
+                        and row.get("strava_activity_id")
+                    ):
+                        strava_client = getattr(self.strava_adapter, "client", None)
+                        detail_fn = getattr(strava_client, "get_activity_detail", None) or getattr(
+                            strava_client, "get_activity", None
+                        )
+                        if callable(detail_fn):
+                            try:
+                                s_detail = detail_fn(row["strava_activity_id"])
+                                s_desc = s_detail.get("description") if isinstance(s_detail, dict) else None
+                                clean_desc = s_desc if isinstance(s_desc, str) and s_desc.strip() else ""
+                                row["description"] = clean_desc
+                                if local_row_id and hasattr(self.repo, "update_activity_description"):
+                                    self.repo.update_activity_description(local_row_id, clean_desc)
+                            except Exception as desc_err:
+                                logger.debug(
+                                    "Could not backfill Strava description for local #%s: %s",
+                                    local_row_id,
+                                    desc_err,
+                                )
+
                     patch = build_garmin_metadata_patch(
                         local_source=row,
                         remote_garmin_target=remote_dict,
                         direction_settings=k2g,
                     )
                     if not patch:
+                        if not yielded_in_iter and (meta_idx % 10 == 0 or meta_idx == total_meta):
+                            yield f"Garmin metadata [{meta_idx}/{total_meta}] checked (updated={stats['metadata_updated']})..."
                         continue
+                    field_list = ", ".join(sorted(patch.keys()))
                     if dry_run:
                         stats["dry_run_actions"].append(f"would update metadata on Garmin:{gid}: {sorted(patch.keys())}")
+                        yield f"Garmin metadata [{meta_idx}/{total_meta}] #{local_row_id} ({row.get('name', '')}) -> would update ({field_list})"
                     else:
                         adapter.update_metadata(gid, patch)
                         stats["metadata_updated"] += 1
+                        yield f"Garmin metadata [{meta_idx}/{total_meta}] #{local_row_id} ({row.get('name', '')}) -> updated ({field_list})"
                 except Exception as exc:
                     stats["warnings"].append(redact_secrets(f"Metadata push skipped for Garmin:{gid}: {exc}"))
+                    if not yielded_in_iter and (meta_idx % 10 == 0 or meta_idx == total_meta):
+                        yield f"Garmin metadata [{meta_idx}/{total_meta}] checked (updated={stats['metadata_updated']})..."
 
         return stats
 

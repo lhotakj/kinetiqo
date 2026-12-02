@@ -41,7 +41,7 @@
 |---|---|---|
 | `version` | — | Print Kinetiqo version, build info, and Python runtime |
 | `web` | `--port` (`4444`), `--host` (`0.0.0.0`), `--skip-backup`, `--skip-backup-check`, `-d` | Start async Flask dashboard |
-| `sync` | `--full-sync/-f`, `--fast-sync/-q`, `--period/-p`, `--source [all|garmin|strava]`, `--direction [all|garmin-to-kinetiqo|strava-to-kinetiqo|kinetiqo-to-garmin]`, `--dry-run`, `--enable-strava-cache`, `--cache-ttl` (`60`), `--clear-cache`, `--update-strava-description/-U` (`true`), `--retrigger-ai-agents`, `--weather-data/--no-weather-data`, `--resync-weather`, `-d` | Synchronize Garmin/Strava activities, streams, weather, AI agents, and descriptions |
+| `sync` | `--full-sync/-f`, `--fast-sync/-q`, `--period/-p`, `--source [all|garmin|strava]`, `--direction [all|garmin-to-kinetiqo|strava-to-kinetiqo|kinetiqo-to-garmin]`, `--dry-run`, `--enable-strava-cache`, `--cache-ttl` (`60`), `--clear-cache`, `--update-strava-description/-U`, `--retrigger-ai-agents`, `--weather-data/--no-weather-data`, `--resync-weather`, `-d` | Synchronize Garmin/Strava activities, streams, weather, AI agents, and descriptions (omitted flags honor saved Sync Options; Web UI step levers are Web-only) |
 | `migrate` | `--skip-backup`, `--skip-backup-check`, `-d` | Run pre-migration backup checks and schema migrations (`v001`–`v004`) |
 | `scheduler` | `--once`, `--tick-seconds` (`30.0`), `-d` | Run DB-locked in-app cron scheduler |
 | `flightcheck` | `-d` | Validate DB connection, schema, Strava OAuth health, and Playwright Chromium |

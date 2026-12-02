@@ -1047,6 +1047,210 @@ class TestMultiProviderCoordinatorAndScheduler(unittest.TestCase):
             {"description": "✨ Kinetiqo: Overcast, around -1°C"},
         )
 
+    def test_kinetiqo_to_garmin_skips_strava_backfill_when_strava_step_disabled_and_streams_metadata_logs(self):
+        t_act = datetime(2026, 11, 28, 11, 44, 0, tzinfo=timezone.utc)
+        garmin_pa = ProviderActivity(
+            provider="garmin",
+            external_id="25250000002",
+            start_date=t_act,
+            sport="Ride",
+            name="Old Garmin Name",
+            description="",
+            distance=20000.0,
+            moving_time=3600,
+            elapsed_time=3600,
+        )
+        garmin_adapter = MagicMock()
+        garmin_adapter.capabilities = MagicMock(can_upload_fit=True, can_update_metadata=True)
+        garmin_adapter._from_connect_json.return_value = garmin_pa
+        garmin_adapter.unofficial_client = MagicMock()
+        garmin_adapter.unofficial_client.get_activity_summary.return_value = {
+            "activityId": 25250000002,
+            "activityName": "Old Garmin Name",
+            "description": None,
+            "activityTypeDTO": {"typeKey": "cycling"},
+        }
+
+        strava_client = MagicMock()
+        strava_adapter = MagicMock()
+        strava_adapter.client = strava_client
+
+        repo = MagicMock()
+        repo.get_profile.return_value = {"id": 1}
+        settings = default_sync_settings(strava_enabled=True)
+        settings.providers.garmin.enabled = True
+        settings.providers.garmin.upload_missing_activities = False
+        settings.step_enabled["strava_to_kinetiqo"] = False
+        repo.get_sync_settings.return_value = serialize_sync_settings(settings)
+        repo.get_active_provider_account.return_value = {"id": 9, "provider": "garmin", "status": "connected"}
+        repo.acquire_named_lock.return_value = True
+        repo.clear_invalid_garmin_duplicate_links.return_value = 0
+        repo.list_match_review_queue.return_value = []
+        repo.list_activities_for_matching.return_value = [
+            {
+                "id": 4002,
+                "name": "Afternoon Ride",
+                "description": None,
+                "sport": "Ride",
+                "start_date": t_act,
+                "distance": 20000.0,
+                "moving_time": 3600,
+                "elapsed_time": 3600,
+                "strava_activity_id": 88776655,
+                "garmin_activity_id": "25250000002",
+            }
+        ]
+
+        coord = MultiProviderSyncCoordinator(
+            MagicMock(),
+            repo,
+            garmin_adapter=garmin_adapter,
+            strava_adapter=strava_adapter,
+            sleep_fn=lambda _: None,
+        )
+        gen = coord.iter_run(source="garmin", direction="kinetiqo-to-garmin", dry_run=False)
+        logs: list[str] = []
+        try:
+            while True:
+                logs.append(next(gen))
+        except StopIteration as done:
+            res = done.value
+
+        strava_client.get_activity_detail.assert_not_called()
+        strava_client.get_activity.assert_not_called()
+        self.assertEqual(res["directions"]["kinetiqo_to_garmin"]["metadata_updated"], 1)
+        self.assertTrue(any("Garmin metadata: checking 1 linked activity(ies)..." in line for line in logs))
+        self.assertTrue(any("Garmin metadata [1/1] #4002 (Afternoon Ride) -> updated (name)" in line for line in logs))
+
+    def test_kinetiqo_to_garmin_caches_empty_strava_desc_and_skips_cached_empty_rows(self):
+        t_act = datetime(2026, 11, 28, 11, 44, 0, tzinfo=timezone.utc)
+        garmin_adapter = MagicMock()
+        garmin_adapter.capabilities = MagicMock(can_upload_fit=True, can_update_metadata=True)
+        garmin_adapter.unofficial_client = MagicMock()
+        garmin_adapter.unofficial_client.get_activity_summary.side_effect = [
+            {"activityId": 25250000003, "activityName": "Walk 1", "description": None, "activityTypeDTO": {"typeKey": "walking"}},
+            {"activityId": 25250000004, "activityName": "Walk 2", "description": None, "activityTypeDTO": {"typeKey": "walking"}},
+        ]
+        garmin_adapter._from_connect_json.side_effect = [
+            ProviderActivity(provider="garmin", external_id="25250000003", start_date=t_act, sport="Walk", name="Walk 1", description=""),
+            ProviderActivity(provider="garmin", external_id="25250000004", start_date=t_act, sport="Walk", name="Walk 2", description=""),
+        ]
+
+        strava_client = MagicMock()
+        strava_client.get_activity_detail.return_value = {"id": 111222, "description": ""}
+        strava_adapter = MagicMock()
+        strava_adapter.client = strava_client
+
+        repo = MagicMock()
+        repo.get_profile.return_value = {"id": 1}
+        settings = default_sync_settings(strava_enabled=True)
+        settings.providers.garmin.enabled = True
+        settings.providers.garmin.upload_missing_activities = False
+        repo.get_sync_settings.return_value = serialize_sync_settings(settings)
+        repo.get_active_provider_account.return_value = {"id": 9, "provider": "garmin", "status": "connected"}
+        repo.acquire_named_lock.return_value = True
+        repo.clear_invalid_garmin_duplicate_links.return_value = 0
+        repo.list_match_review_queue.return_value = []
+        repo.list_activities_for_matching.return_value = [
+            {"id": 4003, "name": "Walk 1", "description": None, "sport": "Walk", "start_date": t_act, "strava_activity_id": 111222, "garmin_activity_id": "25250000003"},
+            {"id": 4004, "name": "Walk 2", "description": "", "sport": "Walk", "start_date": t_act, "strava_activity_id": 333444, "garmin_activity_id": "25250000004"},
+        ]
+
+        coord = MultiProviderSyncCoordinator(
+            MagicMock(),
+            repo,
+            garmin_adapter=garmin_adapter,
+            strava_adapter=strava_adapter,
+            sleep_fn=lambda _: None,
+        )
+        coord.run(source="garmin", direction="kinetiqo-to-garmin", dry_run=False)
+        strava_client.get_activity_detail.assert_called_once_with(111222)
+        repo.update_activity_description.assert_called_once_with(4003, "")
+
+    def test_sync_service_only_garmin_workflow_never_calls_strava_api(self):
+        from kinetiqo.config import Config
+        from kinetiqo.sync import SyncService
+
+        t_act = datetime(2026, 11, 28, 11, 44, 0, tzinfo=timezone.utc)
+        cfg = Config()
+        cfg.strava_client_id = "12345"
+        cfg.strava_client_secret = "secret"
+        cfg.strava_refresh_token = "refresh"
+
+        settings = default_sync_settings(strava_enabled=True)
+        settings.providers.garmin.enabled = True
+        settings.providers.garmin.upload_missing_activities = False
+        settings.sync_order = [
+            "strava_to_kinetiqo",
+            "add_weather_info",
+            "run_agent",
+            "update_strava_description",
+            "kinetiqo_to_garmin",
+        ]
+        settings.step_enabled = {
+            "garmin_to_kinetiqo": False,
+            "strava_to_kinetiqo": False,
+            "add_weather_info": False,
+            "run_agent": False,
+            "update_strava_description": False,
+            "kinetiqo_to_garmin": True,
+        }
+
+        repo = MagicMock()
+        repo.get_profile.return_value = {"id": 1}
+        repo.get_sync_settings.return_value = settings
+        repo.get_synced_strava_id_map.return_value = {}
+        repo.get_active_provider_account.return_value = {"id": 9, "provider": "garmin", "status": "connected"}
+        repo.acquire_sync_lease.return_value = True
+        repo.renew_sync_lease.return_value = True
+        repo.acquire_named_lock.return_value = True
+        repo.clear_invalid_garmin_duplicate_links.return_value = 0
+        repo.list_match_review_queue.return_value = []
+        repo.list_activities_for_matching.return_value = [
+            {
+                "id": 4010,
+                "name": "Commute",
+                "description": None,
+                "sport": "Ride",
+                "start_date": t_act,
+                "strava_activity_id": 555666,
+                "garmin_activity_id": "25250000010",
+            }
+        ]
+        repo.update_statistics.return_value = {"engine": "postgresql", "elapsed_ms": 1.0}
+
+        garmin_adapter = MagicMock()
+        garmin_adapter.capabilities = MagicMock(can_upload_fit=True, can_update_metadata=True)
+        garmin_adapter.unofficial_client = MagicMock()
+        garmin_adapter.unofficial_client.get_activity_summary.return_value = {
+            "activityId": 25250000010,
+            "activityName": "Old Name",
+            "description": None,
+            "activityTypeDTO": {"typeKey": "cycling"},
+        }
+        garmin_adapter._from_connect_json.return_value = ProviderActivity(
+            provider="garmin",
+            external_id="25250000010",
+            start_date=t_act,
+            sport="Ride",
+            name="Old Name",
+            description="",
+        )
+
+        with (
+            patch("kinetiqo.sync.create_repository", return_value=repo),
+            patch("kinetiqo.sync.StravaClient") as mock_strava_cls,
+            patch("kinetiqo.multi_sync.MultiProviderSyncCoordinator._resolve_garmin_adapter", return_value=garmin_adapter),
+        ):
+            svc = SyncService(cfg)
+            events = list(svc.sync(full_sync=True, limit_days=63))
+
+        mock_strava_cls.return_value.get_activities.assert_not_called()
+        mock_strava_cls.return_value.get_activity_detail.assert_not_called()
+        mock_strava_cls.return_value.get_athlete.assert_not_called()
+        self.assertTrue(any("Garmin metadata: checking 1 linked activity(ies)..." in ev for ev in events))
+        self.assertTrue(any("Garmin metadata [1/1] #4010 (Commute) -&gt; updated (name)" in ev for ev in events))
+
 
 if __name__ == "__main__":
     unittest.main()

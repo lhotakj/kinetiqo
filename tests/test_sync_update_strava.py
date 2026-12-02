@@ -308,8 +308,8 @@ class TestSyncSurfacesWarningsInUi(unittest.TestCase):
             first_log_event.index("Sync in progress..."),
         )
         self.assertIn("Sync completed successfully", final_event)
-        self.assertIn('style="height: 500px;"', final_event)
-        self.assertIn('<p class="block truncate">', final_event)
+        self.assertIn('style="height: 500px; overflow-x: hidden;"', final_event)
+        self.assertIn('<p class="block max-w-full truncate">', final_event)
         self.assertNotIn('<div class="truncate">', final_event)
         self.assertLess(
             final_event.index("Starting full sync"),
@@ -635,20 +635,20 @@ class TestSyncSurfacesWarningsInUi(unittest.TestCase):
         service.strava.update_activity_description.assert_not_called()
 
     def test_sync_completion_swapped_button_includes_csrf_token(self):
-        """Swapped button at sync completion must include #syncCsrfToken and #retriggerAiAgents."""
+        """Swapped button at sync completion must include #syncCsrfToken (and #syncLimit on full)."""
         service = self._make_service()
         service.strava.get_activities.return_value = iter([[]])
 
         # Test Fast Sync
         events_fast = list(service.sync(full_sync=False, trigger="test", user="tester", limit_days=0))
         final_fast = events_fast[-1]
-        self.assertIn('hx-include="#syncCsrfToken, #updateStravaDesc, #retriggerAiAgents, [name=\'weather_data\'], #resyncWeather"', final_fast)
+        self.assertIn('hx-include="#syncCsrfToken"', final_fast)
         self.assertIn('id="start-sync-btn"', final_fast)
 
         # Test Full Sync
         events_full = list(service.sync(full_sync=True, trigger="test", user="tester", limit_days=0))
         final_full = events_full[-1]
-        self.assertIn('hx-include="#syncCsrfToken, #updateStravaDesc, #retriggerAiAgents, [name=\'weather_data\'], #resyncWeather, #syncLimit"', final_full)
+        self.assertIn('hx-include="#syncCsrfToken, #syncLimit"', final_full)
         self.assertIn('id="start-sync-btn"', final_full)
 
     def test_sync_completion_ai_agents_line_displayed_only_when_in_templates(self):

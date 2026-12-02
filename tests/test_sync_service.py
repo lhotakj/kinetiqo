@@ -247,3 +247,45 @@ def test_sync_yields_and_records_rate_limit_warning(monkeypatch):
     # Must be yielded during sync and rendered in final warnings card
     assert "90% limit has been reached" in event_texts
     assert "15-minute: 92/100" in event_texts
+
+
+def test_sync_respects_step_enabled_and_emits_step_states_marker(monkeypatch):
+    from kinetiqo.sync_settings import default_sync_settings, serialize_sync_settings
+
+    settings = default_sync_settings(strava_enabled=True)
+    settings.step_enabled["strava_to_kinetiqo"] = False
+
+    svc = make_service()
+    svc._rate_limit_warnings_queue = []
+    mock_db = MagicMock()
+    mock_db.acquire_sync_lease.return_value = True
+    mock_db.get_profile.return_value = {"id": 1}
+    mock_db.get_sync_settings.return_value = serialize_sync_settings(settings)
+    svc.db = mock_db
+
+    mock_strava = MagicMock()
+    svc.strava = mock_strava
+
+    monkeypatch.setattr("kinetiqo.sync.load_verified_trophies", lambda: {})
+    monkeypatch.setattr("kinetiqo.sync.save_verified_trophies", MagicMock())
+
+    events = list(svc.sync(full_sync=False, trigger="test"))
+    event_texts = "".join(events)
+
+    mock_strava.get_activities.assert_not_called()
+    assert "turned off for this sync" in event_texts
+
+    # Now verify step_enabled=True emits running/done states with elapsed_ms
+    settings_on = default_sync_settings(strava_enabled=True)
+    mock_db.get_sync_settings.return_value = serialize_sync_settings(settings_on)
+    mock_db.get_synced_activity_ids.return_value = set()
+    mock_strava.get_activities.side_effect = lambda container, after=None: iter([])
+    mock_strava.get_athlete.return_value = {"id": 99}
+    mock_strava.get_athlete_koms.return_value = []
+    mock_strava.pop_rate_limit_warnings.return_value = []
+
+    events_on = list(svc.sync(full_sync=False, trigger="test"))
+    event_texts_on = "".join(events_on)
+    assert 'id="sync-step-states-marker"' in event_texts_on
+    assert "data-sync-step-states=" in event_texts_on
+    assert "elapsed_ms" in event_texts_on

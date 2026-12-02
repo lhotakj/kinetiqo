@@ -28,9 +28,12 @@ from kinetiqo.garmin.mcp_bridge import (
     writeback_refreshed_garmintokens,
 )
 from kinetiqo.garmin.unofficial_connect import GarminAuthResult
+from kinetiqo.sync import SyncService
 from kinetiqo.sync_settings import (
+    ALL_SYNC_STEPS,
     STRAVA_RISK_POLICY_VERSION,
     default_sync_settings,
+    parse_sync_settings,
     serialize_sync_settings,
 )
 from kinetiqo.web.app import app
@@ -315,10 +318,16 @@ class TestSyncOptionsWebAndApi(unittest.TestCase):
         self.assertIn("sync-order-move-down", opt_html)
         self.assertIn("add_weather_info", opt_html)
         self.assertIn("run_agent", opt_html)
+        self.assertIn("update_strava_description", opt_html)
+        self.assertIn('data-step-option="add_weather_info.skip_on_full_sync"', opt_html)
+        self.assertIn('data-step-option="add_weather_info.resync_weather"', opt_html)
+        self.assertIn('data-step-option="run_agent.retrigger_ai_agents"', opt_html)
         self.assertIn("visual_crossing_logo.png", opt_html)
         self.assertIn("cursor-move", opt_html)
         self.assertIn("item.last_error", opt_html)
         self.assertIn("sortable-1.15.7.min.js", opt_html)
+        self.assertIn("sync_workflow.js", opt_html)
+        self.assertNotIn('content: "NEW"', opt_html)
         self.assertIn('id="btn-sync-profile"', opt_html)
         self.assertIn('bg-white/20', opt_html)
         self.assertIn('Reconnect with Strava', opt_html)
@@ -342,10 +351,18 @@ class TestSyncOptionsWebAndApi(unittest.TestCase):
                 resp = self.client.get(path)
                 self.assertEqual(resp.status_code, 200)
                 html = resp.get_data(as_text=True)
+                self.assertIn("sync-page-grid", html)
+                self.assertIn('id="sync-status-panel"', html)
                 self.assertIn('id="sync-directions-summary"', html)
+                self.assertIn('id="sync-flow-active-list"', html)
+                self.assertIn("sync-order-flow-list", html)
+                self.assertIn("sync_workflow.js", html)
                 self.assertIn('id="sync-controls-panel"', html)
                 self.assertIn("Sync Order", html)
-                self.assertIn("Active", html)
+                self.assertIn("sync-lever-input", html)
+                self.assertIn('data-step-toggle="strava_to_kinetiqo"', html)
+                self.assertIn('data-step-duration="strava_to_kinetiqo"', html)
+                self.assertNotIn("sync-step-options mt-3 pt-3 border-t", html)
                 self.assertIn("icons/garmin.svg", html)
                 self.assertIn("icons/strava.svg", html)
                 self.assertIn("img/kinetiqo_logo.png", html)
@@ -404,6 +421,40 @@ class TestSyncOptionsWebAndApi(unittest.TestCase):
             json={"sync_order": ["kinetiqo_to_garmin", "kinetiqo_to_garmin"]},
         )
         self.assertEqual(bad_res.status_code, 422)
+
+    @patch("flask_login.utils._get_user")
+    @patch("kinetiqo.web.app.get_db")
+    def test_step_options_api_persists_and_locks_during_active_sync(self, mock_get_db, mock_get_user):
+        mock_get_user.return_value = MagicMock(is_authenticated=True, id="admin")
+        mock_repo = MagicMock()
+        mock_repo.get_profile.return_value = {"id": 1, "strava_sync_acknowledged_version": None}
+        mock_repo.get_sync_settings.return_value = serialize_sync_settings(default_sync_settings(strava_enabled=False))
+        mock_repo.get_active_provider_account.return_value = None
+        mock_repo.has_active_sync_job.return_value = False
+        mock_get_db.return_value = mock_repo
+
+        res = self.client.put(
+            "/api/sync-options/step-options",
+            json={
+                "add_weather_info": {"skip_on_full_sync": False, "resync_weather": True},
+                "run_agent": {"retrigger_ai_agents": True},
+                "step_enabled": {"run_agent": False},
+            },
+        )
+        self.assertEqual(res.status_code, 200)
+        saved_json = mock_repo.save_sync_settings.call_args[0][1]
+        self.assertIn('"skip_on_full_sync":false', saved_json)
+        self.assertIn('"resync_weather":true', saved_json)
+        self.assertIn('"retrigger_ai_agents":true', saved_json)
+        self.assertIn('"run_agent":false', saved_json)
+
+        # Locked while a sync job is actively running
+        mock_repo.has_active_sync_job.return_value = True
+        locked_res = self.client.put(
+            "/api/sync-options/step-options",
+            json={"run_agent": {"retrigger_ai_agents": False}},
+        )
+        self.assertEqual(locked_res.status_code, 409)
 
 
 class TestCliAndAiSourceRouting(unittest.TestCase):
@@ -509,6 +560,59 @@ class TestCliAndAiSourceRouting(unittest.TestCase):
                 }):
                     listed = list_garmin_mcp_tools(cfg, repo, profile_id=1, unlock_all=False)
                     self.assertEqual([t["name"] for t in listed], ["list_activities"])
+
+    def test_step_enabled_defaults_and_validation(self):
+        settings = default_sync_settings(strava_enabled=True)
+        for step in ALL_SYNC_STEPS:
+            self.assertTrue(settings.step_enabled[step])
+
+        parsed = parse_sync_settings(json.dumps({"step_enabled": {"run_agent": False}}))
+        self.assertFalse(parsed.step_enabled["run_agent"])
+        self.assertTrue(parsed.step_enabled["strava_to_kinetiqo"])
+
+        with self.assertRaises(ValueError):
+            parse_sync_settings(json.dumps({"step_enabled": {"unknown_step": False}}))
+
+    def test_cli_sync_has_no_lever_flags_and_respects_saved_settings(self):
+        runner = CliRunner()
+        help_res = runner.invoke(cli, ["sync", "--help"], catch_exceptions=False)
+        self.assertEqual(help_res.exit_code, 0)
+        self.assertNotIn("--step-enabled", help_res.output)
+        self.assertNotIn("--enable-step", help_res.output)
+
+        saved = default_sync_settings(strava_enabled=True)
+        saved.step_enabled["strava_to_kinetiqo"] = False
+        saved.step_options.add_weather_info.skip_on_full_sync = False
+        saved.step_options.add_weather_info.resync_weather = True
+        saved.step_options.run_agent.retrigger_ai_agents = True
+        mock_repo = MagicMock()
+        mock_repo.acquire_sync_lease.return_value = True
+        mock_repo.get_profile.return_value = {"id": 1}
+        mock_repo.get_sync_settings.return_value = serialize_sync_settings(saved)
+
+        # 1) Omitted flags pass None so SyncService respects saved SyncSettings
+        with patch("kinetiqo.cli._prepare_db", return_value=(Config(), mock_repo)):
+            with patch("kinetiqo.cli.SyncService") as mock_svc_cls:
+                mock_svc = mock_svc_cls.return_value
+                mock_svc.sync.return_value = []
+                res = runner.invoke(cli, ["sync", "--fast-sync"], catch_exceptions=False)
+                self.assertEqual(res.exit_code, 0)
+                kwargs = mock_svc.sync.call_args.kwargs
+                self.assertIsNone(kwargs["update_strava"])
+                self.assertIsNone(kwargs["retrigger_ai_agents"])
+                self.assertIsNone(kwargs["resync_weather"])
+                self.assertIsNone(kwargs["update_weather"])
+
+        # 2) End-to-end CLI run honors saved step_enabled from user profile
+        mock_repo.get_synced_activity_ids.return_value = set()
+        with patch("kinetiqo.cli._prepare_db", return_value=(Config(), mock_repo)):
+            with patch("kinetiqo.sync.create_repository", return_value=mock_repo):
+                with patch("kinetiqo.sync.StravaClient") as mock_strava_cls:
+                    with patch("kinetiqo.sync.load_verified_trophies", return_value={}):
+                        with patch("kinetiqo.sync.save_verified_trophies"):
+                            res = runner.invoke(cli, ["sync", "--fast-sync"], catch_exceptions=False)
+                            self.assertEqual(res.exit_code, 0)
+                            mock_strava_cls.return_value.get_activities.assert_not_called()
 
 
 if __name__ == "__main__":

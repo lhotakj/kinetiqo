@@ -4353,6 +4353,19 @@ def sync_page():
     return redirect(url_for('fastsync'))
 
 
+def _has_active_sync_for_user(repo) -> bool:
+    """Return True strictly when the repo confirms an active sync job for the current user."""
+    if repo is None or not hasattr(repo, 'has_active_sync_job'):
+        return False
+    try:
+        user_id = str(getattr(current_user, 'id', 'admin'))
+        if hasattr(repo, 'recover_expired_sync_jobs'):
+            repo.recover_expired_sync_jobs()
+        return repo.has_active_sync_job(user_id) is True
+    except Exception:
+        return False
+
+
 def _build_sync_flow_summary(repo, profile=None) -> dict:
     """Summarize enabled sync providers and per-step workflow order for Fast/Full Sync UI."""
     from kinetiqo.sync_settings import (
@@ -4481,6 +4494,16 @@ def _build_sync_flow_summary(repo, profile=None) -> dict:
     else:
         a_label, a_detail = 'Active', f'Triggers AI enrichment ({ai_agents_count} agent{"s" if ai_agents_count != 1 else ""})'
 
+    has_strava_templates = _has_strava_description_templates()
+    if not strava_configured:
+        usd_label, usd_detail = 'Not configured', 'Strava API credentials not configured'
+    elif not strava_enabled:
+        usd_label, usd_detail = 'Disabled', 'Disabled in Sync Options'
+    elif not has_strava_templates:
+        usd_label, usd_detail = 'No Templates', 'Configure UPDATE_STRAVA_* templates in Settings'
+    else:
+        usd_label, usd_detail = 'Active', 'Updates Strava descriptions from templates'
+
     step_cards = {
         'garmin_to_kinetiqo': {
             'key': 'garmin_to_kinetiqo',
@@ -4547,14 +4570,34 @@ def _build_sync_flow_summary(repo, profile=None) -> dict:
             'status_label': a_label,
             'status_detail': a_detail,
         },
+        'update_strava_description': {
+            'key': 'update_strava_description',
+            'title': 'Update Strava description',
+            'kind': 'direction',
+            'source_icon': 'img/kinetiqo_logo.png',
+            'target_icon': 'icons/strava.svg',
+            'source_alt': 'Kinetiqo logo',
+            'target_alt': 'Strava logo',
+            'active': bool(strava_configured and strava_enabled and has_strava_templates),
+            'accent': 'orange',
+            'status_label': usd_label,
+            'status_detail': usd_detail,
+        },
     }
+
+    raw_step_enabled = getattr(settings, 'step_enabled', None) or {}
+    step_enabled = {k: bool(raw_step_enabled.get(k, True)) for k in ALL_SYNC_STEPS}
 
     active_steps = []
     active_keys = set()
     for key in sync_order:
         card = step_cards.get(key)
         if card and card['active']:
-            active_steps.append({'step': len(active_steps) + 1, **card})
+            active_steps.append({
+                'step': len(active_steps) + 1,
+                'enabled': step_enabled.get(key, True),
+                **card,
+            })
             active_keys.add(key)
 
     inactive_steps = []
@@ -4576,9 +4619,13 @@ def _build_sync_flow_summary(repo, profile=None) -> dict:
         'strava_configured': strava_configured,
         'strava_enabled': strava_enabled,
         'strava_inbound': strava_inbound,
+        'has_strava_templates': has_strava_templates,
         'weather_configured': weather_configured,
         'ai_agents_active': ai_agents_active,
+        'has_active_sync': _has_active_sync_for_user(repo),
         'sync_order': sync_order,
+        'step_enabled': step_enabled,
+        'step_options': settings.step_options.model_dump(mode='json'),
         'ordered_directions': active_steps,
         'inactive_steps': inactive_steps,
     }
@@ -4655,14 +4702,63 @@ def start_sync_ui(type):
     if repo.has_active_sync_job(user_id):
         return jsonify({'error': 'You already have an active sync job.'}), 409
 
-    update_strava = request.form.get('update_strava') in ('on', 'true', '1')
-    retrigger_ai_agents = request.form.get('retrigger_ai_agents') in ('on', 'true', '1')
+    from kinetiqo.sync_settings import (
+        SyncSettings,
+        default_sync_settings,
+        parse_sync_settings,
+    )
+
+    profile = repo.get_profile() if hasattr(repo, 'get_profile') else {}
+    prof = profile if isinstance(profile, dict) else {}
+    profile_id = _profile_id(prof) or 1
+    strava_configured = bool(
+        getattr(config, 'strava_client_id', '')
+        and getattr(config, 'strava_client_secret', '')
+        and (getattr(config, 'strava_refresh_token', '') or prof.get('refresh_token'))
+    )
+    settings = default_sync_settings(strava_enabled=strava_configured)
+    if hasattr(repo, 'get_sync_settings'):
+        try:
+            raw_ss = repo.get_sync_settings(profile_id, strava_enabled_fallback=strava_configured)
+            if isinstance(raw_ss, SyncSettings):
+                settings = raw_ss
+            elif isinstance(raw_ss, (dict, str)):
+                settings = parse_sync_settings(raw_ss, strava_enabled_fallback=strava_configured)
+        except Exception:
+            pass
+
+    raw_step_enabled = getattr(settings, 'step_enabled', None) or {}
+
+    if 'update_strava' in request.form:
+        update_strava = request.form.get('update_strava') in ('on', 'true', '1')
+    else:
+        update_strava = (
+            ('update_strava_description' in settings.sync_order)
+            and bool(raw_step_enabled.get('update_strava_description', True))
+        )
+
+    if 'retrigger_ai_agents' in request.form:
+        retrigger_ai_agents = request.form.get('retrigger_ai_agents') in ('on', 'true', '1')
+    else:
+        retrigger_ai_agents = bool(settings.step_options.run_agent.retrigger_ai_agents)
+
     weather_configured = _is_weather_configured()
+    weather_skip_on_full_sync = bool(settings.step_options.add_weather_info.skip_on_full_sync)
     if weather_configured:
-        update_weather = 'on' in request.form.getlist('weather_data')
-        resync_weather = request.form.get('resync_weather') in ('on', 'true', '1')
-        if resync_weather and not update_weather:
-            return jsonify({'error': 'Weather data must be enabled to resync existing weather.'}), 422
+        if 'weather_data' in request.form:
+            update_weather = 'on' in request.form.getlist('weather_data')
+        else:
+            update_weather = (
+                ('add_weather_info' in settings.sync_order)
+                and bool(raw_step_enabled.get('add_weather_info', True))
+                and not (type == 'full' and weather_skip_on_full_sync)
+            )
+        if 'resync_weather' in request.form:
+            resync_weather = request.form.get('resync_weather') in ('on', 'true', '1')
+            if resync_weather and not update_weather:
+                return jsonify({'error': 'Weather data must be enabled to resync existing weather.'}), 422
+        else:
+            resync_weather = bool(update_weather and settings.step_options.add_weather_info.resync_weather)
     else:
         update_weather = False
         resync_weather = False
@@ -4753,12 +4849,12 @@ def start_sync_ui(type):
 
     safe_job_id = html.escape(job_id)
     return f'''
-    <div id="sync-log-area" data-sync-job-id="{safe_job_id}">
-        <div sse-connect="{sse_url}">
-            <div id="sync-result" sse-swap="message" hx-swap="innerHTML" class="bg-gray-50 rounded-lg p-4 min-h-[200px] border border-gray-100">
-                <div class="mb-4">
-                    <div class="font-mono text-xs text-gray-600 overflow-y-auto space-y-1" style="height: 500px;">
-                        <p class="block truncate">Initializing sync...</p>
+    <div id="sync-log-area" data-sync-job-id="{safe_job_id}" class="min-w-0 overflow-hidden">
+        <div sse-connect="{sse_url}" class="min-w-0 overflow-hidden">
+            <div id="sync-result" sse-swap="message" hx-swap="innerHTML" class="bg-gray-50 rounded-lg p-4 min-h-[200px] border border-gray-100 min-w-0 overflow-hidden">
+                <div class="mb-4 min-w-0 overflow-hidden">
+                    <div class="font-mono text-xs text-gray-600 overflow-y-auto min-w-0 w-full space-y-1" style="height: 500px; overflow-x: hidden;">
+                        <p class="block max-w-full truncate">Initializing sync...</p>
                     </div>
                 </div>
                 <script>window.kinetiqoCurrentSyncJobId = {json_module.dumps(job_id)};</script>
@@ -4773,7 +4869,7 @@ def start_sync_ui(type):
     </div>
     
     <button id="start-sync-btn" hx-swap-oob="true" disabled
-            class="px-6 py-2.5 bg-gray-400 text-white rounded-lg text-sm font-medium transition shadow-sm inline-flex items-center justify-center cursor-not-allowed">
+            class="px-5 py-2 bg-gray-400 text-white rounded-lg text-sm font-medium transition shadow-sm inline-flex items-center justify-center cursor-not-allowed">
         <img src="/static/img/kinetiqo-loading-32x32.webp" alt="Loading..." class="h-5 w-5 inline-block" width="20" height="20">
     </button>
     '''
@@ -6604,7 +6700,7 @@ def _extract_garmin_token_status(garmin_acct: dict, profile_id: int) -> dict:
     return status
 
 
-def _sync_options_payload(repo, profile: Optional[dict]) -> dict:
+def _sync_options_payload(repo, profile: Optional[dict], *, has_active_sync: Optional[bool] = None) -> dict:
     from kinetiqo.sync_settings import STRAVA_RISK_POLICY_VERSION, parse_sync_settings
 
     profile_id = _profile_id(profile) or 1
@@ -6650,10 +6746,12 @@ def _sync_options_payload(repo, profile: Optional[dict]) -> dict:
         'settings': settings.model_dump(mode='json'),
         'garmin_account': safe_garmin,
         'strava_configured': strava_configured,
+        'has_strava_templates': _has_strava_description_templates(),
         'weather_configured': _is_weather_configured(),
         'ai_agents_configured': bool(ai_agents_enabled and ai_agents_count > 0),
         'ai_agents_enabled': ai_agents_enabled,
         'ai_agents_count': ai_agents_count,
+        'has_active_sync': _has_active_sync_for_user(repo) if has_active_sync is None else bool(has_active_sync),
         'strava_acknowledged': bool(
             profile and profile.get('strava_sync_acknowledged_version') == STRAVA_RISK_POLICY_VERSION
         ),
@@ -6706,9 +6804,10 @@ def sync_options_api():
         if ack_requested and not already_ack:
             repo.record_strava_sync_acknowledgement(profile_id, STRAVA_RISK_POLICY_VERSION)
 
+    active_sync_before_save = _has_active_sync_for_user(repo)
     repo.save_sync_settings(profile_id, serialize_sync_settings(validated))
     updated_profile = repo.get_profile() or profile
-    return jsonify(_sync_options_payload(repo, updated_profile))
+    return jsonify(_sync_options_payload(repo, updated_profile, has_active_sync=active_sync_before_save))
 
 
 @app.route('/api/sync-options/order', methods=['PUT'])
@@ -6743,9 +6842,84 @@ def sync_options_order_api():
         validated = SyncSettings.model_validate(merged)
     except Exception as exc:
         return jsonify({'error': f'Invalid sync order: {exc}', 'field': 'sync_order'}), 422
+    active_sync_before_save = _has_active_sync_for_user(repo)
     repo.save_sync_settings(profile_id, serialize_sync_settings(validated))
     updated_profile = repo.get_profile() or profile
-    return jsonify(_sync_options_payload(repo, updated_profile))
+    return jsonify(_sync_options_payload(repo, updated_profile, has_active_sync=active_sync_before_save))
+
+
+@app.route('/api/sync-options/step-options', methods=['PUT'])
+@login_required
+def sync_options_step_options_api():
+    """Update per-step workflow flags in profile.sync_settings_json (read-only during active sync)."""
+    from kinetiqo.profile_sync import ensure_default_profile
+    from kinetiqo.sync_settings import (
+        SyncSettings,
+        parse_sync_settings,
+        serialize_sync_settings,
+    )
+
+    repo = get_db()
+    if _has_active_sync_for_user(repo):
+        return jsonify({
+            'error': 'Workflow step options are read-only while a sync is running.',
+            'field': 'step_options',
+        }), 409
+
+    profile = repo.get_profile() or ensure_default_profile(config, repo)
+    profile_id = _profile_id(profile) or 1
+    strava_configured = bool(
+        getattr(config, 'strava_client_id', '')
+        and getattr(config, 'strava_client_secret', '')
+        and (getattr(config, 'strava_refresh_token', '') or (profile or {}).get('refresh_token'))
+    )
+    current = parse_sync_settings(
+        repo.get_sync_settings(profile_id),
+        strava_enabled_fallback=strava_configured,
+    )
+    data = request.get_json(silent=True) or {}
+    if not isinstance(data, dict):
+        return jsonify({'error': 'Invalid step_options payload.', 'field': 'step_options'}), 422
+
+    merged = current.model_dump(mode='json')
+    step_opts = dict(merged.get('step_options') or {})
+    weather_opts = dict(step_opts.get('add_weather_info') or {})
+    agent_opts = dict(step_opts.get('run_agent') or {})
+
+    raw_weather = data.get('add_weather_info') if isinstance(data.get('add_weather_info'), dict) else {}
+    raw_agent = data.get('run_agent') if isinstance(data.get('run_agent'), dict) else {}
+
+    for key in ('skip_on_full_sync', 'resync_weather'):
+        if key in raw_weather:
+            weather_opts[key] = bool(raw_weather[key])
+        elif key in data:
+            weather_opts[key] = bool(data[key])
+
+    if 'retrigger_ai_agents' in raw_agent:
+        agent_opts['retrigger_ai_agents'] = bool(raw_agent['retrigger_ai_agents'])
+    elif 'retrigger_ai_agents' in data:
+        agent_opts['retrigger_ai_agents'] = bool(data['retrigger_ai_agents'])
+
+    step_opts['add_weather_info'] = weather_opts
+    step_opts['run_agent'] = agent_opts
+    merged['step_options'] = step_opts
+
+    raw_step_enabled = data.get('step_enabled')
+    if isinstance(raw_step_enabled, dict):
+        cur_enabled = dict(merged.get('step_enabled') or {})
+        for k, v in raw_step_enabled.items():
+            cur_enabled[str(k)] = bool(v)
+        merged['step_enabled'] = cur_enabled
+
+    try:
+        validated = SyncSettings.model_validate(merged)
+    except Exception as exc:
+        return jsonify({'error': f'Invalid step options: {exc}', 'field': 'step_options'}), 422
+
+    active_sync_before_save = _has_active_sync_for_user(repo)
+    repo.save_sync_settings(profile_id, serialize_sync_settings(validated))
+    updated_profile = repo.get_profile() or profile
+    return jsonify(_sync_options_payload(repo, updated_profile, has_active_sync=active_sync_before_save))
 
 
 @app.route('/api/sync-options/reset', methods=['POST'])

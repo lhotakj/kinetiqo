@@ -182,7 +182,15 @@ class SyncService:
             # skip the API calls entirely for the rest of this sync. Already
             # reported once, so stay silent here to avoid spamming the log.
             return DESC_SKIPPED, None
-        activity_id = activity["id"]
+        activity_id = activity.get("strava_activity_id") or activity["id"]
+        internal_row_id = activity.get("internal_id")
+        if (
+            not isinstance(internal_row_id, int)
+            or isinstance(internal_row_id, bool)
+        ) and activity.get("strava_activity_id") is not None:
+            raw_id = activity.get("id")
+            if isinstance(raw_id, int) and not isinstance(raw_id, bool):
+                internal_row_id = raw_id
         try:
             if detail is None:
                 detail = self.strava.get_activity_detail(activity_id)
@@ -202,7 +210,6 @@ class SyncService:
             )
             if getattr(description_context, "last_weather_placeholder_missing", False):
                 return DESC_DEFERRED, None
-            internal_row_id = activity.get("internal_id")
             if new_description is None or new_description == existing_description:
                 if (
                     existing_description
@@ -328,11 +335,15 @@ class SyncService:
             description_context.last_ai_status = "retriggered"
         return failed_agents
 
-    def _build_multi_sync_coordinator(self):
+    def _build_multi_sync_coordinator(self, *, allow_strava: bool = True):
         from kinetiqo.multi_sync import MultiProviderSyncCoordinator
         from kinetiqo.providers.strava_adapter import StravaReadOnlyAdapter
 
-        strava_adapter = StravaReadOnlyAdapter(self.strava) if getattr(self.config, "strava_client_id", "") else None
+        strava_adapter = (
+            StravaReadOnlyAdapter(self.strava)
+            if allow_strava and getattr(self.config, "strava_client_id", "")
+            else None
+        )
         return MultiProviderSyncCoordinator(self.config, self.db, strava_adapter=strava_adapter)
 
     def _iter_multi_sync(
@@ -345,10 +356,11 @@ class SyncService:
         before_epoch: int | None = None,
         dry_run: bool = False,
         should_stop=None,
+        allow_strava: bool = True,
     ):
         """Iterate progress messages from multi-provider sync and return the summary dict."""
         if type(self).run_multi_sync is SyncService.run_multi_sync and "run_multi_sync" not in self.__dict__:
-            coord = self._build_multi_sync_coordinator()
+            coord = self._build_multi_sync_coordinator(allow_strava=allow_strava)
             res = yield from coord.iter_run(
                 source=source,
                 direction=direction,
@@ -379,9 +391,15 @@ class SyncService:
         dry_run: bool = False,
         should_stop=None,
         progress_cb=None,
+        allow_strava: bool | None = None,
     ) -> dict:
         """Run the v2 multi-provider coordinator across Garmin and read-only Strava."""
-        coord = self._build_multi_sync_coordinator()
+        eff_allow_strava = (
+            (source != "garmin" and direction not in ("garmin-to-kinetiqo", "kinetiqo-to-garmin"))
+            if allow_strava is None
+            else bool(allow_strava)
+        )
+        coord = self._build_multi_sync_coordinator(allow_strava=eff_allow_strava)
         return coord.run(
             source=source,
             direction=direction,
@@ -399,10 +417,10 @@ class SyncService:
         trigger: str = "unknown",
         user: str = "-",
         limit_days: int = 0,
-        update_strava: bool = True,
-        retrigger_ai_agents: bool = False,
+        update_strava: bool | None = None,
+        retrigger_ai_agents: bool | None = None,
         update_weather: bool | None = None,
-        resync_weather: bool = False,
+        resync_weather: bool | None = None,
         cancel_requested=None,
         job_id: str | None = None,
         source: str = "all",
@@ -441,6 +459,18 @@ class SyncService:
         lease_lost = threading.Event()
         lease_thread = None
         lease_acquired = False
+        step_states: dict[str, dict[str, Any]] = {}
+
+        def _step_begin(step_key: str) -> float:
+            step_states[step_key] = {"status": "running", "elapsed_ms": 0}
+            return time.perf_counter()
+
+        def _step_end(step_key: str, t0: float, *, skipped: bool = False) -> None:
+            elapsed_ms = max(0, int(round((time.perf_counter() - t0) * 1000)))
+            step_states[step_key] = {
+                "status": "skipped" if skipped else "done",
+                "elapsed_ms": elapsed_ms,
+            }
 
         def yield_log(msg, final=False, is_stopped=False):
             msg = str(msg).replace('\n', ' ').replace('\r', '')
@@ -448,10 +478,18 @@ class SyncService:
             log_buffer.append(f"[{datetime.now().strftime('%H:%M:%S')}] {msg}")
             if len(log_buffer) > 20:
                 log_buffer.pop(0)
-            log_content = '<div class="font-mono text-xs text-gray-600 overflow-y-auto space-y-1" style="height: 500px;">'
+            log_content = '<div class="font-mono text-xs text-gray-600 overflow-y-auto min-w-0 w-full space-y-1" style="height: 500px; overflow-x: hidden;">'
             for line in log_buffer:
-                log_content += f'<p class="block truncate">{html.escape(line)}</p>'
+                log_content += f'<p class="block max-w-full truncate">{html.escape(line)}</p>'
             log_content += '</div>'
+            if final:
+                for st in step_states.values():
+                    if isinstance(st, dict) and st.get("status") == "running":
+                        st["status"] = "skipped" if is_stopped else "done"
+            step_marker_html = ""
+            if step_states:
+                encoded_states = html.escape(json.dumps(step_states, separators=(",", ":")))
+                step_marker_html = f'<span id="sync-step-states-marker" class="hidden" data-sync-step-states="{encoded_states}"></span>'
             status_html = """<div class="text-center pt-4 border-t border-gray-200">
                 <p class="text-sm font-medium mb-3 inline-flex items-center justify-center gap-2 sync-progress-text">
                     <img src="/static/img/kinetiqo-loading-32x32.webp" alt="Loading..." class="h-4 w-4 inline-block" width="16" height="16">
@@ -479,9 +517,10 @@ class SyncService:
                         <p class="text-xs font-semibold text-yellow-800 mb-1">⚠️ {len(sync_warnings)} warning(s) during sync:</p>
                         <ul class="text-xs text-yellow-700 list-disc list-inside space-y-0.5 max-h-32 overflow-y-auto">{warning_items}</ul>
                     </div>"""
-                wrapper_html = f"""<div id="sync-log-area" hx-swap-oob="true">
-                    <div class="bg-gray-50 rounded-lg p-4 min-h-[200px] border border-gray-100">
-                        <div class="mb-4">{log_content}</div>
+                wrapper_html = f"""<div id="sync-log-area" hx-swap-oob="true" class="min-w-0 overflow-hidden">
+                    <div class="bg-gray-50 rounded-lg p-4 min-h-[200px] border border-gray-100 min-w-0 overflow-hidden">
+                        {step_marker_html}
+                        <div class="mb-4 min-w-0 overflow-hidden">{log_content}</div>
                         <div class="text-center pt-4 border-t border-gray-200">
                             <p class="text-sm {status_color} font-medium mb-3">{status_msg}</p>
                             {warnings_html}
@@ -489,9 +528,9 @@ class SyncService:
                     </div>
                 </div>"""
                 hx_include = (
-                    'hx-include="#syncCsrfToken, #updateStravaDesc, #retriggerAiAgents, [name=\'weather_data\'], #resyncWeather, #syncLimit"'
+                    'hx-include="#syncCsrfToken, #syncLimit"'
                     if full_sync
-                    else 'hx-include="#syncCsrfToken, #updateStravaDesc, #retriggerAiAgents, [name=\'weather_data\'], #resyncWeather"'
+                    else 'hx-include="#syncCsrfToken"'
                 )
                 button_html = f"""<button id="start-sync-btn"
                         hx-post="/sync/start/{sync_type_str}"
@@ -499,13 +538,13 @@ class SyncService:
                         hx-swap="outerHTML"
                         hx-swap-oob="true"
                         {hx_include}
-                        class="px-6 py-2.5 bg-orange-600 hover:bg-orange-700 dark:bg-orange-700 dark:hover:bg-orange-800 text-white rounded-lg text-sm font-medium transition shadow-sm inline-flex items-center">
+                        class="px-5 py-2 bg-orange-600 hover:bg-orange-700 dark:bg-orange-700 dark:hover:bg-orange-800 text-white rounded-lg text-sm font-medium transition shadow-sm inline-flex items-center">
                     <svg class="w-4 h-4 mr-2" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M14.752 11.168l-3.197-2.132A1 1 0 0010 9.87v4.263a1 1 0 001.555.832l3.197-2.132a1 1 0 000-1.664z"></path><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M21 12a9 9 0 11-18 0 9 9 0 0118 0z"></path></svg>
                     Start Sync
                 </button>"""
                 return f"data: {(wrapper_html + button_html).replace(chr(10), '')}\n\n"
             else:
-                live_html = f'<div class="mb-4">{log_content}</div>{status_html}'
+                live_html = f'{step_marker_html}<div class="mb-4 min-w-0 overflow-hidden">{log_content}</div>{status_html}'
                 return f"data: {live_html.replace(chr(10), '')}\n\n"
 
         def drain_rate_limit_warnings():
@@ -592,6 +631,10 @@ class SyncService:
                     full_sync=full_sync,
                     after_epoch=sync_after_epoch,
                     dry_run=dry_run,
+                    allow_strava=(
+                        source != "garmin"
+                        and direction not in ("garmin-to-kinetiqo", "kinetiqo-to-garmin")
+                    ),
                 )
                 if res.get("stopped") or should_stop():
                     stopped = True
@@ -662,8 +705,10 @@ class SyncService:
                 "kinetiqo_to_garmin",
                 "add_weather_info",
                 "run_agent",
+                "update_strava_description",
             ]
             has_configured_sync_settings = False
+            parsed_ss = None
             prof_row = profile if isinstance(profile, dict) else {}
             eff_pid = prof_row.get("id") if isinstance(prof_row.get("id"), int) else 1
             if hasattr(self.db, "get_sync_settings"):
@@ -675,7 +720,6 @@ class SyncService:
                     )
 
                     raw_ss = self.db.get_sync_settings(eff_pid, strava_enabled_fallback=strava_configured)
-                    parsed_ss = None
                     if isinstance(raw_ss, SyncSettings):
                         parsed_ss = raw_ss
                     elif isinstance(raw_ss, (dict, str)):
@@ -688,6 +732,60 @@ class SyncService:
                         sync_order = list(raw_order) if raw_order is not None else list(DEFAULT_SYNC_ORDER)
                 except Exception:
                     pass
+
+            step_enabled_map: dict[str, bool] = {}
+            if has_configured_sync_settings and parsed_ss is not None:
+                raw_step_enabled = getattr(parsed_ss, "step_enabled", None) or {}
+                if isinstance(raw_step_enabled, dict):
+                    step_enabled_map = {str(k): bool(v) for k, v in raw_step_enabled.items()}
+
+            def _is_step_enabled(step_key: str) -> bool:
+                return step_enabled_map.get(step_key, True)
+
+            weather_skip_on_full_sync = True
+            if has_configured_sync_settings and parsed_ss is not None:
+                step_opts = getattr(parsed_ss, "step_options", None)
+                weather_opts = getattr(step_opts, "add_weather_info", None)
+                agent_opts = getattr(step_opts, "run_agent", None)
+                weather_skip_on_full_sync = bool(getattr(weather_opts, "skip_on_full_sync", True))
+                effective_update_strava = (
+                    bool(update_strava)
+                    if update_strava is not None
+                    else (("update_strava_description" in sync_order) and _is_step_enabled("update_strava_description"))
+                )
+                effective_retrigger_ai = (
+                    bool(retrigger_ai_agents)
+                    if retrigger_ai_agents is not None
+                    else bool(getattr(agent_opts, "retrigger_ai_agents", False))
+                )
+                effective_resync_weather = (
+                    bool(resync_weather)
+                    if resync_weather is not None
+                    else bool(getattr(weather_opts, "resync_weather", False))
+                )
+                weather_enabled = (
+                    bool(update_weather)
+                    if update_weather is not None
+                    else (
+                        ("add_weather_info" in sync_order)
+                        and _is_step_enabled("add_weather_info")
+                        and not (full_sync and weather_skip_on_full_sync)
+                    )
+                )
+            else:
+                effective_update_strava = True if update_strava is None else bool(update_strava)
+                effective_retrigger_ai = False if retrigger_ai_agents is None else bool(retrigger_ai_agents)
+                effective_resync_weather = False if resync_weather is None else bool(resync_weather)
+                weather_enabled = (
+                    bool(update_weather)
+                    if update_weather is not None
+                    else (bool(profile.get("enable_weather_data", False)) and not full_sync)
+                )
+                weather_enabled = weather_enabled or effective_resync_weather
+
+            update_strava = effective_update_strava
+            retrigger_ai_agents = effective_retrigger_ai
+            resync_weather = effective_resync_weather
 
             description_context = None
             description_update_ids: set[str] = set()
@@ -790,12 +888,6 @@ class SyncService:
                 has_ai_agent_token(getattr(self.config, field, "") or str(profile.get(field, "") or ""))
                 for field in CONFIG_FIELD_BY_BUCKET.values()
             )
-            weather_enabled = (
-                bool(update_weather)
-                if update_weather is not None
-                else (bool(profile.get("enable_weather_data", False)) and not full_sync)
-            )
-            weather_enabled = weather_enabled or resync_weather
 
             hourly_weather_cache: dict[tuple[str, str], dict[int, dict[str, Any]]] = {}
             if weather_enabled:
@@ -809,7 +901,28 @@ class SyncService:
             weather_enrichment_stopped = False
             weather_processed_ids: set[str] = set()
             ai_processed_ids: set[str] = set()
+            desc_processed_ids: set[str] = set()
             synced_strava_activities: list[dict[str, Any]] = []
+
+            def _activity_keys(activity: dict[str, Any]) -> tuple[str, ...]:
+                keys: list[str] = []
+                for field in ("id", "internal_id", "strava_activity_id"):
+                    val = activity.get(field)
+                    if val is not None and str(val) != "":
+                        keys.append(str(val))
+                return tuple(dict.fromkeys(keys))
+
+            def _is_processed(seen: set[str], activity: dict[str, Any]) -> bool:
+                return any(k in seen for k in _activity_keys(activity))
+
+            def _mark_processed(seen: set[str], activity: dict[str, Any]) -> None:
+                seen.update(_activity_keys(activity))
+
+            def _resolve_db_activity_id(activity: dict[str, Any]) -> Any:
+                raw_internal = activity.get("internal_id")
+                if isinstance(raw_internal, int) and not isinstance(raw_internal, bool):
+                    return raw_internal
+                return activity["id"]
 
             def enrich_activity_weather(activity: dict) -> tuple[str, str | None, bool]:
                 """Persist missing weather for one activity before its description is rendered."""
@@ -818,14 +931,18 @@ class SyncService:
                 if not weather_enabled:
                     return "", None, False
 
-                activity_id = activity["id"]
+                activity_id = _resolve_db_activity_id(activity)
                 activity_name = str(activity.get("name") or f"Activity {activity_id}")
                 if not resync_weather:
                     existing_weather = self.db.get_activity_weather(activity_id)
                     if existing_weather:
-                        summary = extract_weather_summary(existing_weather.get("weather_json"))
+                        raw_wj = existing_weather.get("weather_json")
+                        if raw_wj is not None:
+                            activity["weather_json"] = raw_wj
+                        summary = extract_weather_summary(raw_wj)
                         if summary:
                             self.db.update_activity_weather_summary(activity_id, summary)
+                            activity.update(summary)
                             return "[weather: cache]", None, True
                         return "[weather: cache]", None, False
 
@@ -914,9 +1031,11 @@ class SyncService:
                         return "", "Weather sync stopped by user.", False
                     if payload["status"] == "complete":
                         self.db.upsert_activity_weather(activity_id, payload)
+                        activity["weather_json"] = payload
                         summary = extract_weather_summary(payload)
                         if summary:
                             self.db.update_activity_weather_summary(activity_id, summary)
+                            activity.update(summary)
                         return "[weather: refreshed]", None, True
                     if payload["status"] == "deferred_rate_limit":
                         weather_enrichment_stopped = True
@@ -949,8 +1068,9 @@ class SyncService:
                     return "[weather: error]", f"Weather enrichment failed for activity {activity_id}: {error}", False
 
             def _collect_scoped_activities() -> list[dict[str, Any]]:
-                """Gather activities in the active sync window from DB and any Strava batch."""
+                """Gather deduplicated activities in the active sync window from DB and Strava batch."""
                 by_id: dict[str, dict[str, Any]] = {}
+                strava_to_key: dict[str, str] = {}
                 scope_after_dt: datetime | None = (
                     datetime.fromtimestamp(sync_after_epoch, tz=timezone.utc)
                     if sync_after_epoch is not None
@@ -968,13 +1088,32 @@ class SyncService:
                                     item = dict(row)
                                     if "sport_type" not in item:
                                         item["sport_type"] = item.get("sport") or ""
-                                    by_id[str(item["id"])] = item
+                                    key = str(item["id"])
+                                    by_id[key] = item
+                                    sid = item.get("strava_activity_id")
+                                    if sid is not None and str(sid) != "":
+                                        strava_to_key[str(sid)] = key
                     except Exception as list_err:
                         logger.debug("Could not load scoped activities for enrichment: %s", list_err)
 
                 for s_act in synced_strava_activities:
-                    if isinstance(s_act, dict) and s_act.get("id") is not None:
-                        by_id.setdefault(str(s_act["id"]), s_act)
+                    if not isinstance(s_act, dict) or s_act.get("id") is None:
+                        continue
+                    s_id_str = str(s_act["id"])
+                    existing_key = None
+                    if s_act.get("internal_id") is not None and str(s_act["internal_id"]) in by_id:
+                        existing_key = str(s_act["internal_id"])
+                    elif s_id_str in strava_to_key:
+                        existing_key = strava_to_key[s_id_str]
+                    if existing_key is not None:
+                        merged = dict(by_id[existing_key])
+                        merged.update(s_act)
+                        merged["id"] = by_id[existing_key]["id"]
+                        merged["strava_activity_id"] = s_act["id"]
+                        merged["internal_id"] = by_id[existing_key]["id"]
+                        by_id[existing_key] = merged
+                    else:
+                        by_id.setdefault(s_id_str, s_act)
 
                 return sorted(
                     by_id.values(),
@@ -990,6 +1129,11 @@ class SyncService:
                 is_inbound = dir_key == "garmin_to_kinetiqo"
                 cli_dir = "garmin-to-kinetiqo" if is_inbound else "kinetiqo-to-garmin"
                 label = "Garmin -> Kinetiqo" if is_inbound else "Kinetiqo -> Garmin"
+                t0 = _step_begin(dir_key)
+                if not _is_step_enabled(dir_key):
+                    _step_end(dir_key, t0, skipped=True)
+                    yield yield_log(f"{label} skipped: turned off for this sync.")
+                    return False
                 try:
                     garmin_acct = (
                         self.db.get_active_provider_account(eff_pid, "garmin")
@@ -997,6 +1141,7 @@ class SyncService:
                         else None
                     )
                     if not isinstance(garmin_acct, dict):
+                        _step_end(dir_key, t0, skipped=True)
                         return False
                     yield yield_log(
                         f"Running {label} {'inbound' if is_inbound else 'outbound'} sync..."
@@ -1006,9 +1151,15 @@ class SyncService:
                         direction=cli_dir,
                         full_sync=full_sync,
                         after_epoch=sync_after_epoch,
+                        allow_strava=bool(
+                            strava_sync_enabled
+                            and ("strava_to_kinetiqo" in sync_order)
+                            and _is_step_enabled("strava_to_kinetiqo")
+                        ),
                     )
                     if res.get("stopped") or should_stop():
                         stopped = True
+                        _step_end(dir_key, t0)
                         yield yield_log(STOP_SIGNAL_ABORT_MSG, final=True, is_stopped=True)
                         return True
                     d_stats = (res.get("directions") or {}).get(dir_key)
@@ -1016,6 +1167,7 @@ class SyncService:
                     for warn in (res.get("warnings") or [])[:warn_limit]:
                         sync_warnings.append(str(warn))
                         yield yield_log(f"Warning: {warn}")
+                    _step_end(dir_key, t0)
                     if is_inbound:
                         g_stats = d_stats or {}
                         yield yield_log(
@@ -1043,6 +1195,7 @@ class SyncService:
                         logger.warning("Garmin outbound sync warning: %s", g_err)
                         msg = f"{label} failed: {g_err}"
                     sync_warnings.append(msg)
+                    _step_end(dir_key, t0)
                     yield yield_log(f"Warning: {msg}")
                 return False
 
@@ -1051,34 +1204,48 @@ class SyncService:
                 nonlocal stopped, weather_count
                 if not (success and not stopped):
                     return False
+                t0 = _step_begin("add_weather_info")
+                if not _is_step_enabled("add_weather_info") and update_weather is None:
+                    _step_end("add_weather_info", t0, skipped=True)
+                    yield yield_log("Add weather info skipped: turned off for this sync.")
+                    return False
                 if not weather_configured:
+                    _step_end("add_weather_info", t0, skipped=True)
                     yield yield_log("Add weather info skipped: VISUAL_CROSSING_API_KEY is not configured.")
                     return False
                 if not weather_enabled:
-                    yield yield_log("Add weather info skipped: weather fetching is disabled for this sync run.")
+                    _step_end("add_weather_info", t0, skipped=True)
+                    if full_sync and weather_skip_on_full_sync and update_weather is None:
+                        yield yield_log("Add weather info skipped: configured to skip on Full Sync.")
+                    else:
+                        yield yield_log("Add weather info skipped: weather fetching is disabled for this sync run.")
                     return False
                 scoped = [
                     act for act in _collect_scoped_activities()
-                    if str(act["id"]) not in weather_processed_ids
+                    if not _is_processed(weather_processed_ids, act)
                 ]
                 if not scoped:
+                    _step_end("add_weather_info", t0)
+                    yield yield_log("Add weather info: no activities to process in scope.")
                     return False
                 yield yield_log(f"Running Add weather info across {len(scoped)} activity(ies)...")
                 processed_here = 0
                 for idx, act in enumerate(scoped, 1):
                     if should_stop():
                         stopped = True
+                        _step_end("add_weather_info", t0)
                         yield yield_log(STOP_SIGNAL_ABORT_MSG, final=True, is_stopped=True)
                         return True
                     act_id_str = str(act["id"])
                     weather_res = enrich_activity_weather(act)
-                    weather_processed_ids.add(act_id_str)
+                    _mark_processed(weather_processed_ids, act)
                     weather_tag = weather_res[0]
                     weather_warning = weather_res[1]
                     has_weather = weather_res[2] if len(weather_res) > 2 else (weather_tag in ("[weather: refreshed]", "[weather: cache]"))
                     if has_weather:
                         weather_count += 1
                     if stopped:
+                        _step_end("add_weather_info", t0)
                         yield yield_log("Weather sync stopped by user.", final=True, is_stopped=True)
                         return True
                     if weather_warning:
@@ -1089,6 +1256,7 @@ class SyncService:
                     yield yield_log(f"Weather [{idx}/{len(scoped)}] {act_name} {weather_tag}")
                     if weather_enrichment_stopped:
                         break
+                _step_end("add_weather_info", t0)
                 yield yield_log(f"Add weather info: processed {processed_here} activity(ies).")
                 return False
 
@@ -1097,28 +1265,38 @@ class SyncService:
                 nonlocal stopped, ai_changed_count
                 if not (success and not stopped):
                     return False
+                t0 = _step_begin("run_agent")
+                if not _is_step_enabled("run_agent"):
+                    _step_end("run_agent", t0, skipped=True)
+                    yield yield_log("Run agent skipped: turned off for this sync.")
+                    return False
                 if not ai_enabled or not configured_agent_names_list:
+                    _step_end("run_agent", t0, skipped=True)
                     yield yield_log("Run agent skipped: no enabled AI agents configured in Settings.")
                     return False
                 if ai_handler is None:
+                    _step_end("run_agent", t0, skipped=True)
                     yield yield_log("Run agent skipped: AI service is not configured.")
                     return False
                 scoped = [
                     act for act in _collect_scoped_activities()[:UPDATE_STRAVA_MAX_ITEMS]
-                    if str(act["id"]) not in ai_processed_ids
+                    if not _is_processed(ai_processed_ids, act)
                 ]
                 if not scoped:
+                    _step_end("run_agent", t0)
+                    yield yield_log("Run agent: no activities to process in scope.")
                     return False
                 yield yield_log(f"Running Run agent across {len(scoped)} activity(ies)...")
                 enriched_here = 0
                 for idx, act in enumerate(scoped, 1):
                     if should_stop():
                         stopped = True
+                        _step_end("run_agent", t0)
                         yield yield_log(STOP_SIGNAL_ABORT_MSG, final=True, is_stopped=True)
                         return True
-                    act_id = act["id"]
+                    act_id = _resolve_db_activity_id(act)
                     act_id_str = str(act_id)
-                    ai_processed_ids.add(act_id_str)
+                    _mark_processed(ai_processed_ids, act)
                     cached_ai = act.get("ai_responses")
                     if cached_ai is None and hasattr(self.db, "get_activity_ai_responses"):
                         try:
@@ -1176,7 +1354,118 @@ class SyncService:
                         yield yield_log(f"Warning: {warn}")
                     status_lbl = "refreshed" if act_refreshed else ("failed" if failed_names else "cached")
                     yield yield_log(f"Run agent [{idx}/{len(scoped)}] {act.get('name', act_id_str)} -> {status_lbl}")
+                _step_end("run_agent", t0)
                 yield yield_log(f"Run agent: enriched {enriched_here} activity(ies).")
+                return False
+
+            def _run_update_strava_description_step():
+                """Execute Update Strava description step across scoped Strava-linked activities."""
+                nonlocal stopped, ai_changed_count
+                if not (success and not stopped):
+                    return False
+                if not has_configured_sync_settings:
+                    return False
+                t0 = _step_begin("update_strava_description")
+                if not _is_step_enabled("update_strava_description") and update_strava is not True:
+                    _step_end("update_strava_description", t0, skipped=True)
+                    yield yield_log("Update Strava description skipped: turned off for this sync.")
+                    return False
+                if not update_strava:
+                    _step_end("update_strava_description", t0, skipped=True)
+                    return False
+                if not strava_configured or not strava_sync_enabled:
+                    _step_end("update_strava_description", t0, skipped=True)
+                    yield yield_log("Update Strava description skipped: Strava sync is disabled or not configured.")
+                    return False
+                if description_context is None:
+                    _step_end("update_strava_description", t0, skipped=True)
+                    yield yield_log("Update Strava description skipped: no UPDATE_STRAVA_* templates configured.")
+                    return False
+
+                strava_scoped = []
+                for act in _collect_scoped_activities():
+                    if _is_processed(desc_processed_ids, act):
+                        continue
+                    has_strava_id = bool(act.get("strava_activity_id")) or (act in synced_strava_activities)
+                    if not has_strava_id:
+                        continue
+                    strava_scoped.append(act)
+
+                if not strava_scoped:
+                    _step_end("update_strava_description", t0)
+                    yield yield_log("Update Strava description: no activities to update in scope.")
+                    return False
+
+                # Cap eligible updates to latest UPDATE_STRAVA_MAX_ITEMS
+                candidates_for_cap = [
+                    {
+                        **act,
+                        "id": act.get("strava_activity_id") or act["id"],
+                        "sport_type": act.get("sport_type") or act.get("sport") or "",
+                    }
+                    for act in strava_scoped
+                ]
+                eligible_strava_ids = self._description_update_activity_ids(candidates_for_cap)
+                eligible = [
+                    act for act in strava_scoped
+                    if str(act.get("strava_activity_id") or act["id"]) in eligible_strava_ids
+                ]
+                if not eligible:
+                    _step_end("update_strava_description", t0)
+                    yield yield_log("Update Strava description: no eligible activities in scope.")
+                    return False
+
+                yield yield_log(f"Running Update Strava description across {len(eligible)} activity(ies)...")
+                updated_here = 0
+                for idx, act in enumerate(eligible, 1):
+                    if should_stop():
+                        stopped = True
+                        _step_end("update_strava_description", t0)
+                        yield yield_log(STOP_SIGNAL_ABORT_MSG, final=True, is_stopped=True)
+                        return True
+
+                    _mark_processed(desc_processed_ids, act)
+                    act_id = act.get("strava_activity_id") or act["id"]
+                    db_act_id = _resolve_db_activity_id(act)
+                    act_name = str(act.get("name") or f"Activity {act_id}")
+                    sport = str(act.get("sport_type") or act.get("sport") or "")
+
+                    description_context.last_ai_status = None
+                    description_context.last_weather_placeholder_missing = False
+                    if hasattr(description_context, "retriggered_tokens"):
+                        description_context.retriggered_tokens.clear()
+                    if hasattr(description_context, "agent_statuses"):
+                        description_context.agent_statuses.clear()
+
+                    if "ai_responses" not in act and hasattr(self.db, "get_activity_ai_responses"):
+                        try:
+                            cached_ai = self.db.get_activity_ai_responses(db_act_id)
+                            if cached_ai:
+                                act["ai_responses"] = cached_ai
+                        except Exception as ai_fetch_err:
+                            logger.debug("Failed to fetch cached ai_responses: %s", ai_fetch_err)
+
+                    status, warning = self._update_strava_description(
+                        description_context,
+                        act,
+                        detail=act.get("_strava_detail"),
+                    )
+                    if description_context.last_ai_status == "failed":
+                        fail_warning = f"AI Agent generation failed for activity {act_id} ('{act_name}')."
+                        sync_warnings.append(fail_warning)
+                        yield yield_log(f"Warning: {fail_warning}")
+                    if warning:
+                        sync_warnings.append(warning)
+                        yield yield_log(f"Warning: {warning}")
+                    if getattr(description_context, "agent_statuses", None):
+                        if any(st == "refreshed" for st in description_context.agent_statuses.values()):
+                            ai_changed_count += 1
+                    if status == DESC_UPDATED:
+                        updated_here += 1
+                    desc_suffix = _description_status_suffix(status)
+                    yield yield_log(f"Update Strava description [{idx}/{len(eligible)}] {act_name} ({sport}){desc_suffix}")
+                _step_end("update_strava_description", t0)
+                yield yield_log(f"Update Strava description: updated {updated_here} activity(ies).")
                 return False
 
             def _run_step(step_key: str):
@@ -1186,6 +1475,8 @@ class SyncService:
                     return (yield from _run_weather_step())
                 if step_key == "run_agent":
                     return (yield from _run_agent_step())
+                if step_key == "update_strava_description":
+                    return (yield from _run_update_strava_description_step())
                 return False
 
             strava_idx = (
@@ -1211,6 +1502,7 @@ class SyncService:
             # --- Determine the time window and fetch from Strava (when enabled and in sync_order) ---
             run_strava = (
                 ("strava_to_kinetiqo" in sync_order)
+                and _is_step_enabled("strava_to_kinetiqo")
                 and strava_sync_enabled
                 and source in ("all", "strava")
                 and direction in ("all", "strava-to-kinetiqo")
@@ -1218,10 +1510,17 @@ class SyncService:
             after = sync_after_epoch
             activities = []
             fetch_failed = False
+            strava_t0 = _step_begin("strava_to_kinetiqo") if "strava_to_kinetiqo" in sync_order else None
 
             if not run_strava:
-                yield yield_log("Strava -> Kinetiqo synchronization is disabled in Sync Options; skipping Strava fetch.")
+                if strava_t0 is not None:
+                    _step_end("strava_to_kinetiqo", strava_t0, skipped=True)
+                if "strava_to_kinetiqo" in sync_order and not _is_step_enabled("strava_to_kinetiqo"):
+                    yield yield_log("Strava -> Kinetiqo skipped: turned off for this sync.")
+                else:
+                    yield yield_log("Strava -> Kinetiqo synchronization is disabled in Sync Options; skipping Strava fetch.")
             else:
+                yield yield_log("Running Strava -> Kinetiqo download...")
 
                 # --- Fetch from Strava ---
                 # The StravaClient.get_activities() implementation may either:
@@ -1368,7 +1667,7 @@ class SyncService:
                     if podium:
                         trophies_suffix = f" [{', '.join(podium)}]"
 
-                needs_desc = (description_context is not None) and (act_id_str in description_update_ids)
+                needs_desc = (not has_configured_sync_settings) and (description_context is not None) and (act_id_str in description_update_ids)
                 needs_new_trophies = (not is_existing) and (ach_count > 0) and (not already_scanned) and (new_trophy_fetches < MAX_NEW_TROPHY_FETCHES)
 
                 if needs_desc or needs_new_trophies:
@@ -1404,6 +1703,8 @@ class SyncService:
 
                 if detail and detail.get("description") and not str(activity.get("description") or "").strip():
                     activity["description"] = detail["description"]
+                if detail is not None:
+                    activity["_strava_detail"] = detail
 
                 if detail and (needs_new_trophies or (ach_count > 0 and not already_scanned)):
                     efforts = detail.get("segment_efforts", [])
@@ -1467,20 +1768,13 @@ class SyncService:
                     synced_strava_activities.append(activity)
                     weather_tag = ""
                     should_inline_weather = (
-                        ("add_weather_info" in sync_order)
+                        (not has_configured_sync_settings)
+                        and ("add_weather_info" in sync_order)
                         and weather_enabled
-                        and (
-                            not has_configured_sync_settings
-                            or (
-                                update_strava
-                                and act_id_str in description_update_ids
-                                and "{{weather-" in (get_template_for_activity(self.config, sport) or "")
-                            )
-                        )
                     )
-                    if should_inline_weather and act_id_str not in weather_processed_ids:
+                    if should_inline_weather and not _is_processed(weather_processed_ids, activity):
                         weather_res = enrich_activity_weather(activity)
-                        weather_processed_ids.add(act_id_str)
+                        _mark_processed(weather_processed_ids, activity)
                         weather_tag = weather_res[0]
                         weather_warning = weather_res[1]
                         has_weather = weather_res[2] if len(weather_res) > 2 else (weather_tag in ("[weather: refreshed]", "[weather: cache]"))
@@ -1494,57 +1788,57 @@ class SyncService:
                             yield yield_log(f"Warning: {weather_warning}")
 
                     desc_suffix = ""
-                    if description_context is not None:
-                        description_context.last_ai_status = None
-                        description_context.last_weather_placeholder_missing = False
-                        if hasattr(description_context, "retriggered_tokens"):
-                            description_context.retriggered_tokens.clear()
-                        if hasattr(description_context, "agent_statuses"):
-                            description_context.agent_statuses.clear()
+                    if not has_configured_sync_settings:
+                        if description_context is not None:
+                            description_context.last_ai_status = None
+                            description_context.last_weather_placeholder_missing = False
+                            if hasattr(description_context, "retriggered_tokens"):
+                                description_context.retriggered_tokens.clear()
+                            if hasattr(description_context, "agent_statuses"):
+                                description_context.agent_statuses.clear()
 
-                    if is_existing and "ai_responses" not in activity and hasattr(
-                        self.db, "get_activity_ai_responses"
-                    ):
-                        try:
-                            cached_ai = self.db.get_activity_ai_responses(stream_internal_id or activity_id)
-                            if cached_ai:
-                                activity["ai_responses"] = cached_ai
-                        except Exception as ai_fetch_err:
-                            logger.debug(
-                                "Failed to fetch cached ai_responses: %s", ai_fetch_err
+                        if is_existing and "ai_responses" not in activity and hasattr(
+                            self.db, "get_activity_ai_responses"
+                        ):
+                            try:
+                                cached_ai = self.db.get_activity_ai_responses(stream_internal_id or activity_id)
+                                if cached_ai:
+                                    activity["ai_responses"] = cached_ai
+                            except Exception as ai_fetch_err:
+                                logger.debug(
+                                    "Failed to fetch cached ai_responses: %s", ai_fetch_err
+                                )
+
+                        if retrigger_ai_agents and act_id_str in description_update_ids:
+                            _mark_processed(ai_processed_ids, activity)
+                            failed_agents = self._retrigger_ai_agents(
+                                description_context, activity, ai_agent_names
                             )
+                            if failed_agents:
+                                warning = (
+                                    f"AI Agent regeneration failed for activity {activity_id} "
+                                    f"('{name}'): {', '.join(failed_agents)}. "
+                                    "Previous cached response(s) were retained."
+                                )
+                                sync_warnings.append(warning)
+                                yield yield_log(f"Warning: {warning}")
 
-                    if retrigger_ai_agents and act_id_str in description_update_ids and (
-                        "run_agent" in sync_order or not has_configured_sync_settings
-                    ):
-                        ai_processed_ids.add(act_id_str)
-                        failed_agents = self._retrigger_ai_agents(
-                            description_context, activity, ai_agent_names
-                        )
-                        if failed_agents:
-                            warning = (
-                                f"AI Agent regeneration failed for activity {activity_id} "
-                                f"('{name}'): {', '.join(failed_agents)}. "
-                                "Previous cached response(s) were retained."
+                        if update_strava and act_id_str in description_update_ids:
+                            _mark_processed(desc_processed_ids, activity)
+                            status, warning = self._update_strava_description(
+                                description_context,
+                                activity,
+                                detail=detail,
                             )
-                            sync_warnings.append(warning)
-                            yield yield_log(f"Warning: {warning}")
-
-                    if update_strava and act_id_str in description_update_ids:
-                        status, warning = self._update_strava_description(
-                            description_context,
-                            activity,
-                            detail=detail,
-                        )
-                        if description_context.last_ai_status == "failed":
-                            fail_warning = f"AI Agent generation failed for activity {activity_id} ('{name}')."
-                            sync_warnings.append(fail_warning)
-                            yield yield_log(f"Warning: {fail_warning}")
-                        if warning:
-                            sync_warnings.append(warning)
-                        desc_suffix = _description_status_suffix(status)
-                        if status == DESC_DEFERRED and not weather_tag:
-                            weather_tag = "[weather: deferred]"
+                            if description_context.last_ai_status == "failed":
+                                fail_warning = f"AI Agent generation failed for activity {activity_id} ('{name}')."
+                                sync_warnings.append(fail_warning)
+                                yield yield_log(f"Warning: {fail_warning}")
+                            if warning:
+                                sync_warnings.append(warning)
+                            desc_suffix = _description_status_suffix(status)
+                            if status == DESC_DEFERRED and not weather_tag:
+                                weather_tag = "[weather: deferred]"
 
                     tags = []
                     if description_context and getattr(description_context, "agent_statuses", None):
@@ -1727,6 +2021,10 @@ class SyncService:
                     logger.warning(f"Failed to sync athlete KOMs/trophies: {e}")
                     sync_warnings.append(f"Failed to sync athlete KOMs/trophies: {e}")
                     yield yield_log(f"Warning: Failed to sync athlete KOMs/trophies: {e}")
+
+            if strava_t0 is not None and run_strava:
+                _step_end("strava_to_kinetiqo", strava_t0)
+                yield yield_log(f"Strava -> Kinetiqo completed ({len(activities)} fetched).")
 
             if should_stop():
                 stopped = True
