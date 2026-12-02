@@ -211,6 +211,128 @@ class TestAgentRunnerAndTelemetryPrompt(unittest.TestCase):
         self.assertIn("Summarize my ride", prompt)
         self.assertIn("Kinetiqo Agent", sys_inst)
 
+    def test_build_activity_telemetry_prompt_prefers_ambient_weather_over_device_temp(self):
+        activity = {
+            "name": "DBG - metro Florenc",
+            "sport_type": "Hike",
+            "start_date": "2026-12-02T16:30:00Z",
+            "start_date_local": "2026-12-02T17:30:00Z",
+            "distance": 2380.0,
+            "moving_time": 1699,
+            "total_elevation_gain": 2.0,
+            "average_speed": 1.39,
+            "average_heartrate": 82.0,
+            "average_temp": 21.0,
+            "weather_temp_min": -4.0,
+            "weather_temp_max": -3.0,
+            "weather_temp_avg": -3.5,
+            "weather_condition": "Overcast",
+            "weather_wind_speed": 2.4,
+            "weather_wind_deg": 225,
+        }
+
+        prompt, sys_inst = build_activity_telemetry_prompt(activity, athlete_prompt="Check the time, weather")
+
+        self.assertIn("2026-12-02T17:30:00", prompt)
+        self.assertIn("Weather Condition: Overcast", prompt)
+        self.assertIn("Ambient Weather Temperature: -3.5 °C (range -4.0 to -3.0 °C)", prompt)
+        self.assertIn("Wind: 2.4 m/s from SW", prompt)
+        self.assertNotIn("21.0", prompt)
+        self.assertNotIn("Device Sensor Temperature", prompt)
+        self.assertIn("Ground every metric and weather claim", sys_inst)
+
+    def test_build_activity_telemetry_prompt_uses_weather_json_and_feels_like(self):
+        activity = {
+            "name": "DBG - metro Florenc",
+            "sport_type": "Hike",
+            "start_date": "2026-12-02T16:30:00Z",
+            "distance": 2380.0,
+            "moving_time": 1699,
+            "average_temp": 21.0,
+            "weather_json": {
+                "status": "complete",
+                "activity": {
+                    "start_utc": "2026-12-02T16:00:00Z",
+                    "end_utc": "2026-12-02T17:00:00Z",
+                    "sport_type": "Hike",
+                },
+                "samples": [
+                    {
+                        "time_utc": "2026-12-02T16:00:00Z",
+                        "interval_seconds": 1800,
+                        "conditions": "Overcast",
+                        "temperature_c": -3.5,
+                        "apparent_temperature_c": -7.2,
+                        "precipitation_mm": 0.0,
+                        "snowfall_cm": 0.0,
+                        "precipitation_types": [],
+                        "wind_speed_ms": 2.4,
+                        "wind_direction_deg": 225,
+                        "wind_gusts_ms": 4.1,
+                    }
+                ],
+            },
+        }
+
+        prompt, _ = build_activity_telemetry_prompt(activity, athlete_prompt="Check weather")
+
+        self.assertIn("Weather Condition: Overcast", prompt)
+        self.assertIn("Ambient Weather Temperature: -3.5 °C, feels like -7.2 °C", prompt)
+        self.assertIn("Wind: 2.4 m/s from SW, gusts up to 4.1 m/s", prompt)
+        self.assertIn("Weather Summary: Overcast", prompt)
+        self.assertNotIn("21.0", prompt)
+
+    def test_build_activity_telemetry_prompt_falls_back_to_device_sensor_temp_without_weather(self):
+        activity = {
+            "name": "Indoor Ride",
+            "sport_type": "VirtualRide",
+            "distance": 25000.0,
+            "moving_time": 3600,
+            "average_temp": 21.5,
+        }
+
+        prompt, _ = build_activity_telemetry_prompt(activity, athlete_prompt="Summarize")
+
+        self.assertIn("Device Sensor Temperature: 21.5 °C", prompt)
+        self.assertNotIn("Ambient Weather Temperature", prompt)
+
+    def test_run_agent_prompt_loads_stored_weather_from_source_repository(self):
+        mock_source_repo = MagicMock()
+        mock_source_repo.get_activity_weather.return_value = {
+            "weather_json": {
+                "status": "complete",
+                "activity": {
+                    "start_utc": "2026-12-02T16:00:00Z",
+                    "end_utc": "2026-12-02T17:00:00Z",
+                    "sport_type": "Hike",
+                },
+                "samples": [
+                    {
+                        "time_utc": "2026-12-02T16:00:00Z",
+                        "interval_seconds": 1800,
+                        "conditions": "Overcast",
+                        "temperature_c": -4.0,
+                        "apparent_temperature_c": -7.0,
+                        "wind_speed_ms": 2.4,
+                        "wind_direction_deg": 225,
+                    }
+                ],
+            }
+        }
+        mock_chat_service = MagicMock(spec=ChatService)
+        mock_chat_service.repository = MagicMock(source_repository=mock_source_repo)
+        mock_chat_service.generate_single_turn.return_value = ("Bundle up out there!", "generated")
+
+        activity = {"id": 42, "name": "DBG - metro Florenc", "sport_type": "Hike", "average_temp": 21.0}
+        text, status = run_agent_prompt(mock_chat_service, "1", activity, "Check weather")
+
+        self.assertEqual(text, "Bundle up out there!")
+        self.assertEqual(status, "generated")
+        mock_source_repo.get_activity_weather.assert_called_once_with(42)
+        sent_prompt = mock_chat_service.generate_single_turn.call_args.kwargs["prompt"]
+        self.assertIn("Ambient Weather Temperature: -4.0 °C", sent_prompt)
+        self.assertNotIn("21.0", sent_prompt)
+
     def test_run_agent_prompt_success(self):
         mock_chat_service = MagicMock(spec=ChatService)
         mock_chat_service.generate_single_turn.return_value = ("Great pacing throughout the ride!", "generated")
@@ -487,6 +609,45 @@ class TestWebAPIPurgeAndAgentPrompt(unittest.TestCase):
         mock_run_agent.assert_called_once_with(
             chat_service, '12345', activity, 'Use the current unsaved instructions.'
         )
+        mock_repo.update_activity_ai_responses.assert_not_called()
+
+    @patch('kinetiqo.chat.agent_runner.run_agent_prompt', return_value=('Subzero commute!', 'generated'))
+    @patch('kinetiqo.web.app._chat_service')
+    @patch('kinetiqo.web.app.get_db')
+    def test_try_strava_agent_prompt_attaches_stored_weather_json(
+        self, mock_get_db, mock_chat_service, mock_run_agent
+    ):
+        mock_repo = MagicMock()
+        mock_get_db.return_value = mock_repo
+        mock_repo.get_profile.return_value = {
+            'athlete_id': 12345,
+            'strava_agents_config': '{"enabled": true, "agents": []}',
+        }
+        activity = {
+            'id': 42,
+            'name': 'DBG - metro Florenc',
+            'sport': 'Hike',
+            'start_date': '2026-12-02T16:30:00Z',
+            'average_temp': 21.0,
+        }
+        mock_repo.search_activities.return_value = ([activity], None, False)
+        weather_payload = {'status': 'complete', 'samples': [{'temperature_c': -4.0}]}
+        mock_repo.get_activity_weather.return_value = {'weather_json': weather_payload}
+        chat_service = MagicMock()
+        chat_service.repository.resolve_athlete_id.return_value = 'admin'
+        chat_service.repository.get_default_model.return_value = {
+            'provider': 'gemini', 'model_id': 'gemini-3.1-flash-lite',
+        }
+        mock_chat_service.return_value = chat_service
+
+        response = self.client.post('/api/profile/strava-agents/try', json={
+            'activity_id': '42',
+            'prompt': 'Check weather.',
+        })
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(activity['weather_json'], weather_payload)
+        mock_run_agent.assert_called_once_with(chat_service, '12345', activity, 'Check weather.')
         mock_repo.update_activity_ai_responses.assert_not_called()
 
     @patch('kinetiqo.web.app._chat_service')

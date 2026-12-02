@@ -3716,6 +3716,15 @@ def try_strava_agent_prompt_api():
     if activity is None:
         return jsonify({'error': 'Selected activity was not found for this athlete.', 'field': 'activity_id'}), 404
 
+    act_pk = activity.get('id') or activity.get('activity_id')
+    if act_pk and not activity.get('weather_json') and hasattr(repo, 'get_activity_weather'):
+        try:
+            stored_weather = repo.get_activity_weather(act_pk)
+            if isinstance(stored_weather, dict) and stored_weather.get('weather_json'):
+                activity['weather_json'] = stored_weather['weather_json']
+        except Exception as weather_err:
+            logger.debug('Could not load weather for agent preview activity %s: %s', act_pk, weather_err)
+
     from kinetiqo.chat.agent_runner import run_agent_prompt
 
     response_text, status = run_agent_prompt(chat_service, legacy_aid, activity, prompt)
@@ -4979,6 +4988,14 @@ def activity_ai_analyze(activity_id):
     activity = repo.get_activity_detail(activity_id)
     if not activity:
         return jsonify({'success': False, 'error': 'Activity not found.'}), 404
+
+    if not activity.get('weather_json') and hasattr(repo, 'get_activity_weather'):
+        try:
+            stored_weather = repo.get_activity_weather(activity_id)
+            if isinstance(stored_weather, dict) and stored_weather.get('weather_json'):
+                activity['weather_json'] = stored_weather['weather_json']
+        except Exception as weather_err:
+            logger.debug('Could not load weather for AI analyze activity %s: %s', activity_id, weather_err)
 
     profile = repo.get_profile()
     athlete_id = session.get('athlete_id') or _profile_id(profile) or activity.get('profile_id') or activity.get('athlete_id')

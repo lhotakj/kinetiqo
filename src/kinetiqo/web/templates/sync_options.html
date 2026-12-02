@@ -2,6 +2,85 @@
 
 {% block head %}
 <script src="{{ url_for('static', filename='vendor/sortable/sortable-1.15.7.min.js', v=app_version) }}"></script>
+<style>
+    /* Jira-style, strictly serial workflow path. The cards themselves remain sortable. */
+    .sync-order-flow-list {
+        --workflow-line: #94a3b8;
+        --workflow-node-bg: #f8fafc;
+        --workflow-node-border: #94a3b8;
+        position: relative;
+        overflow: visible;
+    }
+    .dark .sync-order-flow-list {
+        --workflow-line: #64748b;
+        --workflow-node-bg: #1f2937;
+        --workflow-node-border: #64748b;
+    }
+    .sync-order-flow-list::before,
+    .sync-order-flow-list::after {
+        align-self: center;
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        min-width: 76px;
+        min-height: 25px;
+        padding: 3px 12px;
+        border: 1px solid var(--workflow-node-border);
+        border-radius: 9999px;
+        background: var(--workflow-node-bg);
+        color: #64748b;
+        font-size: 10px;
+        font-weight: 700;
+        letter-spacing: .08em;
+        line-height: 1;
+        z-index: 1;
+    }
+    .sync-order-flow-list::before {
+        content: "NEW";
+        margin-bottom: 0;
+    }
+    .sync-order-flow-list::after {
+        content: "END";
+        margin-top: 0;
+    }
+    .sync-order-flow-list.is-empty::after {
+        display: none;
+    }
+    .sync-order-flow-list.is-empty::before {
+        margin-bottom: 0;
+    }
+    .sync-order-flow-list .sync-order-item {
+        position: relative;
+        z-index: 1;
+    }
+    .sync-order-flow-list .sync-order-connector {
+        position: absolute;
+        left: 50%;
+        width: 0;
+        height: 12px;
+        border-left: 2px solid var(--workflow-line);
+        transform: translateX(-50%);
+        pointer-events: none;
+        z-index: 3;
+    }
+    .sync-order-flow-list .sync-order-connector-in {
+        top: -13px;
+    }
+    .sync-order-flow-list .sync-order-connector-out {
+        bottom: -13px;
+    }
+    .sync-order-flow-list .sync-order-connector::after {
+        content: "";
+        position: absolute;
+        left: -4px;
+        bottom: -1px;
+        width: 6px;
+        height: 6px;
+        border-right: 2px solid var(--workflow-line);
+        border-bottom: 2px solid var(--workflow-line);
+        transform: rotate(45deg);
+    }
+</style>
 {% endblock %}
 
 {% block content %}
@@ -471,7 +550,7 @@
                     <span class="text-[11px] text-gray-500 dark:text-gray-400">Runs top → bottom</span>
                 </div>
                 <div id="sync-order-active-list"
-                    class="sync-order-dropzone flex flex-col gap-2.5 min-h-[200px] p-3 rounded-xl border border-dashed"
+                    class="sync-order-dropzone sync-order-flow-list flex flex-col gap-2.5 min-h-[200px] p-3 rounded-xl border border-dashed"
                     role="list" aria-label="Active sync workflow order">
                     <div id="sync-order-active-empty"
                         class="hidden text-center py-8 text-xs text-gray-500 dark:text-gray-400 select-none">
@@ -893,8 +972,10 @@
                         below this go to Ambiguous Match Review instead of auto-linking.', 'Auto-Match Confidence
                         Threshold hint', 'right') }}
                     </div>
-                    <input id="match-confidence" type="number" step="0.05" min="0.1" max="1.0"
-                        class="w-full h-9 px-2.5 rounded-lg border border-gray-300 dark:border-gray-600 bg-white dark:bg-gray-700 text-xs text-gray-900 dark:text-gray-100">
+                    <div class="flex items-center justify-between gap-2">
+                        <input id="match-confidence" data-range-output="" type="range" step="0.05" min="0.1" max="1.0" class="w-full accent-orange-600">
+                        <output id="match-confidence-value" for="match-confidence" class="text-xs tabular-nums text-gray-600 dark:text-gray-300 min-w-10 text-right"></output>
+                    </div>
                 </div>
                 <div>
                     <div class="flex items-center gap-1.5 mb-1">
@@ -905,8 +986,104 @@
                         60s) between a Garmin workout and a Strava/local workout to be considered a match candidate.',
                         'Start Time Tolerance hint') }}
                     </div>
-                    <input id="match-start-tol" type="number" min="0" max="86400"
-                        class="w-full h-9 px-2.5 rounded-lg border border-gray-300 dark:border-gray-600 bg-white dark:bg-gray-700 text-xs text-gray-900 dark:text-gray-100">
+                    <div class="flex items-center justify-between gap-2">
+                        <input id="match-start-tol" data-range-output="s" type="range" min="0" max="600" step="5" class="w-full accent-orange-600">
+                        <output id="match-start-tol-value" for="match-start-tol" class="text-xs tabular-nums text-gray-600 dark:text-gray-300 min-w-12 text-right"></output>
+                    </div>
+                </div>
+                <div class="sm:col-span-2 grid grid-cols-1 sm:grid-cols-2 gap-4 border-t border-gray-200 dark:border-gray-700 pt-4 mt-2">
+                    <div>
+        <div class="flex items-center justify-between gap-2 mb-1">
+            <label for="match-end-tol" class="block text-xs font-medium text-gray-700 dark:text-gray-300">End Time Tolerance</label>
+            <output id="match-end-tol-value" for="match-end-tol" class="text-xs tabular-nums text-gray-600 dark:text-gray-300"></output>
+        </div>
+        <input id="match-end-tol" data-range-output="s" type="range" min="0" max="600" step="5" class="w-full accent-orange-600">
+        <p class="text-[11px] text-gray-500 dark:text-gray-400">If end drift exceeds this value, a candidate is rejected only when duration difference also exceeds its cutoff. 0 disables this check (default 120 seconds).</p>
+    </div>
+<div>
+        <div class="flex items-center justify-between gap-2 mb-1">
+            <label for="match-max-distance" class="block text-xs font-medium text-gray-700 dark:text-gray-300">General Distance Difference</label>
+            <output id="match-max-distance-value" for="match-max-distance" class="text-xs tabular-nums text-gray-600 dark:text-gray-300"></output>
+        </div>
+        <input id="match-max-distance" data-range-output="%" type="range" min="0" max="50" step="1" class="w-full accent-orange-600">
+        <p class="text-[11px] text-gray-500 dark:text-gray-400">General candidate distance threshold (default 25%).</p>
+    </div>
+<div>
+        <div class="flex items-center justify-between gap-2 mb-1">
+            <label for="match-max-duration" class="block text-xs font-medium text-gray-700 dark:text-gray-300">General Duration Difference</label>
+            <output id="match-max-duration-value" for="match-max-duration" class="text-xs tabular-nums text-gray-600 dark:text-gray-300"></output>
+        </div>
+        <input id="match-max-duration" data-range-output="%" type="range" min="0" max="50" step="1" class="w-full accent-orange-600">
+        <p class="text-[11px] text-gray-500 dark:text-gray-400">Duration cutoff used together with end-time drift; not a standalone rejection (default 25%).</p>
+    </div>
+<div>
+        <div class="flex items-center justify-between gap-2 mb-1">
+            <label for="match-min-margin" class="block text-xs font-medium text-gray-700 dark:text-gray-300">Ambiguous Candidate Margin</label>
+            <output id="match-min-margin-value" for="match-min-margin" class="text-xs tabular-nums text-gray-600 dark:text-gray-300"></output>
+        </div>
+        <input id="match-min-margin" data-range-output="" type="range" min="0" max="0.5" step="0.01" class="w-full accent-orange-600">
+        <p class="text-[11px] text-gray-500 dark:text-gray-400">Minimum score gap between top candidates (default 0.15).</p>
+    </div>
+<div class="sm:col-span-2 border-t border-gray-200 dark:border-gray-700 pt-3">
+    <h3 class="text-sm font-semibold text-gray-800 dark:text-gray-200">Kinetiqo → Garmin Duplicate Guard</h3>
+    <p class="text-xs text-gray-500 dark:text-gray-400 mt-1">These checks run before a FIT upload. A match links to the existing Garmin activity and updates its writable metadata instead of uploading a duplicate FIT file.</p>
+ </div>
+<div>
+        <div class="flex items-center justify-between gap-2 mb-1">
+            <label for="outbound-start-tol" class="block text-xs font-medium text-gray-700 dark:text-gray-300">Outbound Start Window</label>
+            <output id="outbound-start-tol-value" for="outbound-start-tol" class="text-xs tabular-nums text-gray-600 dark:text-gray-300"></output>
+        </div>
+        <input id="outbound-start-tol" data-range-output="s" type="range" min="0" max="600" step="5" class="w-full accent-orange-600">
+        <p class="text-[11px] text-gray-500 dark:text-gray-400">Maximum start-time drift (default 180 seconds).</p>
+    </div>
+<div>
+        <div class="flex items-center justify-between gap-2 mb-1">
+            <label for="outbound-end-tol" class="block text-xs font-medium text-gray-700 dark:text-gray-300">Outbound End Window</label>
+            <output id="outbound-end-tol-value" for="outbound-end-tol" class="text-xs tabular-nums text-gray-600 dark:text-gray-300"></output>
+        </div>
+        <input id="outbound-end-tol" data-range-output="s" type="range" min="0" max="900" step="5" class="w-full accent-orange-600">
+        <p class="text-[11px] text-gray-500 dark:text-gray-400">Maximum end-time drift (default 240 seconds).</p>
+    </div>
+<div>
+        <div class="flex items-center justify-between gap-2 mb-1">
+            <label for="outbound-distance-diff" class="block text-xs font-medium text-gray-700 dark:text-gray-300">Outbound Distance Difference</label>
+            <output id="outbound-distance-diff-value" for="outbound-distance-diff" class="text-xs tabular-nums text-gray-600 dark:text-gray-300"></output>
+        </div>
+        <input id="outbound-distance-diff" data-range-output="%" type="range" min="0" max="25" step="0.5" class="w-full accent-orange-600">
+        <p class="text-[11px] text-gray-500 dark:text-gray-400">Maximum distance difference (default 5%).</p>
+    </div>
+<div>
+        <div class="flex items-center justify-between gap-2 mb-1">
+            <label for="outbound-duration-diff" class="block text-xs font-medium text-gray-700 dark:text-gray-300">Outbound Duration Difference</label>
+            <output id="outbound-duration-diff-value" for="outbound-duration-diff" class="text-xs tabular-nums text-gray-600 dark:text-gray-300"></output>
+        </div>
+        <input id="outbound-duration-diff" data-range-output="%" type="range" min="0" max="50" step="0.5" class="w-full accent-orange-600">
+        <p class="text-[11px] text-gray-500 dark:text-gray-400">Maximum duration difference (default 15%).</p>
+    </div>
+<div>
+        <div class="flex items-center justify-between gap-2 mb-1">
+            <label for="outbound-exact-confidence" class="block text-xs font-medium text-gray-700 dark:text-gray-300">Exact-Pass Confidence</label>
+            <output id="outbound-exact-confidence-value" for="outbound-exact-confidence" class="text-xs tabular-nums text-gray-600 dark:text-gray-300"></output>
+        </div>
+        <input id="outbound-exact-confidence" data-range-output="" type="range" min="0" max="1" step="0.05" class="w-full accent-orange-600">
+        <p class="text-[11px] text-gray-500 dark:text-gray-400">Confidence required for the first pass (default 0.70).</p>
+    </div>
+<div>
+        <div class="flex items-center justify-between gap-2 mb-1">
+            <label for="outbound-min-confidence" class="block text-xs font-medium text-gray-700 dark:text-gray-300">Relaxed-Pass Confidence</label>
+            <output id="outbound-min-confidence-value" for="outbound-min-confidence" class="text-xs tabular-nums text-gray-600 dark:text-gray-300"></output>
+        </div>
+        <input id="outbound-min-confidence" data-range-output="" type="range" min="0" max="1" step="0.05" class="w-full accent-orange-600">
+        <p class="text-[11px] text-gray-500 dark:text-gray-400">Minimum score for relaxed matching (default 0.60).</p>
+    </div>
+<div>
+        <div class="flex items-center justify-between gap-2 mb-1">
+            <label for="outbound-time-fallback" class="block text-xs font-medium text-gray-700 dark:text-gray-300">Relaxed Time Fallback</label>
+            <output id="outbound-time-fallback-value" for="outbound-time-fallback" class="text-xs tabular-nums text-gray-600 dark:text-gray-300"></output>
+        </div>
+        <input id="outbound-time-fallback" data-range-output="s" type="range" min="0" max="600" step="5" class="w-full accent-orange-600">
+        <p class="text-[11px] text-gray-500 dark:text-gray-400">Time-only fallback when score is low; 0 disables it (default 180 seconds).</p>
+    </div>
                 </div>
                 <div>
                     <div class="flex items-center gap-1.5 mb-1">
@@ -955,7 +1132,7 @@
                     class="flex items-center gap-2 text-xs text-gray-700 dark:text-gray-300 cursor-pointer">
                     <input id="match-wait-ambiguous" type="checkbox"
                         class="h-4 w-4 rounded border-gray-300 dark:border-gray-600 text-orange-600">
-                    Pause Kinetiqo -&gt; Garmin uploads while ambiguous matches await review
+                    Pause all Kinetiqo -&gt; Garmin actions while ambiguous matches await review
                 </label>
             </div>
         </section>
@@ -1361,6 +1538,25 @@
             const activeItems = Array.from(activeList.querySelectorAll('.sync-order-item[data-direction]'));
             const availItems = Array.from(availList.querySelectorAll('.sync-order-item[data-direction]'));
 
+            // Rebuild connector pins after every reorder/activation so the diagram
+            // always represents one serial path from NEW through each active step to END.
+            for (const item of [...activeItems, ...availItems]) {
+                item.querySelectorAll('.sync-order-connector').forEach((connector) => connector.remove());
+            }
+            activeItems.forEach((item, index) => {
+                if (index === 0) {
+                    const incoming = document.createElement('span');
+                    incoming.className = 'sync-order-connector sync-order-connector-in';
+                    incoming.setAttribute('aria-hidden', 'true');
+                    item.appendChild(incoming);
+                }
+                const outgoing = document.createElement('span');
+                outgoing.className = 'sync-order-connector sync-order-connector-out';
+                outgoing.setAttribute('aria-hidden', 'true');
+                item.appendChild(outgoing);
+            });
+
+            activeList.classList.toggle('is-empty', activeItems.length === 0);
             document.getElementById('sync-order-active-empty')?.classList.toggle('hidden', activeItems.length > 0);
             document.getElementById('sync-order-available-empty')?.classList.toggle('hidden', availItems.length > 0);
 
@@ -1541,6 +1737,26 @@
             document.getElementById('match-sport-mode').value = s.matching.sport_match_mode || 'canonical_group';
             document.getElementById('match-confidence').value = s.matching.confidence_threshold ?? 0.85;
             document.getElementById('match-start-tol').value = s.matching.start_tolerance_seconds ?? 60;
+            const matchingRanges = {
+                'match-confidence': [s.matching.confidence_threshold, 0.85],
+                'match-end-tol': [s.matching.end_tolerance_seconds, 120],
+                'match-max-distance': [s.matching.max_distance_difference_pct, 25],
+                'match-max-duration': [s.matching.max_duration_difference_pct, 25],
+                'match-min-margin': [s.matching.minimum_candidate_margin, 0.15],
+                'outbound-start-tol': [s.matching.outbound_start_tolerance_seconds, 180],
+                'outbound-end-tol': [s.matching.outbound_end_tolerance_seconds, 240],
+                'outbound-distance-diff': [s.matching.outbound_max_distance_difference_pct, 5],
+                'outbound-duration-diff': [s.matching.outbound_max_duration_difference_pct, 15],
+                'outbound-exact-confidence': [s.matching.outbound_exact_confidence_threshold, 0.70],
+                'outbound-min-confidence': [s.matching.outbound_min_confidence, 0.60],
+                'outbound-time-fallback': [s.matching.outbound_time_fallback_seconds, 180],
+            };
+            for (const [id, [value, fallback]] of Object.entries(matchingRanges)) {
+                const input = document.getElementById(id);
+                input.value = value ?? fallback;
+                updateRangeOutput(input);
+            }
+            updateRangeOutput(document.getElementById('match-start-tol'));
             document.getElementById('match-wait-ambiguous').checked = Boolean(s.matching.wait_for_ambiguous_matches_before_garmin_uploads);
 
             document.getElementById('g2k-meta-default').value = (s.directions.garmin_to_kinetiqo.metadata || {}).name || 'source';
@@ -1771,6 +1987,19 @@
             draft.matching.sport_match_mode = document.getElementById('match-sport-mode').value;
             draft.matching.confidence_threshold = Number.parseFloat(document.getElementById('match-confidence').value);
             draft.matching.start_tolerance_seconds = Number.parseInt(document.getElementById('match-start-tol').value, 10);
+            const rangeInt = (id) => Number.parseInt(document.getElementById(id).value, 10);
+            const rangeFloat = (id) => Number.parseFloat(document.getElementById(id).value);
+            draft.matching.end_tolerance_seconds = rangeInt('match-end-tol');
+            draft.matching.max_distance_difference_pct = rangeFloat('match-max-distance');
+            draft.matching.max_duration_difference_pct = rangeFloat('match-max-duration');
+            draft.matching.minimum_candidate_margin = rangeFloat('match-min-margin');
+            draft.matching.outbound_start_tolerance_seconds = rangeInt('outbound-start-tol');
+            draft.matching.outbound_end_tolerance_seconds = rangeInt('outbound-end-tol');
+            draft.matching.outbound_max_distance_difference_pct = rangeFloat('outbound-distance-diff');
+            draft.matching.outbound_max_duration_difference_pct = rangeFloat('outbound-duration-diff');
+            draft.matching.outbound_exact_confidence_threshold = rangeFloat('outbound-exact-confidence');
+            draft.matching.outbound_min_confidence = rangeFloat('outbound-min-confidence');
+            draft.matching.outbound_time_fallback_seconds = rangeInt('outbound-time-fallback');
             draft.matching.wait_for_ambiguous_matches_before_garmin_uploads = document.getElementById('match-wait-ambiguous').checked;
 
             const g2kMeta = document.getElementById('g2k-meta-default').value;
@@ -1818,6 +2047,20 @@
                 showBanner(data.error || 'Failed to reset settings.', 'error');
             }
         }));
+
+        function updateRangeOutput(input) {
+            const output = document.getElementById(input.id + '-value');
+            if (!output) return;
+            const unit = input.dataset.rangeOutput || '';
+            const value = Number(input.value);
+            output.textContent = unit === 's' ? value + ' s' : unit === '%' ? value + '%' : value.toFixed(2);
+        }
+
+        document.addEventListener('input', (event) => {
+            if (event.target instanceof HTMLInputElement && event.target.matches('[data-range-output]')) {
+                updateRangeOutput(event.target);
+            }
+        });
 
         const SECRET_MASK = '••••••••••••';
 

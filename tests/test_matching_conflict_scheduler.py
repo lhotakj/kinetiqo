@@ -825,7 +825,7 @@ class TestMultiProviderCoordinatorAndScheduler(unittest.TestCase):
 
     def test_kinetiqo_to_garmin_links_existing_garmin_with_minute_drift_without_uploading(self):
         t_garmin = datetime(2026, 12, 1, 10, 34, 0, tzinfo=timezone.utc)
-        t_strava = datetime(2026, 12, 1, 10, 35, 20, tzinfo=timezone.utc)  # 80s drift (> default 60s tolerance)
+        t_strava = datetime(2026, 12, 1, 10, 36, 0, tzinfo=timezone.utc)  # 120s drift; requires outbound relaxed window
 
         garmin_adapter = MagicMock()
         garmin_adapter.capabilities = MagicMock(can_upload_fit=True, can_update_metadata=True)
@@ -853,7 +853,7 @@ class TestMultiProviderCoordinatorAndScheduler(unittest.TestCase):
             "name": "DBG - metro",
             "sport": "Hike",
             "start_date": t_strava,
-            "distance": 1090.0,
+            "distance": 1070.0,  # 1.8% GPS/distance variance
             "moving_time": 900,
             "elapsed_time": 900,
         }

@@ -182,8 +182,17 @@ class MatchingSettings(BaseModel):
     sport_match_mode: Literal["canonical_group", "exact_sport", "any"] = "canonical_group"
     start_tolerance_seconds: int = Field(default=60, ge=0, le=86400)
     end_tolerance_seconds: int = Field(default=120, ge=0, le=86400)
+    max_distance_difference_pct: float = Field(default=25.0, ge=0.0, le=100.0)
+    max_duration_difference_pct: float = Field(default=25.0, ge=0.0, le=100.0)
     confidence_threshold: float = Field(default=0.85, ge=0.1, le=1.0)
     minimum_candidate_margin: float = Field(default=0.15, ge=0.0, le=1.0)
+    outbound_start_tolerance_seconds: int = Field(default=180, ge=0, le=1800)
+    outbound_end_tolerance_seconds: int = Field(default=240, ge=0, le=3600)
+    outbound_max_distance_difference_pct: float = Field(default=5.0, ge=0.0, le=100.0)
+    outbound_max_duration_difference_pct: float = Field(default=15.0, ge=0.0, le=100.0)
+    outbound_exact_confidence_threshold: float = Field(default=0.70, ge=0.0, le=1.0)
+    outbound_min_confidence: float = Field(default=0.60, ge=0.0, le=1.0)
+    outbound_time_fallback_seconds: int = Field(default=180, ge=0, le=1800)
     wait_for_ambiguous_matches_before_garmin_uploads: bool = False
 
 

@@ -2,7 +2,8 @@
 
 > **Document Path**: `docs/sync-garmin.md`  
 > **Code Scope**: `src/kinetiqo/garmin/`, `src/kinetiqo/fit/`, `src/kinetiqo/multi_sync.py`, `src/kinetiqo/matching.py`, `src/kinetiqo/conflict.py`, `src/kinetiqo/sync_settings.py`, `src/kinetiqo/scheduler.py`, `src/kinetiqo/web/templates/sync_options.html`, `src/kinetiqo/web/templates/sync.html`  
-> **Concepts Source**: [docs/concepts/garmin-sync.md](concepts/garmin-sync.md)  
+> **Current Concept**: [docs/concepts/garmin.md](concepts/garmin.md)  
+> **Architecture Decision History**: [docs/concepts/garmin-sync.md](concepts/garmin-sync.md)  
 > **Summary**: Bidirectional Garmin Connect and Personal API synchronization providing FIT file ingestion/resampling, deterministic cross-provider matching, conflict resolution, and outbound FIT backporting.
 
 ---
@@ -11,10 +12,10 @@
 
 - **Bidirectional Warehouse Sync**:
   - **Garmin → Kinetiqo (Inbound)**: Ingests Garmin activities (summaries + native FIT files), resamples telemetry to 1 Hz canonical streams, enriches summary metrics from FIT payloads, and links/merges into Kinetiqo's warehouse before Strava ingestion runs.
-  - **Kinetiqo → Garmin (Outbound Backport)**: Encodes valid FIT files from local activity streams and uploads local workouts missing `garmin_activity_id`, or pushes non-destructive metadata updates (`name`, `description`, `sport`) to matched Garmin Connect workouts.
+  - **Kinetiqo → Garmin (Outbound Backport)**: Encodes valid FIT files from local activity streams and uploads local workouts missing `garmin_activity_id`, or pushes non-destructive metadata updates (`name`, `description`, `sport`, `gear_id`, `commute`, `visibility`) to matched Garmin Connect workouts.
 - **Dual Integration Paths**:
   - **Unofficial Garmin Connect (SSO + MFA)**: Cookie-jar SSO login supporting `garmin.com` (Global) and `garmin.cn` (China), MFA verification, token expiry/validity reporting in Sync Options, OAuth1 → OAuth2 auto-renewal, FIT download/upload, metadata updates, and deletions.
-  - **Official Garmin Personal API (Optional Primary Read)**: Read-only Health/Wellness/Activity Partner API client prioritized for activity listing/detail reads when enabled and configured with credentials.
+  - **Official Garmin Personal API (Optional Primary Read)**: Read-only Health/Wellness/Activity Partner API client used for bounded/incremental activity listing (when an `after_epoch` is supplied) and detail/FIT reads when enabled and configured. Unbounded full-history enumeration uses the unofficial Connect listing path when enabled.
 - **Immutable FIT Policy**: Existing FIT files on Garmin Connect are never deleted and re-uploaded (`replace_existing_garmin_fit` is locked to `False`). Outbound uploads only target local activities without a `garmin_activity_id` (and not tombstoned as `deleted_at_target`).
 - **Deterministic Matching & Manual Review**: Auto-links workouts across Garmin and Strava by start/end timestamps, sport family, duration, distance, and GPS start coordinates; borderline candidates are queued in `sync_match_review_queue` for manual decision on `/sync-options`.
 - **In-App DB-Locked Cron Scheduler**: Evaluates 5-field cron schedules (`*/15 * * * *`) independently per provider under a distributed `sync_execution_lock` lease (`scheduler`).
@@ -42,11 +43,58 @@
 - **Outbound FIT Encoding (`fit/encoder.py`, `fit/validator.py`)**: Builds valid binary FIT activity payloads (FileId, Event start/stop, Record streams, Lap, Session, Activity) mapped via `kinetiqo_to_garmin_fit_sport()`, validates headers/CRCs via `validate_fit_bytes()`, and before posting a FIT file checks existing Garmin activities via `GarminAdapter.find_existing_activities()` (with a secondary 180 s start-drift / `<= 5%` distance / `<= 15%` duration anti-duplication pass so Strava-sourced workouts already recorded by a Garmin watch link to the original Garmin activity and receive metadata updates instead of creating duplicate uploads). During metadata pushes (`# 2`), if a local activity lacks `description` while holding a `strava_activity_id`, `_run_kinetiqo_to_garmin()` backfills the description from Strava (`update_activity_description()`) and pushes it into Garmin Connect Notes (up to Garmin's 2,000-character limit alongside `activityId`), and `SyncService` also keeps `activities.description` synchronized whenever Strava detail/description updates run. If a stored `garmin_activity_id` returns HTTP 404 (e.g. after a duplicate is deleted on Garmin Connect), `_run_kinetiqo_to_garmin()` automatically searches for an existing matching Garmin activity to relink and update in place (or marks `deleted_at_target` if none exists). Asynchronous `uploadId` upload responses poll `/upload-service/upload/json/<id>` and retry attempts force-refresh remote matches before re-uploading. HTTP 409 duplicates strictly validate numeric Garmin IDs from `internalId`/`externalId`/`activityId` (never treating message text such as `"Duplicate Activity."` as an ID), fall back to matching remote Connect activities when no numeric ID is returned in the 409 body, self-heal legacy `'Duplicate Activity.'` placeholders via `clear_invalid_garmin_duplicate_links()`, mark already-owned duplicate local rows as `duplicate_at_target`, and link clean matches via `set_activity_garmin_link()` so outbound metadata pushes run automatically in the same pass. Deterministic upload errors (`GarminAuthError`, `FitValidationError`, `ValueError`/`TypeError`, or client HTTP 4xx status codes on `GarminApiError`) fail fast without exponential retry sleeps; `_extract_upload_failure_detail()` captures Garmin `detailedImportResult.failures` messages or response bodies, `_run_kinetiqo_to_garmin()` streams the error inline (`-> failed (<reason>)`), and `provider_activity_associations.last_error` is displayed in **Sync Options → Failed Garmin Uploads**.
 
 ### 2.4 Matching & Conflict Resolution
-- **Cross-Provider Matching (`matching.py`)**: Supports `canonical_group` (using `_SPORT_FAMILY`), `exact_sport`, and `any` sport matching modes alongside `start_tolerance_seconds` (default `60s`), `end_tolerance_seconds` (default `120s`), `confidence_threshold` (default `0.85`), and `minimum_candidate_margin` (default `0.15`).
-- **Conflict Policies (`conflict.py`, `sync_settings.py`)**:
-  - Guarantees `NULL` or blank source values never overwrite populated local fields.
-  - Supports per-direction rules for `garmin_to_kinetiqo` (default metadata=`source`, metrics=`source`, streams=`always_overwrite`, deletion=`keep`) and `kinetiqo_to_garmin` (default metadata=`source`, deletion=`keep`, `source_only_action="upload"`).
-  - Deletion safety: When a linked Garmin activity is confirmed absent on Garmin (`deletion == "keep"`), `mark_garmin_deleted_at_target()` sets `garmin_sync_state = 'deleted_at_target'` to prevent endless re-upload loops unless the user explicitly resets retries.
+
+Kinetiqo uses one configurable matcher for inbound cross-provider identity resolution and a dedicated two-pass guard before Kinetiqo-to-Garmin uploads. These paths share the scoring function but use different settings and decision rules.
+
+**Inbound matching (Garmin/Strava → Kinetiqo)**
+
+- An exact provider external-ID association is checked first when `use_external_id_fast_path=true` (default).
+- Otherwise, candidates are filtered by start-time tolerance, sport mode, maximum distance difference, and the end-time/duration condition described below.
+- Sport modes: `canonical_group` (default; e.g. Ride/VirtualRide/GravelRide are compatible), `exact_sport` (exact normalized sport string), and `any` (no sport rejection). A missing sport on either side is treated as compatible.
+- Candidate confidence is a weighted score: start-time alignment 45%, distance similarity 25%, duration similarity 20%, and sport similarity 10%. A GPS start-point distance of at most 150 m adds 0.05; a distance over 2 km subtracts 0.15. This is **start-coordinate proximity only**; route/track geometry is not compared.
+- Auto-link requires the configured confidence threshold (default 0.85). If the best candidate is too close to the second-best candidate (default minimum margin 0.15), or its score is in the review band, it is queued for manual review rather than linked. The review band starts at max(0.35, confidence threshold − 0.30). Exact external-ID matches bypass fuzzy scoring.
+- The end-time and duration settings work together: a candidate is rejected only when the end drift exceeds its tolerance **and** the duration percentage difference exceeds its configured cutoff. The duration percentage is not an independent hard rejection. Setting end tolerance to 0 disables this combined rejection check.
+
+**Outbound duplicate guard (Kinetiqo → Garmin)**
+
+Before generating/uploading a FIT file for a local activity without a Garmin link, the coordinator searches existing Garmin activities in a time window around the local candidates and runs:
+
+1. **Configured pass:** Uses the general matching settings and links the best candidate if its score reaches `outbound_exact_confidence_threshold` (default 0.70). “Exact” here means the first/high-confidence pass; it is not an external-ID equality check.
+2. **Relaxed anti-duplicate pass:** Uses the larger of the general and outbound start/end tolerances, plus the dedicated outbound distance/duration limits. A candidate must satisfy both outbound percentage limits and either reach `outbound_min_confidence` (default 0.60) or fall within `outbound_time_fallback_seconds` (default 180 seconds) of the start time. The fallback bypasses the score floor only; it does **not** bypass distance or duration limits.
+
+Defaults are 180 s start drift, 240 s end drift, 5% distance difference, and 15% duration difference. The general scoring normalization retains its 25% scale even when the outbound rejection limits are stricter. If a candidate is linked, Kinetiqo stores the Garmin association and proceeds with supported metadata updates; it does not upload a second FIT file. The same lookup is refreshed before retrying an upload after an uncertain failure.
+
+Outbound duplicate selection does not create an inbound manual-review item; it selects the best eligible remote candidate. The optional ambiguous-match gate checks the inbound review queue before entering the outbound direction.
+
+### 2.5 Matching and provider settings
+
+Settings are validated by `SyncSettings` in `src/kinetiqo/sync_settings.py`, stored in the profile's `sync_settings_json`, returned by `GET /api/sync-options`, and saved by `PUT /api/sync-options`. No schema migration is required when adding fields inside this JSON document.
+
+| Setting | Default | Sync Options control / purpose |
+|---|---:|---|
+| `sport_match_mode` | `canonical_group` | Canonical group, exact sport, or any sport |
+| `start_tolerance_seconds` | 60 s | General inbound start drift |
+| `end_tolerance_seconds` | 120 s | General inbound end drift |
+| `max_distance_difference_pct` | 25% | General inbound distance rejection limit |
+| `max_duration_difference_pct` | 25% | Duration-difference cutoff used together with end-time drift |
+| `confidence_threshold` | 0.85 | General inbound auto-link score |
+| `minimum_candidate_margin` | 0.15 | Required separation between top candidates |
+| `outbound_start_tolerance_seconds` | 180 s | Outbound duplicate-guard start drift |
+| `outbound_end_tolerance_seconds` | 240 s | Outbound duplicate-guard end drift |
+| `outbound_max_distance_difference_pct` | 5% | Outbound distance rejection limit |
+| `outbound_max_duration_difference_pct` | 15% | Outbound duration rejection limit |
+| `outbound_exact_confidence_threshold` | 0.70 | First outbound pass score floor |
+| `outbound_min_confidence` | 0.60 | Relaxed outbound pass score floor |
+| `outbound_time_fallback_seconds` | 180 s | Relaxed pass start-time fallback; 0 disables it |
+| `wait_for_ambiguous_matches_before_garmin_uploads` | false | If enabled and any inbound review item is pending, the outbound direction returns early |
+
+The range controls currently shown in the web UI allow: general start/end 0–600 s (5 s steps), general distance/duration 0–50% (1% steps), candidate margin 0–0.50 (0.01 steps), outbound start 0–600 s (5 s steps), outbound end 0–900 s (5 s steps), outbound distance 0–25% (0.5% steps), outbound duration 0–50% (0.5% steps), confidence floors 0–1 (0.05 steps), and time fallback 0–600 s (5 s steps). Server-side Pydantic limits are broader than some UI sliders; the UI bounds are the practical limits when configuring through the page.
+
+Other relevant provider defaults are Garmin enabled, Personal API enabled, unofficial Connect enabled, 15-minute incremental schedule, 30-day reconciliation window, five retries after the initial attempt, 2 s upload delay, and a 25-upload per-run cap (0 means unlimited). Strava ingestion is disabled by default, uses a 15-minute schedule and 30-day reconciliation window when enabled. The Garmin and Strava schedule fields accept an empty string to disable the schedule or a five-field cron expression.
+
+The outbound direction supports metadata rules for `name`, `description`, `sport`, `gear_id`, `commute`, and `visibility`. Blank local values are not pushed. Descriptions are capped at 2,000 characters. Existing Garmin FIT recordings are immutable: `replace_existing_garmin_fit` is a literal `False`, not a user-selectable option.
+
+The ambiguous-match gate's current implementation returns from the entire Kinetiqo → Garmin direction before both uploads **and metadata updates** while review items are pending. It therefore pauses all outbound actions, not only new FIT uploads.
 
 ---
 
@@ -133,4 +181,5 @@ python src/kinetiqo.py scheduler --once
 - Unified Sync Engine & SSE Overview: [docs/sync.md](sync.md)
 - Strava Ingestion & OAuth Guide: [docs/sync-strava.md](sync-strava.md)
 - Strava Description Templates: [docs/UPDATE_STRAVA.md](UPDATE_STRAVA.md)
-- Architectural Specification (Design Origin): [docs/concepts/garmin-sync.md](concepts/garmin-sync.md)
+- Current implementation concept: [docs/concepts/garmin.md](concepts/garmin.md)
+- Historical architecture decisions: [docs/concepts/garmin-sync.md](concepts/garmin-sync.md)

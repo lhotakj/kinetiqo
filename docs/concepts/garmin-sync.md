@@ -1,12 +1,19 @@
 # Garmin and Strava Import, Synchronization, and Kinetiqo Warehouse Architecture
 
-> **Status:** Reviewed concept and implementation specification; ready for implementation planning and Phase 0 verification.  
-> **Updated:** 2026-11-29  
-> **Repository:** [`lhotakj/kinetiqo`](https://github.com/lhotakj/kinetiqo), target branch `mcp`  
-> **Replaces:** The earlier Strava-centric draft of `docs/concepts/garmin-sync.md`.  
-> **Scope:** Provider integrations, normalization, activity identity, synchronization policies and UI, AI data-source selection, and automatic database migrations.  
-> **Important:** This is a specification, not evidence that the integrations or migration have already been implemented.
+> **Status:** Architecture decision record; implementation status is maintained separately.  
+> **Updated:** 2026-12-02  
+> **Repository:** [`lhotakj/kinetiqo`](https://github.com/lhotakj/kinetiqo), implementation branch `feature/garmin-matching-settings`  
+> **Current implementation guide:** [`docs/concepts/garmin.md`](garmin.md)  
+> **Operational reference:** [`docs/sync-garmin.md`](../sync-garmin.md)  
+> **Scope:** Original architecture decisions for provider integrations, normalization, activity identity, synchronization policies/UI, AI data-source selection, and migrations.  
+> **Important:** This file preserves the original design record. Some requirements below are historical decisions or target-state proposals, not proof of current implementation. For shipped behavior, defaults, limits, and current code paths, use the current implementation guide and operational reference.
 
+
+## Implementation status notice
+
+This document records the architecture decisions that informed the Garmin integration. It is intentionally retained as design history and is **not** the authoritative feature list. The implementation has evolved from the initial proposal: for example, matching now has separate general cross-provider and outbound Garmin duplicate-guard thresholds; the scoring implementation uses only the GPS start-point distance (not route/track similarity); and the Sync Options UI exposes a subset of the broader Pydantic validation ranges.
+
+Use [`docs/concepts/garmin.md`](garmin.md) for the current implemented behavior and [`docs/sync-garmin.md`](../sync-garmin.md) for the detailed operational guide. When this historical record conflicts with either current document or the code, the current code is authoritative.
 ---
 
 ## 1. Executive Summary
