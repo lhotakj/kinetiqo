@@ -53,47 +53,36 @@
         position: relative;
         z-index: 1;
     }
-    /* The first step receives the incoming connector from NEW. */
-    .sync-order-flow-list .sync-order-item:nth-child(2)::before {
-        content: "";
+    .sync-order-flow-list .sync-order-item {
+        position: relative;
+        z-index: 1;
+    }
+    .sync-order-flow-list .sync-order-connector {
         position: absolute;
-        z-index: 2;
         left: 50%;
-        top: -13px;
+        width: 0;
         height: 12px;
         border-left: 2px solid var(--workflow-line);
         transform: translateX(-50%);
         pointer-events: none;
+        z-index: 3;
     }
-    .sync-order-flow-list .sync-order-item:nth-child(2)::after {
+    .sync-order-flow-list .sync-order-connector-in {
+        top: -13px;
+    }
+    .sync-order-flow-list .sync-order-connector-out {
+        bottom: -13px;
+    }
+    .sync-order-flow-list .sync-order-connector::after {
         content: "";
         position: absolute;
-        z-index: 2;
-        left: 50%;
-        top: -5px;
-        width: 7px;
-        height: 7px;
+        left: -4px;
+        bottom: -1px;
+        width: 6px;
+        height: 6px;
         border-right: 2px solid var(--workflow-line);
         border-bottom: 2px solid var(--workflow-line);
-        transform: translateX(-50%) rotate(45deg);
-        pointer-events: none;
-    }
-    /* Each card emits one downward connector; the final one reaches END. */
-    .sync-order-flow-list .sync-order-item::after {
-        content: "";
-        position: absolute;
-        z-index: 2;
-        left: 50%;
-        bottom: -13px;
-        height: 12px;
-        width: 7px;
-        border-left: 2px solid var(--workflow-line);
-        border-bottom: 2px solid var(--workflow-line);
-        transform: translateX(-50%);
-        pointer-events: none;
-    }
-    .sync-order-flow-list .sync-order-item:last-of-type::after {
-        height: 12px;
+        transform: rotate(45deg);
     }
     @media (prefers-reduced-motion: no-preference) {
         .sync-order-flow-list .sync-order-item::before,
@@ -1558,6 +1547,24 @@
 
             const activeItems = Array.from(activeList.querySelectorAll('.sync-order-item[data-direction]'));
             const availItems = Array.from(availList.querySelectorAll('.sync-order-item[data-direction]'));
+
+            // Rebuild connector pins after every reorder/activation so the diagram
+            // always represents one serial path from NEW through each active step to END.
+            for (const item of [...activeItems, ...availItems]) {
+                item.querySelectorAll('.sync-order-connector').forEach((connector) => connector.remove());
+            }
+            activeItems.forEach((item, index) => {
+                if (index === 0) {
+                    const incoming = document.createElement('span');
+                    incoming.className = 'sync-order-connector sync-order-connector-in';
+                    incoming.setAttribute('aria-hidden', 'true');
+                    item.appendChild(incoming);
+                }
+                const outgoing = document.createElement('span');
+                outgoing.className = 'sync-order-connector sync-order-connector-out';
+                outgoing.setAttribute('aria-hidden', 'true');
+                item.appendChild(outgoing);
+            });
 
             activeList.classList.toggle('is-empty', activeItems.length === 0);
             document.getElementById('sync-order-active-empty')?.classList.toggle('hidden', activeItems.length > 0);
