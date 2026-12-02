@@ -1800,6 +1800,10 @@ class DatabaseRepository(ABC):
             "average_heartrate", "max_heartrate", "average_cadence",
             "average_watts", "max_watts", "weighted_average_watts",
             "calories", "kilojoules", "average_temp", "gear_id", "workout_type",
+            "weather_temp_min", "weather_temp_max", "weather_temp_avg",
+            "weather_condition", "weather_condition_icon",
+            "weather_wind_deg", "weather_wind_speed", "weather_wind_gust_max",
+            "weather_precipitation",
         )
         where = [f"{self._weather_ident('profile_id')} = {ph}"]
         params: list[Any] = [int(profile_id)]

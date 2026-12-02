@@ -690,6 +690,94 @@ class TestSyncSurfacesWarningsInUi(unittest.TestCase):
             events = list(service.sync(full_sync=False, trigger="test", user="tester", limit_days=0, update_weather=True))
             self.assertIn("Activities with weather: 0.", "".join(events))
 
+    @patch("kinetiqo.chat.agent_runner.run_agent_prompt")
+    @patch("kinetiqo.sync.build_activity_weather")
+    def test_inline_weather_runs_before_ai_agent_when_sync_settings_configured(
+        self, mock_build_weather, mock_run_agent
+    ):
+        """When sync settings are configured and template uses {{agent-ai-*}}, weather enriches first."""
+        from kinetiqo.sync_settings import default_sync_settings
+
+        service = self._make_service()
+        service.config.update_strava_walking = "{{agent-ai-walk}}"
+        service.config.secret_key = "secret-key"
+        service.config.visual_crossing_api_key = "vc-key"
+        service.db.get_profile.return_value = {
+            "id": 1,
+            "athlete_id": "12345",
+            "enable_weather_data": True,
+            "strava_agents_config": '{"enabled": true, "agents": [{"name": "walk", "prompt": "Check weather"}]}',
+        }
+        ss = default_sync_settings(strava_enabled=True)
+        ss.providers.garmin.enabled = False
+        service.db.get_sync_settings.return_value = ss
+        service.db.get_activity_weather.return_value = None
+        service.db.write_activity.return_value = 42
+        service.db.get_activity_stream_window.return_value = [
+            {"ts": "2026-12-02T16:30:00Z", "lat": 50.0, "lng": 14.0, "distance": 0.0}
+        ]
+        service.strava.get_activities.return_value = iter([[{
+            "id": 99901,
+            "sport_type": "Hike",
+            "name": "DBG - metro Florenc",
+            "start_date": "2026-12-02T16:30:00Z",
+            "distance": 2380.0,
+            "moving_time": 1699,
+            "average_temp": 21.0,
+        }]])
+        service.strava.get_streams.return_value = {"time": {"data": [1, 2]}}
+        service.strava.get_activity_detail.return_value = {"description": ""}
+        service.strava.get_athlete.return_value = None
+
+        weather_payload = {
+            "status": "complete",
+            "activity": {
+                "start_utc": "2026-12-02T16:00:00Z",
+                "end_utc": "2026-12-02T17:00:00Z",
+                "sport_type": "Hike",
+            },
+            "samples": [{
+                "time_utc": "2026-12-02T16:00:00Z",
+                "interval_seconds": 1800,
+                "conditions": "Overcast",
+                "temperature_c": -3.5,
+                "apparent_temperature_c": -7.0,
+                "precipitation_mm": 0.0,
+                "snowfall_cm": 0.0,
+                "precipitation_types": [],
+                "wind_speed_ms": 2.4,
+                "wind_direction_deg": 225,
+                "wind_gusts_ms": 3.5,
+            }],
+        }
+        mock_build_weather.return_value = weather_payload
+
+        captured = {}
+
+        def capture_agent(chat_svc, athlete_id, act, prompt):
+            captured["weather_temp_avg"] = act.get("weather_temp_avg")
+            captured["weather_json"] = act.get("weather_json")
+            return "Chilly -3.5°C commute!", "generated"
+
+        mock_run_agent.side_effect = capture_agent
+
+        with patch("kinetiqo.sync.sync_update_strava_from_env"), \
+             patch("kinetiqo.chat.repository.ChatRepository.resolve_athlete_id", return_value="admin"):
+            events = list(service.sync(
+                full_sync=False,
+                trigger="test",
+                user="tester",
+                limit_days=0,
+                update_strava=True,
+                update_weather=True,
+            ))
+
+        self.assertEqual(captured.get("weather_temp_avg"), -3.5)
+        self.assertEqual(captured.get("weather_json"), weather_payload)
+        service.db.upsert_activity_weather.assert_called_once_with(42, weather_payload)
+        self.assertIn("Chilly -3.5°C commute!", service.strava.update_activity_description.call_args[0][1])
+        self.assertIn("[weather: refreshed]", "".join(events))
+
 
 class TestCliUpdateStravaFlag(unittest.TestCase):
     """Tests for CLI --update-strava / -U option parsing."""

@@ -12,7 +12,7 @@
 - **Multi-Provider AI Chat (`/chat`)**: Connects **Google Gemini**, **OpenRouter AI**, **Vercel AI Gateway**, **Kilo AI Gateway**, **Poe**, **Ollama (Local)**, **Mistral AI**, **Anthropic Claude**, **PayPerQ**, and **MagnetAPI** via unified SSE streaming.
 - **Exclusive Global AI Data Source Routing (`garmin_mcp` vs `kinetiqo_mcp`)**: Selected on `/sync-options`; enforces zero silent fallback between external Garmin wellness/sleep/activity MCP tools and Kinetiqo's local 32 read-only SQL/telemetry MCP tools.
 - **Default Model (`★`) & Up to 3 Automated Fallbacks (`1`, `2`, `3`)**: Click-order failover transparently retries before emitting deltas if the primary model hits quota/rate limits or provider downtime.
-- **Named Strava Description Agents (`{{agent-ai-<name>}}`)**: Specialized prompts in **Settings** (`+ Add Agent`, `Try this prompt with your activity` modal preview, non-destructive `--retrigger-ai-agents` cache preservation, `✨ Kinetiqo AI:` prefix).
+- **Named Strava Description Agents (`{{agent-ai-<name>}}`)**: Specialized prompts in **Settings** (`+ Add Agent`, `Try this prompt with your activity` modal preview, non-destructive `--retrigger-ai-agents` cache preservation, `✨ Kinetiqo AI:` prefix). Agents receive stored Weather Service telemetry (ambient temperature, feels-like temperature, condition, wind, precipitation) rather than device/wrist sensor `average_temp` whenever weather data is available.
 - **Rich Ergonomics & Chart.js Exports**: Interactive Chart.js 4.5.1 rendering across 18 chart types, `"Data used"` tool-provenance tracecards, real-time input/output token spend counter, prompt history autocomplete (`ArrowUp`/`ArrowDown`), `AbortController` live cancel, and `.md` / standalone `.html` downloads.
 
 ---
