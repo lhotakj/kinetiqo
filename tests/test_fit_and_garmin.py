@@ -501,6 +501,72 @@ class TestGarminAndStravaAdapters(unittest.TestCase):
         })
         self.assertEqual(pa.description, "Existing Garmin Note")
 
+    def test_garmin_connect_edited_sport_not_overwritten_by_original_fit_sport(self):
+        t0 = datetime(2026, 12, 3, 18, 0, 0, tzinfo=timezone.utc)
+        # Original FIT recorded on device as outdoor Ride (sport=2, sub_sport=7 -> road_biking -> Ride)
+        fit_bytes = encode_fit(
+            {
+                "id": 77,
+                "name": "VO2max #garmin",
+                "sport": "Ride",
+                "start_date": t0,
+                "distance": 32150.0,
+                "moving_time": 2631,
+                "elapsed_time": 2631,
+            },
+            streams=None,
+            garmin_sport=2,
+            garmin_sub_sport=7,
+        )
+
+        # 1. User changed type in Garmin Connect to indoor_cycling -> VirtualRide must be preserved
+        unofficial = MagicMock()
+        unofficial.list_activities.return_value = [
+            {
+                "activityId": 99001,
+                "activityTypeDTO": {"typeKey": "indoor_cycling"},
+                "startTimeGMT": "2026-12-03 18:00:00",
+                "activityName": "VO2max #garmin",
+                "distance": 32150.0,
+                "duration": 2631,
+            }
+        ]
+        unofficial.get_activity_summary.return_value = {
+            "activityId": 99001,
+            "activityTypeDTO": {"typeKey": "indoor_cycling"},
+            "description": "Trainer intervals",
+        }
+        unofficial.download_fit.return_value = fit_bytes
+
+        adapter = GarminAdapter(unofficial_client=unofficial)
+        items = adapter.list_activities()
+        self.assertEqual(items[0].sport, "VirtualRide")
+        norm = adapter.fetch_activity("99001", summary_hint=items[0])
+        self.assertEqual(norm.summary.sport, "VirtualRide")
+
+        # 2. When Garmin Connect JSON omits activity type entirely, fall back to FIT sport
+        unofficial.list_activities.return_value = [
+            {
+                "activityId": 99002,
+                "startTimeGMT": "2026-12-03 18:00:00",
+                "activityName": "Untyped Connect Activity",
+            }
+        ]
+        unofficial.get_activity_summary.return_value = {"activityId": 99002}
+        items2 = adapter.list_activities()
+        self.assertFalse(items2[0].extra.get("has_explicit_sport"))
+        norm2 = adapter.fetch_activity("99002", summary_hint=items2[0])
+        self.assertEqual(norm2.summary.sport, "Ride")
+
+        # 3. String activityType (Personal API shape) is handled cleanly
+        pa_str = adapter._from_connect_json({
+            "summaryId": "g-str-1",
+            "activityType": "indoor_cycling",
+            "startTimeInSeconds": 1700000000,
+        })
+        self.assertEqual(pa_str.sport, "VirtualRide")
+        self.assertTrue(pa_str.extra.get("has_explicit_sport"))
+
 
 if __name__ == "__main__":
     unittest.main()

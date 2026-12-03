@@ -973,7 +973,7 @@ class FirebirdRepository(DatabaseRepository):
                         "has_heartrate" = ?,
                         "kilojoules" = ?,
                         "pr_count" = ?,
-                        "suffer_score" = ?,
+                        "suffer_score" = COALESCE(?, "suffer_score"),
                         "weighted_average_watts" = ?,
                         "workout_type" = ?,
                         "trophies" = COALESCE(?, "trophies"),

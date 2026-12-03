@@ -160,6 +160,12 @@ class TestSyncSettings(unittest.TestCase):
         self.assertTrue(settings.step_options.add_weather_info.skip_on_full_sync)
         self.assertFalse(settings.step_options.add_weather_info.resync_weather)
         self.assertFalse(settings.step_options.run_agent.retrigger_ai_agents)
+        self.assertEqual(settings.directions.garmin_to_kinetiqo.metadata["name"], "target")
+        self.assertEqual(settings.directions.garmin_to_kinetiqo.metadata["sport"], "source")
+        self.assertEqual(settings.directions.strava_to_kinetiqo.metadata["name"], "source")
+        self.assertEqual(settings.directions.strava_to_kinetiqo.metadata["sport"], "target")
+        self.assertEqual(settings.directions.kinetiqo_to_garmin.metadata["name"], "source")
+        self.assertEqual(settings.directions.kinetiqo_to_garmin.metadata["sport"], "target")
         self.assertEqual(
             settings.sync_order,
             [

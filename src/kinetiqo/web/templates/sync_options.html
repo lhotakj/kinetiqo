@@ -1259,9 +1259,11 @@
                     </div>
                     <select id="g2k-meta-default"
                         class="w-full h-9 px-2.5 rounded-lg border border-gray-300 dark:border-gray-600 bg-white dark:bg-gray-700 text-xs text-gray-900 dark:text-gray-100">
+                        <option value="source_except_name">Prefer Garmin, keep Name (default)</option>
                         <option value="source">Prefer Garmin (source)</option>
                         <option value="target">Keep Kinetiqo (target)</option>
                         <option value="skip">Skip overwrites</option>
+                        <option value="custom" hidden disabled>Custom (per-field)</option>
                     </select>
                 </div>
                 <div>
@@ -1290,9 +1292,12 @@
                     </div>
                     <select id="s2k-meta-default"
                         class="w-full h-9 px-2.5 rounded-lg border border-gray-300 dark:border-gray-600 bg-white dark:bg-gray-700 text-xs text-gray-900 dark:text-gray-100">
-                        <option value="target">Keep Kinetiqo (default)</option>
+                        <option value="name_only">Prefer Strava Name only (default)</option>
+                        <option value="source_except_sport">Prefer Strava, keep Sport</option>
+                        <option value="target">Keep Kinetiqo (target)</option>
                         <option value="source">Prefer Strava (source)</option>
                         <option value="skip">Skip overwrites</option>
+                        <option value="custom" hidden disabled>Custom (per-field)</option>
                     </select>
                 </div>
                 <div>
@@ -1322,9 +1327,11 @@
                     </div>
                     <select id="k2g-meta-default"
                         class="w-full h-9 px-2.5 rounded-lg border border-gray-300 dark:border-gray-600 bg-white dark:bg-gray-700 text-xs text-gray-900 dark:text-gray-100">
+                        <option value="source_except_sport">Push Kinetiqo, keep Garmin Sport (default)</option>
                         <option value="source">Push Kinetiqo metadata (source)</option>
                         <option value="target">Keep Garmin metadata</option>
                         <option value="skip">Skip metadata push</option>
+                        <option value="custom" hidden disabled>Custom (per-field)</option>
                     </select>
                 </div>
                 <div>
@@ -1551,7 +1558,7 @@
             const officialEnabled = Boolean(document.getElementById('garmin-official-enabled')?.checked);
             const unofficialEnabled = Boolean(document.getElementById('garmin-unofficial-enabled')?.checked);
             const uploadMissing = Boolean(document.getElementById('garmin-upload-missing')?.checked);
-            const k2gMeta = document.getElementById('k2g-meta-default')?.value || 'source';
+            const k2gMeta = document.getElementById('k2g-meta-default')?.value || 'source_except_sport';
             const stravaEnabled = Boolean(document.getElementById('strava-enabled')?.checked);
 
             const gAcct = currentPayload?.garmin_account || null;
@@ -1586,7 +1593,11 @@
             else if (s2kActive) s2kBadge = 'Active';
 
             const k2gFit = garminEnabled && hasUnofficialConnect && uploadMissing && (currentSettings?.directions?.kinetiqo_to_garmin?.source_only_action || 'upload') === 'upload';
-            const k2gMetaActive = garminEnabled && hasUnofficialConnect && (k2gMeta !== 'target' && k2gMeta !== 'skip');
+            const k2gMetaActive = garminEnabled && hasUnofficialConnect && (
+                k2gMeta === 'custom'
+                    ? Object.values(currentSettings?.directions?.kinetiqo_to_garmin?.metadata || {}).some((r) => r !== 'target' && r !== 'skip')
+                    : (k2gMeta !== 'target' && k2gMeta !== 'skip')
+            );
             const k2gActive = k2gFit || k2gMetaActive;
             let k2gBadge = 'Disabled';
             if (!garminEnabled) k2gBadge = 'Disabled';
@@ -1833,6 +1844,48 @@
 
         initSyncOrderControls();
 
+        function encodeMetadataRulePreset(metaObj) {
+            const entries = Object.entries(metaObj || {});
+            if (!entries.length) return 'source';
+            const vals = entries.map(([, v]) => v);
+            if (vals.every((v) => v === 'source')) return 'source';
+            if (vals.every((v) => v === 'target')) return 'target';
+            if (vals.every((v) => v === 'skip')) return 'skip';
+            if (
+                metaObj.name === 'target'
+                && entries.every(([k, v]) => k === 'name' || v === 'source')
+            ) {
+                return 'source_except_name';
+            }
+            if (
+                metaObj.name === 'source'
+                && entries.every(([k, v]) => k === 'name' || v === 'target')
+            ) {
+                return 'name_only';
+            }
+            if (
+                metaObj.sport === 'target'
+                && entries.every(([k, v]) => k === 'sport' || v === 'source')
+            ) {
+                return 'source_except_sport';
+            }
+            return 'custom';
+        }
+
+        function applyMetadataRulePreset(metaObj, preset) {
+            if (!metaObj || typeof metaObj !== 'object' || preset === 'custom') return;
+            const keys = Object.keys(metaObj);
+            if (preset === 'source_except_name') {
+                for (const k of keys) metaObj[k] = (k === 'name') ? 'target' : 'source';
+            } else if (preset === 'name_only') {
+                for (const k of keys) metaObj[k] = (k === 'name') ? 'source' : 'target';
+            } else if (preset === 'source_except_sport') {
+                for (const k of keys) metaObj[k] = (k === 'sport') ? 'target' : 'source';
+            } else {
+                for (const k of keys) metaObj[k] = preset;
+            }
+        }
+
         function renderSettings(payload) {
             currentPayload = payload;
             currentSettings = payload.settings;
@@ -1879,11 +1932,11 @@
             updateRangeOutput(document.getElementById('match-start-tol'));
             document.getElementById('match-wait-ambiguous').checked = Boolean(s.matching.wait_for_ambiguous_matches_before_garmin_uploads);
 
-            document.getElementById('g2k-meta-default').value = (s.directions.garmin_to_kinetiqo.metadata || {}).name || 'source';
+            document.getElementById('g2k-meta-default').value = encodeMetadataRulePreset(s.directions.garmin_to_kinetiqo.metadata);
             document.getElementById('g2k-deletion').value = s.directions.garmin_to_kinetiqo.deletion || 'keep';
-            document.getElementById('s2k-meta-default').value = (s.directions.strava_to_kinetiqo.metadata || {}).name || 'target';
+            document.getElementById('s2k-meta-default').value = encodeMetadataRulePreset(s.directions.strava_to_kinetiqo.metadata);
             document.getElementById('s2k-streams-default').value = (s.directions.strava_to_kinetiqo.streams || {}).gps || 'import_if_missing';
-            document.getElementById('k2g-meta-default').value = (s.directions.kinetiqo_to_garmin.metadata || {}).name || 'source';
+            document.getElementById('k2g-meta-default').value = encodeMetadataRulePreset(s.directions.kinetiqo_to_garmin.metadata);
             document.getElementById('k2g-deletion').value = s.directions.kinetiqo_to_garmin.deletion || 'keep';
 
             const gBadge = document.getElementById('garmin-conn-badge');
@@ -2131,25 +2184,16 @@
             draft.matching.outbound_time_fallback_seconds = rangeInt('outbound-time-fallback');
             draft.matching.wait_for_ambiguous_matches_before_garmin_uploads = document.getElementById('match-wait-ambiguous').checked;
 
-            const g2kMeta = document.getElementById('g2k-meta-default').value;
-            for (const k of Object.keys(draft.directions.garmin_to_kinetiqo.metadata)) {
-                draft.directions.garmin_to_kinetiqo.metadata[k] = g2kMeta;
-            }
+            applyMetadataRulePreset(draft.directions.garmin_to_kinetiqo.metadata, document.getElementById('g2k-meta-default').value);
             draft.directions.garmin_to_kinetiqo.deletion = document.getElementById('g2k-deletion').value;
 
-            const s2kMeta = document.getElementById('s2k-meta-default').value;
-            for (const k of Object.keys(draft.directions.strava_to_kinetiqo.metadata)) {
-                draft.directions.strava_to_kinetiqo.metadata[k] = s2kMeta;
-            }
+            applyMetadataRulePreset(draft.directions.strava_to_kinetiqo.metadata, document.getElementById('s2k-meta-default').value);
             const s2kStream = document.getElementById('s2k-streams-default').value;
             for (const k of Object.keys(draft.directions.strava_to_kinetiqo.streams)) {
                 draft.directions.strava_to_kinetiqo.streams[k] = s2kStream;
             }
 
-            const k2gMeta = document.getElementById('k2g-meta-default').value;
-            for (const k of Object.keys(draft.directions.kinetiqo_to_garmin.metadata)) {
-                draft.directions.kinetiqo_to_garmin.metadata[k] = k2gMeta;
-            }
+            applyMetadataRulePreset(draft.directions.kinetiqo_to_garmin.metadata, document.getElementById('k2g-meta-default').value);
             draft.directions.kinetiqo_to_garmin.deletion = document.getElementById('k2g-deletion').value;
 
             const ack = document.getElementById('strava-ack-checkbox').checked;

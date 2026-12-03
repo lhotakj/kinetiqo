@@ -95,8 +95,14 @@ class GarminAdapter(ProviderAdapter):
             logger.debug("Garmin Personal API %s failed for %s: %s", operation, external_id or "", exc)
 
     def _from_connect_json(self, raw: dict[str, Any]) -> ProviderActivity:
-        type_dto = raw.get("activityTypeDTO") or raw.get("activityType") or {}
-        type_key = str(type_dto.get("typeKey") or raw.get("activityTypeKey") or "")
+        raw_type = raw.get("activityTypeDTO") or raw.get("activityType")
+        if isinstance(raw_type, dict):
+            type_key = str(raw_type.get("typeKey") or raw.get("activityTypeKey") or "")
+        elif isinstance(raw_type, str):
+            type_key = raw_type
+        else:
+            type_key = str(raw.get("activityTypeKey") or "")
+        has_explicit_sport = bool(type_key.strip())
         sport = garmin_to_kinetiqo_sport(type_key=type_key)
         privacy = raw.get("privacy") or {}
         vis = privacy.get("typeKey") if isinstance(privacy, dict) else raw.get("privacyType")
@@ -140,7 +146,7 @@ class GarminAdapter(ProviderAdapter):
             start_lng=raw.get("startLongitude") or raw.get("startingLongitudeInDegree"),
             has_fit=True,
             has_streams=True,
-            extra={"raw": raw},
+            extra={"raw": raw, "has_explicit_sport": has_explicit_sport},
         )
 
     def list_activities(
@@ -243,6 +249,9 @@ class GarminAdapter(ProviderAdapter):
             if summary is None:
                 summary = detail_summary
             else:
+                if detail_summary.extra.get("has_explicit_sport"):
+                    summary.sport = detail_summary.sport
+                    summary.extra["has_explicit_sport"] = True
                 if not summary.description and detail_summary.description:
                     summary.description = detail_summary.description
                 if summary.commute is None and detail_summary.commute is not None:
@@ -271,7 +280,10 @@ class GarminAdapter(ProviderAdapter):
                         sport=fit_sport,
                         name=f"Garmin {fit_sport}",
                     )
-                if parsed_fit.sport is not None:
+                has_api_sport = bool(summary.extra.get("has_explicit_sport"))
+                if parsed_fit.sport is not None and not has_api_sport and (
+                    "has_explicit_sport" in summary.extra or not summary.sport or summary.sport == "Workout"
+                ):
                     summary.sport = fit_sport
                 if parsed_fit.total_distance is not None:
                     summary.distance = parsed_fit.total_distance

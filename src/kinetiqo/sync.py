@@ -80,6 +80,76 @@ def _description_status_suffix(status: str) -> str:
     return ""
 
 
+def _strava_streams_to_sample_rows(
+    strava_streams: dict[str, Any],
+    start_date_raw: Any,
+) -> list[dict[str, Any]]:
+    """Convert Strava dict-shaped streams into timestamp-aligned sample rows for merging."""
+    if not isinstance(strava_streams, dict):
+        return []
+    time_data = (strava_streams.get("time") or {}).get("data") or []
+    if not time_data:
+        return []
+    from kinetiqo.db.activity_row import parse_activity_start_date
+
+    start_dt = parse_activity_start_date(start_date_raw)
+    latlng = (strava_streams.get("latlng") or {}).get("data") or []
+    alt = (strava_streams.get("altitude") or {}).get("data") or []
+    hr = (strava_streams.get("heartrate") or {}).get("data") or []
+    cad = (strava_streams.get("cadence") or {}).get("data") or []
+    spd = (strava_streams.get("velocity_smooth") or {}).get("data") or []
+    dist = (strava_streams.get("distance") or {}).get("data") or []
+    watts = (strava_streams.get("watts") or {}).get("data") or []
+    temp = (strava_streams.get("temp") or {}).get("data") or []
+    grade = (strava_streams.get("grade_smooth") or {}).get("data") or []
+    moving = (strava_streams.get("moving") or {}).get("data") or []
+
+    rows: list[dict[str, Any]] = []
+    for i, t in enumerate(time_data):
+        lat, lng = latlng[i] if i < len(latlng) else (None, None)
+        rows.append({
+            "ts": start_dt + timedelta(seconds=int(t)),
+            "lat": lat,
+            "lng": lng,
+            "altitude": alt[i] if i < len(alt) else None,
+            "heartrate": hr[i] if i < len(hr) else None,
+            "cadence": cad[i] if i < len(cad) else None,
+            "speed": spd[i] if i < len(spd) else None,
+            "distance": dist[i] if i < len(dist) else None,
+            "watts": watts[i] if i < len(watts) else None,
+            "temp": temp[i] if i < len(temp) else None,
+            "grade_smooth": grade[i] if i < len(grade) else None,
+            "moving": moving[i] if i < len(moving) else None,
+        })
+    return rows
+
+
+def _build_strava_incoming_repo(
+    activity: dict[str, Any],
+    strava_pa: Any,
+    profile_id: int,
+    internal_id: int,
+) -> dict[str, Any]:
+    """Build a repository-shaped Strava activity dict including fetched detail/trophies."""
+    from kinetiqo.providers.models import NormalizedActivity
+
+    incoming = NormalizedActivity(summary=strava_pa).to_repository_dict(
+        profile_id=profile_id,
+        internal_id=internal_id,
+    )
+    if activity.get("description") and not incoming.get("description"):
+        incoming["description"] = activity["description"]
+    if activity.get("trophies") is not None:
+        incoming["trophies"] = activity["trophies"]
+    detail = activity.get("_strava_detail")
+    if isinstance(detail, dict):
+        if detail.get("calories") is not None and incoming.get("calories") is None:
+            incoming["calories"] = detail["calories"]
+        if detail.get("description") and not incoming.get("description"):
+            incoming["description"] = detail["description"]
+    return incoming
+
+
 class SyncService:
     """Service responsible for synchronizing activities from Strava into the database.
 
@@ -1642,6 +1712,38 @@ class SyncService:
             new_trophy_fetches = 0
             MAX_NEW_TROPHY_FETCHES = 10
 
+            local_candidates: list[dict[str, Any]] | None = None
+            strava_acct_id = 0
+            matching_cfg = None
+            s2k_dir = None
+            strava_adapter_helper = None
+            if run_strava and hasattr(self.db, "list_activities_for_matching"):
+                try:
+                    raw_cands = self.db.list_activities_for_matching(eff_pid)
+                    if isinstance(raw_cands, list):
+                        local_candidates = raw_cands
+                except Exception as cand_err:
+                    logger.debug("Could not load matching candidates for Strava sync: %s", cand_err)
+
+            if local_candidates is not None:
+                from kinetiqo.providers.strava_adapter import StravaReadOnlyAdapter
+                from kinetiqo.sync_settings import MatchingSettings, _default_strava_to_kinetiqo
+
+                strava_adapter_helper = StravaReadOnlyAdapter(self.strava)
+                matching_cfg = parsed_ss.matching if parsed_ss is not None else MatchingSettings()
+                s2k_dir = (
+                    parsed_ss.directions.strava_to_kinetiqo
+                    if parsed_ss is not None
+                    else _default_strava_to_kinetiqo()
+                )
+                if hasattr(self.db, "get_active_provider_account"):
+                    try:
+                        s_acct = self.db.get_active_provider_account(eff_pid, "strava")
+                        if isinstance(s_acct, dict) and s_acct.get("id") is not None:
+                            strava_acct_id = int(s_acct["id"])
+                    except Exception:
+                        strava_acct_id = 0
+
             for i, activity in enumerate(activities, 1):
                 if should_stop():
                     stopped = True
@@ -1721,16 +1823,223 @@ class SyncService:
                         save_verified_trophies(trophies_cache)
 
                 try:
-                    written_id = self.db.write_activity(activity)
-                    stream_internal_id = written_id if isinstance(written_id, int) else None
-                    if stream_internal_id is not None:
-                        activity["internal_id"] = stream_internal_id
-                    if is_existing:
-                        updated_count += 1
-                    else:
+                    matched_row: dict[str, Any] | None = None
+                    matched_id: int | None = None
+                    strava_pa = None
+                    newly_linked_label = ""
+                    if (
+                        local_candidates is not None
+                        and strava_adapter_helper is not None
+                        and matching_cfg is not None
+                        and activity.get("start_date") is not None
+                    ):
+                        from kinetiqo.matching import find_activity_match
+
+                        strava_pa = strava_adapter_helper._to_provider_activity(activity)
+                        decision = find_activity_match(strava_pa, local_candidates, matching_cfg)
+                        if decision.outcome == "ambiguous":
+                            if hasattr(self.db, "enqueue_match_review"):
+                                cand_summary = [
+                                    {
+                                        "local_id": c.local_id,
+                                        "score": c.score,
+                                        "time_diff_s": c.time_diff_s,
+                                        "distance_diff_pct": c.distance_diff_pct,
+                                        "name": c.local_activity.get("name"),
+                                    }
+                                    for c in (decision.candidates or [])
+                                ]
+                                self.db.enqueue_match_review(
+                                    profile_id=eff_pid,
+                                    provider="strava",
+                                    provider_account_id=strava_acct_id or None,
+                                    external_activity_id=act_id_str,
+                                    candidate_activity_id=(
+                                        decision.candidates[0].local_id if decision.candidates else None
+                                    ),
+                                    conflict_type="ambiguous_match",
+                                    confidence_score=decision.score,
+                                    incoming_summary={
+                                        "name": strava_pa.name,
+                                        "sport": strava_pa.sport,
+                                        "start_date": strava_pa.start_date.isoformat(),
+                                        "distance": strava_pa.distance,
+                                        "moving_time": strava_pa.moving_time,
+                                    },
+                                    candidates=cand_summary,
+                                    reason=decision.reason or "Ambiguous activity match",
+                                )
+                            yield yield_log(
+                                f"[{i}/{total_activities}] ({percent:.0f}%) {name} ({sport}) — queued for ambiguous match review"
+                            )
+                            time.sleep(0.1)
+                            yield from drain_rate_limit_warnings()
+                            continue
+                        if decision.outcome in ("exact_external_id", "auto_matched") and decision.matched_id:
+                            matched_row = decision.matched_activity
+                            matched_id = int(decision.matched_id)
+
+                    def _fetch_strava_streams_safe() -> dict[str, Any] | None:
+                        nonlocal stopped
                         try:
-                            streams = self.strava.get_streams(activity_id)
-                            point_count = len(streams.get('time', {}).get('data', []))
+                            return self.strava.get_streams(activity_id)
+                        except (StravaAuthError, requests.exceptions.HTTPError) as stream_err:
+                            status_code = getattr(getattr(stream_err, "response", None), "status_code", None)
+                            if isinstance(stream_err, StravaAuthError) or status_code == 401:
+                                auth_msg = (
+                                    f"Strava authentication failed (401 Unauthorized) while fetching streams for activity {activity_id}. "
+                                    "Please reauthorize your Strava account in Settings."
+                                )
+                                logger.error(auth_msg)
+                                sync_warnings.append(auth_msg)
+                                yield_msgs.append(f"Error: {auth_msg}")
+                                stopped = True
+                                return None
+                            if isinstance(stream_err, StravaRateLimitError) or status_code == 429:
+                                rate_msg = (
+                                    f"Strava rate limit exceeded (HTTP 429) while fetching streams for activity {activity_id}. "
+                                    "Stopping sync to respect Strava API limits."
+                                )
+                                logger.warning(rate_msg)
+                                sync_warnings.append(rate_msg)
+                                yield_msgs.append(f"Warning: {rate_msg}")
+                                stopped = True
+                                return None
+                            raise
+
+                    yield_msgs: list[str] = []
+
+                    if (
+                        matched_row is not None
+                        and matched_id is not None
+                        and strava_pa is not None
+                        and s2k_dir is not None
+                        and (has_configured_sync_settings or not is_existing)
+                    ):
+                        from kinetiqo.conflict import merge_activity_metadata_and_metrics, merge_stream_samples
+
+                        incoming_repo = _build_strava_incoming_repo(
+                            activity, strava_pa, eff_pid, matched_id
+                        )
+                        merged_repo = merge_activity_metadata_and_metrics(
+                            existing_target=matched_row,
+                            incoming_source=incoming_repo,
+                            source_provider="strava",
+                            direction_settings=s2k_dir,
+                        )
+                        merged_repo["id"] = matched_id
+                        merged_repo["internal_id"] = matched_id
+                        merged_repo["is_internal_id"] = True
+                        merged_repo["profile_id"] = eff_pid
+                        merged_repo["strava_activity_id"] = int(activity_id)
+                        if matched_row.get("garmin_activity_id") is not None:
+                            merged_repo["garmin_activity_id"] = matched_row.get("garmin_activity_id")
+                        if matched_row.get("garmin_sync_state") is not None:
+                            merged_repo["garmin_sync_state"] = matched_row.get("garmin_sync_state")
+                        merged_sport = str(merged_repo.get("sport_type") or merged_repo.get("sport") or sport)
+                        merged_name = str(merged_repo.get("name") or name)
+                        merged_repo["sport_type"] = merged_sport
+                        merged_repo["sport"] = merged_sport
+
+                        self.db.write_activity(merged_repo)
+                        stream_internal_id = matched_id
+                        matched_row.update(merged_repo)
+                        matched_row["id"] = matched_id
+                        synced_ids.add(act_id_str)
+
+                        if hasattr(self.db, "upsert_provider_activity_association"):
+                            self.db.upsert_provider_activity_association(
+                                profile_id=eff_pid,
+                                provider_account_id=strava_acct_id,
+                                provider="strava",
+                                external_activity_id=act_id_str,
+                                activity_id=matched_id,
+                                sync_status="synced",
+                            )
+
+                        if not is_existing:
+                            newly_linked_label = f" [linked to #{matched_id}]"
+                            existing_streams: list[dict[str, Any]] = []
+                            if hasattr(self.db, "get_activity_stream_window"):
+                                try:
+                                    raw_es = self.db.get_activity_stream_window(
+                                        matched_id,
+                                        columns=[
+                                            "ts", "lat", "lng", "altitude", "heartrate", "cadence",
+                                            "speed", "distance", "watts", "temp", "grade_smooth", "moving",
+                                        ],
+                                        max_rows=20000,
+                                    )
+                                    if isinstance(raw_es, list):
+                                        existing_streams = raw_es
+                                except Exception:
+                                    existing_streams = []
+
+                            want_any_stream = any(
+                                rule not in ("keep_target", "skip")
+                                for rule in s2k_dir.streams.values()
+                            )
+                            if not existing_streams or want_any_stream:
+                                streams = _fetch_strava_streams_safe()
+                                for ym in yield_msgs:
+                                    yield yield_log(ym)
+                                if stopped:
+                                    break
+                                point_count = len((streams or {}).get("time", {}).get("data", []))
+                                if point_count > 0:
+                                    if existing_streams:
+                                        incoming_rows = _strava_streams_to_sample_rows(
+                                            streams or {},
+                                            activity["start_date"],
+                                        )
+                                        if incoming_rows and (
+                                            len(existing_streams) < 20000
+                                            or s2k_dir.streams.get("gps") == "always_overwrite"
+                                        ):
+                                            merged_streams = merge_stream_samples(
+                                                existing_rows=existing_streams,
+                                                incoming_rows=incoming_rows,
+                                                direction_settings=s2k_dir,
+                                            )
+                                            if merged_streams != existing_streams or s2k_dir.streams.get("gps") == "always_overwrite":
+                                                self.db.write_activity_streams(
+                                                    merged_repo,
+                                                    merged_streams,
+                                                    internal_activity_id=matched_id,
+                                                )
+                                    else:
+                                        self.db.write_activity_streams(
+                                            merged_repo,
+                                            streams,
+                                            internal_activity_id=matched_id,
+                                        )
+                        updated_count += 1
+                        name = merged_name
+                        sport = merged_sport
+                        activity = {
+                            **activity,
+                            **merged_repo,
+                            "id": activity_id,
+                            "internal_id": matched_id,
+                            "strava_activity_id": activity_id,
+                            "name": merged_name,
+                            "sport_type": merged_sport,
+                            "sport": merged_sport,
+                        }
+                    else:
+                        written_id = self.db.write_activity(activity)
+                        stream_internal_id = written_id if isinstance(written_id, int) else None
+                        if stream_internal_id is not None:
+                            activity["internal_id"] = stream_internal_id
+                        if is_existing:
+                            updated_count += 1
+                        else:
+                            streams = _fetch_strava_streams_safe()
+                            for ym in yield_msgs:
+                                yield yield_log(ym)
+                            if stopped:
+                                break
+                            point_count = len((streams or {}).get("time", {}).get('data', []))
                             if point_count > 0:
                                 self.db.write_activity_streams(
                                     activity,
@@ -1742,29 +2051,15 @@ class SyncService:
                                 msg = f"Activity {activity_id} has no stream data."
                                 logger.warning(msg)
                                 sync_warnings.append(msg)
-                        except (StravaAuthError, requests.exceptions.HTTPError) as stream_err:
-                            status_code = getattr(getattr(stream_err, "response", None), "status_code", None)
-                            if isinstance(stream_err, StravaAuthError) or status_code == 401:
-                                auth_msg = (
-                                    f"Strava authentication failed (401 Unauthorized) while fetching streams for activity {activity_id}. "
-                                    "Please reauthorize your Strava account in Settings."
-                                )
-                                logger.error(auth_msg)
-                                sync_warnings.append(auth_msg)
-                                yield yield_log(f"Error: {auth_msg}")
-                                stopped = True
-                                break
-                            if isinstance(stream_err, StravaRateLimitError) or status_code == 429:
-                                rate_msg = (
-                                    f"Strava rate limit exceeded (HTTP 429) while fetching streams for activity {activity_id}. "
-                                    "Stopping sync to respect Strava API limits."
-                                )
-                                logger.warning(rate_msg)
-                                sync_warnings.append(rate_msg)
-                                yield yield_log(f"Warning: {rate_msg}")
-                                stopped = True
-                                break
-                            raise
+                        if local_candidates is not None and not is_existing:
+                            new_row_id = stream_internal_id if stream_internal_id is not None else activity_id
+                            local_candidates.append({
+                                **activity,
+                                "id": new_row_id,
+                                "strava_activity_id": activity_id,
+                                "sport": activity.get("sport_type") or activity.get("sport"),
+                            })
+                            synced_ids.add(act_id_str)
                     synced_strava_activities.append(activity)
                     weather_tag = ""
                     should_inline_weather = (
@@ -1854,7 +2149,7 @@ class SyncService:
 
                     yield yield_log(
                         f"[{i}/{total_activities}] ({percent:.0f}%) "
-                        f"{name} ({sport}){trophies_suffix}{desc_suffix}{tags_str}"
+                        f"{name} ({sport}){newly_linked_label}{trophies_suffix}{desc_suffix}{tags_str}"
                     )
                 except Exception as e:
                     msg = f"Error syncing activity {activity_id}: {e}"

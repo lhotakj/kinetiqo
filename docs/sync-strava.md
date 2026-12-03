@@ -19,7 +19,7 @@
 - **Fast Sync vs. Full Sync Reconciliation**:
   - **Fast Sync**: Queries Strava activities starting two days prior to the latest local activity timestamp (minus midnight rounding) to catch late edits and recent deletions within a minimal API budget.
   - **Full Sync**: Audits full history or scoped `--period` windows, backfilling streams and up to 10 historical segment trophy scans per run (`MAX_NEW_TROPHY_FETCHES = 10`).
-- **Safe External-ID Mapping (`strava_activity_id`)**: Compares Strava API activity IDs strictly against `activities.strava_activity_id` (via `get_synced_strava_id_map()`), preventing unchanged Strava workouts from being treated as stale and deleted/re-downloaded, and protecting Garmin-only workouts (`strava_activity_id IS NULL`) from Strava stale deletion checks.
+- **Safe External-ID Mapping & Cross-Provider Matching (`strava_activity_id`)**: Compares Strava API activity IDs strictly against `activities.strava_activity_id` (via `get_synced_strava_id_map()`), preventing unchanged Strava workouts from being treated as stale and deleted/re-downloaded, and protecting Garmin-only workouts (`strava_activity_id IS NULL`) from Strava stale deletion checks. Unlinked Strava uploads that coincide with an existing Garmin or local workout are matched via `find_activity_match()` and linked onto the existing row instead of creating duplicate activities.
 - **Optional Strava Description Updates (`Update Strava description` workflow step / `UPDATE_STRAVA_*`)**: Configured as a standalone step (`update_strava_description`) in **Sync Order** (placed after `Add weather info` and `Run agent` by default). Renders per-sport statistics blocks, weather placeholders, and cached/retriggered AI Agent outputs onto Strava descriptions when enabled (see [docs/UPDATE_STRAVA.md](UPDATE_STRAVA.md)).
 
 ---
@@ -29,8 +29,9 @@
 ### 2.1 Strava External Identity & Stale-Deletion Safety
 1. At sync start, `SyncService.sync()` loads `{str(strava_activity_id): str(id)}` via `db.get_synced_strava_id_map()` (`WHERE strava_activity_id IS NOT NULL`).
 2. Fetched Strava items are partitioned cleanly:
-   - **Existing (`str(a["id"]) in synced_ids`)**: Updates summary row via `write_activity()` **without** re-fetching streams (`get_streams()` skipped).
-   - **New (`str(a["id"]) not in synced_ids`)**: Fetches 1 Hz streams (`time,latlng,altitude,heartrate,cadence,velocity_smooth,distance,watts,temp,grade_smooth,moving`) and inserts `activities` + `streams`.
+   - **Existing (`str(a["id"]) in synced_ids`)**: Updates summary row via `write_activity()` **without** re-fetching streams (`get_streams()` skipped), preserving configured metadata conflict policies on linked rows.
+   - **Unlinked Candidate (`str(a["id"]) not in synced_ids`)**: Checks `find_activity_match()` against existing activities from `list_activities_for_matching()`. On an auto-match, `SyncService.sync()` fetches Strava streams via `_strava_streams_to_sample_rows()`, creates a `strava` link in `provider_activity_associations` via `upsert_provider_activity_association()`, merges allowed metadata fields via `merge_activity_metadata_and_metrics()`, and fills missing stream channels via `merge_stream_samples()` (logging `[linked to #<id>]`). Ambiguous candidates are queued via `enqueue_match_review()`.
+   - **Net-New (no match)**: Fetches 1 Hz streams (`time,latlng,altitude,heartrate,cadence,velocity_smooth,distance,watts,temp,grade_smooth,moving`) and inserts `activities` + `streams`.
 3. Stale cleanup compares returned `strava_ids` against scoped `strava_activity_id` keys (`after + 1` in Fast Sync) and translates only confirmed-missing `strava_activity_id`s back to internal `activities.id`s before calling `delete_activities()`.
 4. If `StravaFetchError` occurs (network outage / 401), stale deletion is skipped entirely (`fetch_failed = True`) so temporary errors never wipe local data.
 
@@ -44,10 +45,10 @@
 - Emits UI and CLI warnings immediately upon reaching **90%** of either the 15-minute or daily limit, halts detail/stream fetching cleanly on HTTP `429` (`StravaRateLimitError`), and surfaces active rate-limit banners on `/fastsync` and `/fullsync`.
 
 ### 2.4 Conflict Policies with Garmin Telemetry
-- Controlled via `SyncSettings.directions.strava_to_kinetiqo`:
-  - `metadata` (default `"target"` — **Keep Kinetiqo** so Garmin titles/descriptions aren't overwritten by Strava unless desired).
-  - `streams` (default `"import_if_missing"` — fills missing GPS/HR/Power/Cadence channels without overwriting native Garmin FIT precision).
-- Detailed multi-provider coordinator runs `StravaReadOnlyAdapter` via `MultiProviderSyncCoordinator` when `--source strava` or `--direction strava-to-kinetiqo` is invoked.
+- Controlled via `SyncSettings.directions.strava_to_kinetiqo` (`src/kinetiqo/sync_settings.py`, `#s2k-meta-default` on `/sync-options`):
+  - `metadata` (default **`name_only`** — `name: "source"` so Strava activity titles overwrite Kinetiqo titles, while `description`, `sport`, `gear_id`, `commute`, and `visibility` default to `"target"` to preserve Garmin/local values). Also supports **Keep Kinetiqo (`target`)**, **Prefer Strava (`source`)**, **Prefer Strava, keep Sport (`source_except_sport`)**, and **`custom`**.
+  - `streams` (default `"import_if_missing"` — fills missing GPS/HR/Power/Cadence channels via `merge_stream_samples()` without overwriting native Garmin FIT precision).
+- Both `SyncService.sync()` and `MultiProviderSyncCoordinator` (`StravaReadOnlyAdapter` when `--source strava` or `--direction strava-to-kinetiqo` is invoked) enforce these same matching and per-field conflict rules.
 
 ---
 
@@ -55,7 +56,7 @@
 
 | Component | Path | Key Symbols |
 |---|---|---|
-| Legacy + Unified Sync Runner | `src/kinetiqo/sync.py` | `SyncService`, `sync()`, `_description_update_activity_ids()`, `_update_strava_description()` |
+| Legacy + Unified Sync Runner | `src/kinetiqo/sync.py` | `SyncService`, `sync()`, `_strava_streams_to_sample_rows()`, `_build_strava_incoming_repo()`, `_description_update_activity_ids()`, `_update_strava_description()` |
 | Strava API v3 Client | `src/kinetiqo/strava.py` | `StravaClient`, `StravaAuthError`, `StravaFetchError`, `StravaRateLimitError`, `get_activities()`, `get_streams()`, `get_athlete_koms()` |
 | Provider Adapter (Read-Only) | `src/kinetiqo/providers/strava_adapter.py` | `StravaReadOnlyAdapter` (`can_upload_fit=False`) |
 | Profile Sync & Token Persistence | `src/kinetiqo/profile_sync.py` | `wire_refresh_token_persistence()`, `sync_athlete_profile()`, `ensure_default_profile()` |

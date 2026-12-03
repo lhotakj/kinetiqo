@@ -1251,6 +1251,314 @@ class TestMultiProviderCoordinatorAndScheduler(unittest.TestCase):
         self.assertTrue(any("Garmin metadata: checking 1 linked activity(ies)..." in ev for ev in events))
         self.assertTrue(any("Garmin metadata [1/1] #4010 (Commute) -&gt; updated (name)" in ev for ev in events))
 
+    def test_strava_sync_links_existing_garmin_activity_without_duplicate(self):
+        from kinetiqo.sync import SyncService
+
+        t_act = datetime(2026, 12, 3, 18, 0, 0, tzinfo=timezone.utc)
+        cfg = MagicMock(
+            strava_client_id="cid",
+            strava_client_secret="csec",
+            strava_refresh_token="rtok",
+            database_type="postgresql",
+            visual_crossing_api_key="",
+        )
+        settings = default_sync_settings(strava_enabled=True)
+        settings.providers.garmin.enabled = False
+        settings.sync_order = ["garmin_to_kinetiqo", "strava_to_kinetiqo"]
+        settings.step_enabled = {"garmin_to_kinetiqo": False, "strava_to_kinetiqo": True}
+
+        garmin_row = {
+            "id": 3979,
+            "profile_id": 1,
+            "garmin_activity_id": "25282829708",
+            "strava_activity_id": None,
+            "garmin_sync_state": "synced",
+            "name": "VO2max #garmin",
+            "description": None,
+            "sport": "VirtualRide",
+            "start_date": t_act.isoformat(),
+            "distance": 32150.0,
+            "moving_time": 2631,
+            "elapsed_time": 2631,
+            "total_elevation_gain": 1.0,
+            "average_speed": 12.22,
+            "average_heartrate": 158,
+        }
+        existing_garmin_streams = [
+            {"ts": t_act.isoformat(), "lat": None, "lng": None, "altitude": 100.0,
+             "heartrate": 158, "cadence": 90, "speed": 12.2, "distance": 0.0,
+             "watts": 250.0, "temp": 21.0, "grade_smooth": 0.0, "moving": True}
+        ]
+
+        repo = MagicMock()
+        repo.get_profile.return_value = {"id": 1}
+        repo.get_sync_settings.return_value = serialize_sync_settings(settings)
+        repo.get_synced_strava_id_map.return_value = {}
+        repo.get_active_provider_account.return_value = None
+        repo.acquire_sync_lease.return_value = True
+        repo.renew_sync_lease.return_value = True
+        repo.list_activities_for_matching.return_value = [dict(garmin_row)]
+        repo.get_activity_stream_window.return_value = list(existing_garmin_streams)
+        repo.write_activity.return_value = 3979
+        repo.update_statistics.return_value = {"engine": "postgresql", "elapsed_ms": 1.0}
+
+        strava_act = {
+            "id": 21219292503,
+            "name": "MyWhoosh - Stepping up #tempo",
+            "sport_type": "Ride",
+            "start_date": "2026-12-03T18:00:00Z",
+            "distance": 32150.0,
+            "moving_time": 2631,
+            "elapsed_time": 2631,
+            "total_elevation_gain": 0.0,
+            "average_speed": 12.22,
+            "average_heartrate": 158,
+            "suffer_score": 116,
+            "athlete": {"id": 711108},
+        }
+        strava_streams = {
+            "time": {"data": [0]},
+            "watts": {"data": [248.0]},
+            "heartrate": {"data": [158]},
+        }
+
+        with (
+            patch("kinetiqo.sync.create_repository", return_value=repo),
+            patch("kinetiqo.sync.StravaClient") as mock_strava_cls,
+            patch("kinetiqo.sync.load_verified_trophies", return_value={}),
+            patch("kinetiqo.sync.save_verified_trophies"),
+        ):
+            sc = mock_strava_cls.return_value
+            sc.get_activities.return_value = iter([[strava_act]])
+            sc.get_streams.return_value = strava_streams
+            sc.get_athlete.return_value = {"id": 711108}
+            sc.get_athlete_koms.return_value = []
+
+            svc = SyncService(cfg)
+            events = list(svc.sync(full_sync=True))
+
+        # Must update existing Garmin row #3979 rather than inserting a duplicate row
+        repo.write_activity.assert_called_once()
+        written_payload = repo.write_activity.call_args[0][0]
+        self.assertEqual(written_payload["internal_id"], 3979)
+        self.assertTrue(written_payload["is_internal_id"])
+        self.assertEqual(written_payload["garmin_activity_id"], "25282829708")
+        self.assertEqual(written_payload["strava_activity_id"], 21219292503)
+        # Default strava_to_kinetiqo policy keeps Garmin's sport (VirtualRide) while taking Strava's name and suffer_score
+        self.assertEqual(written_payload["name"], "MyWhoosh - Stepping up #tempo")
+        self.assertEqual(written_payload["sport_type"], "VirtualRide")
+        self.assertEqual(written_payload["suffer_score"], 116)
+        # Default kinetiqo_to_garmin policy pushes Strava's name back to Garmin without overwriting Garmin's Indoor Cycling sport
+        k2g_patch = build_garmin_metadata_patch(
+            local_source=written_payload,
+            remote_garmin_target={
+                "name": "VO2max #garmin",
+                "description": None,
+                "sport": "VirtualRide",
+            },
+            direction_settings=settings.directions.kinetiqo_to_garmin,
+        )
+        self.assertEqual(k2g_patch, {"name": "MyWhoosh - Stepping up #tempo"})
+        # Even if Garmin target temporarily reported Ride, default k2g sport=target must not push sport back
+        k2g_patch_diff_sport = build_garmin_metadata_patch(
+            local_source={**written_payload, "sport": "Ride", "sport_type": "Ride"},
+            remote_garmin_target={
+                "name": "VO2max #garmin",
+                "description": None,
+                "sport": "VirtualRide",
+            },
+            direction_settings=settings.directions.kinetiqo_to_garmin,
+        )
+        self.assertEqual(k2g_patch_diff_sport, {"name": "MyWhoosh - Stepping up #tempo"})
+        # Existing Garmin FIT streams had all channels populated, so Strava import_if_missing does not rewrite them
+        repo.write_activity_streams.assert_not_called()
+        repo.upsert_provider_activity_association.assert_called_once_with(
+            profile_id=1,
+            provider_account_id=0,
+            provider="strava",
+            external_activity_id="21219292503",
+            activity_id=3979,
+            sync_status="synced",
+        )
+        self.assertTrue(any("[linked to #3979]" in ev for ev in events))
+
+
+class TestGarminSufferScoreCalculation(unittest.TestCase):
+    def test_compute_garmin_suffer_score_banister_trimp_and_fallback(self):
+        from kinetiqo.analytics.suffer_score import (
+            compute_garmin_suffer_score,
+            resolve_athlete_max_hr,
+        )
+
+        # ~44 min at ~158 bpm with HRmax 186 / HRrest 50 gives Banister TRIMP around ~102
+        streams = [
+            {"ts": datetime(2026, 12, 3, 18, 0, 0, tzinfo=timezone.utc) + timedelta(seconds=i), "heartrate": 158}
+            for i in range(2631)
+        ]
+        max_hr = resolve_athlete_max_hr([{"max_heartrate": 186}], activity_max_hr=175)
+        self.assertEqual(max_hr, 186.0)
+
+        stream_score = compute_garmin_suffer_score(streams=streams, max_heartrate=max_hr)
+        self.assertIsNotNone(stream_score)
+        self.assertGreaterEqual(stream_score, 95)
+        self.assertLessEqual(stream_score, 115)
+
+        # Summary fallback matches when HR stream is unavailable
+        summary_score = compute_garmin_suffer_score(
+            streams=[],
+            average_heartrate=158,
+            moving_time=2631,
+            max_heartrate=max_hr,
+        )
+        self.assertEqual(summary_score, stream_score)
+
+        # Without valid HR data, returns None
+        self.assertIsNone(compute_garmin_suffer_score(streams=[{"watts": 250}], moving_time=1800))
+
+    def test_easy_ride_does_not_overstate_max_hr_without_reliable_history(self):
+        from kinetiqo.analytics.suffer_score import resolve_athlete_max_hr
+
+        self.assertEqual(resolve_athlete_max_hr([{"max_heartrate": 142}], activity_max_hr=138), 190.0)
+        self.assertEqual(resolve_athlete_max_hr([], activity_max_hr=196), 196.0)
+
+    def test_garmin_computes_suffer_score_once_on_first_sync_and_strava_overrides(self):
+        start = datetime(2026, 12, 3, 18, 0, 0, tzinfo=timezone.utc)
+        garmin_pa = ProviderActivity(
+            provider="garmin",
+            external_id="25282829708",
+            start_date=start,
+            sport="VirtualRide",
+            name="VO2max #garmin",
+            distance=32150.0,
+            moving_time=2631,
+            elapsed_time=2631,
+            average_heartrate=158.0,
+            max_heartrate=175.0,
+            has_heartrate=True,
+        )
+        garmin_streams = [
+            {"ts": start + timedelta(seconds=i), "heartrate": 158, "watts": 250.0}
+            for i in range(2631)
+        ]
+
+        stored_rows: list[dict] = []
+
+        repo = MagicMock()
+        repo.get_profile.return_value = {"id": 1}
+        repo.list_activities_for_matching.side_effect = lambda pid, **kw: [dict(r) for r in stored_rows]
+
+        def _write_act(payload: dict) -> int:
+            if not stored_rows:
+                saved = dict(payload)
+                saved["id"] = 3979
+                stored_rows.append(saved)
+                return 3979
+            for key, val in payload.items():
+                if key == "suffer_score" and val is None:
+                    continue
+                stored_rows[0][key] = val
+            return 3979
+
+        repo.write_activity.side_effect = _write_act
+        repo.get_activity_stream_window.return_value = []
+
+        garmin_adapter = MagicMock()
+        garmin_adapter.list_activities.return_value = [garmin_pa]
+        garmin_adapter.fetch_activity.return_value = NormalizedActivity(
+            summary=garmin_pa,
+            streams=garmin_streams,
+        )
+
+        settings = default_sync_settings()
+        settings.providers.garmin.enabled = True
+        coord = MultiProviderSyncCoordinator(config=MagicMock(), repo=repo, garmin_adapter=garmin_adapter)
+
+        # 1st Garmin sync: activity is new -> computes Garmin suffer_score once
+        list(
+            coord._ingest_provider(
+                adapter=garmin_adapter,
+                provider="garmin",
+                direction_settings=settings.directions.garmin_to_kinetiqo,
+                settings=settings,
+                profile_id=1,
+                after_epoch=None,
+                before_epoch=None,
+                dry_run=False,
+                pace_seconds=0.0,
+            )
+        )
+        first_computed = stored_rows[0].get("suffer_score")
+        self.assertIsInstance(first_computed, int)
+        self.assertGreater(first_computed, 0)
+
+        # Simulate custom stored value to verify 2nd Garmin sync does NOT recompute it
+        stored_rows[0]["suffer_score"] = first_computed + 5
+        with patch("kinetiqo.multi_sync.compute_garmin_suffer_score") as mock_calc:
+            list(
+                coord._ingest_provider(
+                    adapter=garmin_adapter,
+                    provider="garmin",
+                    direction_settings=settings.directions.garmin_to_kinetiqo,
+                    settings=settings,
+                    profile_id=1,
+                    after_epoch=None,
+                    before_epoch=None,
+                    dry_run=False,
+                    pace_seconds=0.0,
+                )
+            )
+        mock_calc.assert_not_called()
+        self.assertEqual(stored_rows[0]["suffer_score"], first_computed + 5)
+
+        # 3rd step: Strava syncs the same activity with official Strava suffer_score=116 -> overrides Garmin value
+        strava_pa = ProviderActivity(
+            provider="strava",
+            external_id="21219292503",
+            start_date=start,
+            sport="Ride",
+            name="MyWhoosh - Stepping up #tempo",
+            distance=32150.0,
+            moving_time=2631,
+            elapsed_time=2631,
+            average_heartrate=158.0,
+            suffer_score=116,
+            has_heartrate=True,
+        )
+        strava_adapter = MagicMock()
+        strava_adapter.list_activities.return_value = [strava_pa]
+        strava_adapter.fetch_activity.return_value = NormalizedActivity(summary=strava_pa, streams=[])
+
+        list(
+            coord._ingest_provider(
+                adapter=strava_adapter,
+                provider="strava",
+                direction_settings=settings.directions.strava_to_kinetiqo,
+                settings=settings,
+                profile_id=1,
+                after_epoch=None,
+                before_epoch=None,
+                dry_run=False,
+                pace_seconds=0.0,
+            )
+        )
+        self.assertEqual(stored_rows[0]["suffer_score"], 116)
+
+        # 4th step: subsequent Garmin sync preserves Strava's 116
+        list(
+            coord._ingest_provider(
+                adapter=garmin_adapter,
+                provider="garmin",
+                direction_settings=settings.directions.garmin_to_kinetiqo,
+                settings=settings,
+                profile_id=1,
+                after_epoch=None,
+                before_epoch=None,
+                dry_run=False,
+                pace_seconds=0.0,
+            )
+        )
+        self.assertEqual(stored_rows[0]["suffer_score"], 116)
+
 
 if __name__ == "__main__":
     unittest.main()

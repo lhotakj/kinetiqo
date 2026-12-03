@@ -1800,6 +1800,7 @@ class DatabaseRepository(ABC):
             "average_heartrate", "max_heartrate", "average_cadence",
             "average_watts", "max_watts", "weighted_average_watts",
             "calories", "kilojoules", "average_temp", "gear_id", "workout_type",
+            "achievement_count", "pr_count", "suffer_score", "has_heartrate", "device_watts",
             "weather_temp_min", "weather_temp_max", "weather_temp_avg",
             "weather_condition", "weather_condition_icon",
             "weather_wind_deg", "weather_wind_speed", "weather_wind_gust_max",

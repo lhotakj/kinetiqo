@@ -688,7 +688,7 @@ class PostgresqlRepository(DatabaseRepository):
                         has_heartrate = %s,
                         kilojoules = %s,
                         pr_count = %s,
-                        suffer_score = %s,
+                        suffer_score = COALESCE(%s, suffer_score),
                         weighted_average_watts = %s,
                         workout_type = %s,
                         trophies = COALESCE(%s, trophies),

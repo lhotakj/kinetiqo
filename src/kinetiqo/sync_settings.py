@@ -258,9 +258,17 @@ class KinetiqoToGarminDirectionSettings(BaseModel):
         return self
 
 
+def _default_garmin_to_kinetiqo() -> IngestionDirectionSettings:
+    meta = _default_metadata_rules("source")
+    meta["name"] = "target"
+    return IngestionDirectionSettings(metadata=meta)
+
+
 def _default_strava_to_kinetiqo() -> IngestionDirectionSettings:
+    meta = _default_metadata_rules("target")
+    meta["name"] = "source"
     return IngestionDirectionSettings(
-        metadata=_default_metadata_rules("target"),
+        metadata=meta,
         metrics=_default_metric_rules("target"),
         streams=_default_stream_rules("import_if_missing"),
         deletion="keep",
@@ -269,14 +277,20 @@ def _default_strava_to_kinetiqo() -> IngestionDirectionSettings:
     )
 
 
+def _default_kinetiqo_to_garmin() -> KinetiqoToGarminDirectionSettings:
+    meta = _default_garmin_write_metadata_rules("source")
+    meta["sport"] = "target"
+    return KinetiqoToGarminDirectionSettings(metadata=meta)
+
+
 class DirectionsSettings(BaseModel):
     """Per-direction conflict resolution and deletion policies."""
 
     model_config = ConfigDict(extra="forbid")
 
-    garmin_to_kinetiqo: IngestionDirectionSettings = Field(default_factory=IngestionDirectionSettings)
+    garmin_to_kinetiqo: IngestionDirectionSettings = Field(default_factory=_default_garmin_to_kinetiqo)
     strava_to_kinetiqo: IngestionDirectionSettings = Field(default_factory=_default_strava_to_kinetiqo)
-    kinetiqo_to_garmin: KinetiqoToGarminDirectionSettings = Field(default_factory=KinetiqoToGarminDirectionSettings)
+    kinetiqo_to_garmin: KinetiqoToGarminDirectionSettings = Field(default_factory=_default_kinetiqo_to_garmin)
 
 
 class WeatherStepOptions(BaseModel):

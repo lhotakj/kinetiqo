@@ -1229,6 +1229,22 @@ html.dark .sync-order-flow-list {
     z-index: 1;
 }
 
+#sync-flow-active-list .sync-order-item:not(:has(.sync-step-options)) {
+    padding-bottom: 1.5rem;
+}
+
+#sync-flow-active-list .sync-step-options {
+    padding-right: 4.5rem;
+}
+
+#sync-flow-active-list .sync-step-duration {
+    position: absolute;
+    right: 0.75rem;
+    bottom: 0.45rem;
+    line-height: 1.2;
+    pointer-events: none;
+}
+
 .sync-order-flow-list .sync-order-connector {
     position: absolute;
     left: 50%;

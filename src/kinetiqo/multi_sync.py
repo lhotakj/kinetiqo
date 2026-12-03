@@ -9,6 +9,10 @@ import time
 from datetime import datetime, timedelta, timezone
 from typing import Any, Callable, Generator
 
+from kinetiqo.analytics.suffer_score import (
+    compute_garmin_suffer_score,
+    resolve_athlete_max_hr,
+)
 from kinetiqo.conflict import (
     build_garmin_metadata_patch,
     merge_activity_metadata_and_metrics,
@@ -447,6 +451,19 @@ class MultiProviderSyncCoordinator:
             if provider == "garmin":
                 merged_repo["garmin_sync_state"] = "synced"
                 merged_repo["garmin_activity_id"] = item.external_id
+                if is_new and merged_repo.get("suffer_score") is None:
+                    athlete_max_hr = resolve_athlete_max_hr(
+                        local_candidates,
+                        activity_max_hr=merged_repo.get("max_heartrate"),
+                    )
+                    computed_score = compute_garmin_suffer_score(
+                        streams=normalized.streams,
+                        average_heartrate=merged_repo.get("average_heartrate"),
+                        moving_time=merged_repo.get("moving_time"),
+                        max_heartrate=athlete_max_hr,
+                    )
+                    if computed_score is not None:
+                        merged_repo["suffer_score"] = computed_score
             elif provider == "strava":
                 merged_repo["strava_activity_id"] = int(item.external_id)
 
