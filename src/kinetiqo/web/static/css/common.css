@@ -1055,4 +1055,358 @@ body.dark #syncLimit {
     height: 85% !important;
 }
 
+/* ---------------------------------------------------------------
+   20. AI Provider Logos — Skin-adaptive monochrome theming
+   --------------------------------------------------------------- */
+.ai-provider-icon,
+.chat-model-group-icon,
+#chat-model-trigger-icon,
+img[src*="icons/ai_"] {
+    filter: brightness(0) invert(28%);
+    transition: filter 0.15s ease-in-out;
+}
+
+body.dark .ai-provider-icon,
+body.dark .chat-model-group-icon,
+body.dark #chat-model-trigger-icon,
+body.dark img[src*="icons/ai_"],
+html.dark .ai-provider-icon,
+html.dark .chat-model-group-icon,
+html.dark #chat-model-trigger-icon,
+html.dark img[src*="icons/ai_"] {
+    filter: brightness(0) invert(85%);
+}
+
+/* ---------------------------------------------------------------
+   21. Sync Order Workflow Cards & Dropzones (Sync Options + Sync)
+   --------------------------------------------------------------- */
+.sync-order-panel {
+    background-color: #ffffff;
+    border-color: #e5e7eb;
+}
+
+body.dark .sync-order-panel,
+html.dark .sync-order-panel {
+    background-color: #1a1a1a;
+    border-color: #404040;
+}
+
+.sync-order-dropzone {
+    background-color: #f9fafb;
+    border-color: #d1d5db;
+}
+
+body.dark .sync-order-dropzone,
+html.dark .sync-order-dropzone {
+    background-color: #242426;
+    border-color: #3f3f46;
+}
+
+.sync-order-item {
+    background-color: #f3f4f6;
+    border-color: #9ca3af;
+    color: #111827;
+}
+
+.sync-order-item:hover {
+    border-color: #6b7280;
+}
+
+#sync-order-card .sync-order-item:not(.sync-order-locked),
+#sync-order-card .sync-order-item:not(.sync-order-locked):hover {
+    cursor: move;
+}
+
+body.dark .sync-order-item,
+html.dark .sync-order-item {
+    background-color: #1A1A1A;
+    border-color: #52525b;
+    color: #f4f4f5;
+}
+
+body.dark .sync-order-item:hover,
+html.dark .sync-order-item:hover {
+    border-color: #71717a;
+}
+
+.sync-order-item.sync-order-locked {
+    background-color: #f3f4f6;
+    border-color: #9ca3af;
+    border-style: dashed;
+    opacity: 0.65;
+    cursor: not-allowed;
+}
+
+body.dark .sync-order-item.sync-order-locked,
+html.dark .sync-order-item.sync-order-locked {
+    background-color: #1A1A1A;
+    border-color: #3f3f46;
+    opacity: 0.65;
+}
+
+.sync-order-action-btn {
+    background-color: #ffffff;
+    border-color: #d1d5db;
+    color: #4b5563;
+}
+
+.sync-order-action-btn:hover:not(:disabled) {
+    background-color: #e5e7eb;
+    color: #111827;
+}
+
+body.dark .sync-order-action-btn,
+html.dark .sync-order-action-btn {
+    background-color: #27272a;
+    border-color: #52525b;
+    color: #e4e4e7;
+}
+
+body.dark .sync-order-action-btn:hover:not(:disabled),
+html.dark .sync-order-action-btn:hover:not(:disabled) {
+    background-color: #52525b;
+    color: #ffffff;
+}
+
+/* Serial workflow diagram (START -> Steps -> END) shared across Sync Options + Sync */
+.sync-order-flow-list {
+    --workflow-line: #94a3b8;
+    --workflow-node-bg: #f8fafc;
+    --workflow-node-border: #94a3b8;
+    position: relative;
+    overflow: visible;
+    gap: 1.5rem;
+    padding: 1rem;
+}
+
+body.dark .sync-order-flow-list,
+html.dark .sync-order-flow-list {
+    --workflow-line: #64748b;
+    --workflow-node-bg: #1f2937;
+    --workflow-node-border: #64748b;
+}
+
+.sync-order-flow-list::before,
+.sync-order-flow-list::after {
+    align-self: center;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    min-width: 76px;
+    min-height: 25px;
+    padding: 3px 12px;
+    border: 1px solid var(--workflow-node-border);
+    border-radius: 9999px;
+    background: var(--workflow-node-bg);
+    color: #64748b;
+    font-size: 10px;
+    font-weight: 700;
+    letter-spacing: 0.08em;
+    line-height: 1;
+    z-index: 1;
+}
+
+.sync-order-flow-list::before {
+    content: "START";
+    margin-bottom: 0;
+}
+
+.sync-order-flow-list::after {
+    content: "END";
+    margin-top: 0;
+}
+
+.sync-order-flow-list.is-empty::after {
+    display: none;
+}
+
+.sync-order-flow-list.is-empty::before {
+    margin-bottom: 0;
+}
+
+.sync-order-flow-list .sync-order-item {
+    position: relative;
+    z-index: 1;
+}
+
+#sync-flow-active-list .sync-order-item:not(:has(.sync-step-options)) {
+    padding-bottom: 1.5rem;
+}
+
+#sync-flow-active-list .sync-step-options {
+    padding-right: 4.5rem;
+}
+
+#sync-flow-active-list .sync-step-duration {
+    position: absolute;
+    right: 0.75rem;
+    bottom: 0.45rem;
+    line-height: 1.2;
+    pointer-events: none;
+}
+
+.sync-order-flow-list .sync-order-connector {
+    position: absolute;
+    left: 50%;
+    width: 0;
+    height: 24px;
+    border-left: 2px solid var(--workflow-line);
+    transform: translateX(-50%);
+    pointer-events: none;
+    z-index: 3;
+}
+
+.sync-order-flow-list .sync-order-connector-in {
+    top: -25px;
+}
+
+.sync-order-flow-list .sync-order-connector-out {
+    bottom: -25px;
+}
+
+.sync-order-flow-list .sync-order-connector::after {
+    content: "";
+    position: absolute;
+    left: -4px;
+    bottom: 0;
+    width: 6px;
+    height: 6px;
+    border-right: 2px solid var(--workflow-line);
+    border-bottom: 2px solid var(--workflow-line);
+    transform: rotate(45deg);
+}
+
+/* Sync Page 1/3 (Controls + Workflow) + 2/3 (Log Progress) Layout */
+.sync-page-grid {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr);
+    gap: 1.5rem;
+    align-items: start;
+}
+
+@media (min-width: 1024px) {
+    .sync-page-grid {
+        grid-template-columns: minmax(0, 1fr) minmax(0, 2fr);
+    }
+}
+
+.sync-log-scroll {
+    height: 500px;
+    overflow-y: auto;
+    overflow-x: hidden;
+    min-width: 0;
+    width: 100%;
+}
+
+/* Custom Lever Toggle Switch (Sync screen only) */
+.sync-lever {
+    position: relative;
+    display: inline-flex;
+    align-items: center;
+    cursor: pointer;
+    flex-shrink: 0;
+    user-select: none;
+}
+
+.sync-lever-track {
+    position: relative;
+    width: 40px;
+    height: 18px;
+    border-radius: 9999px;
+    background-color: #ef6c40;
+    transition: background-color 0.2s ease;
+    display: inline-flex;
+    align-items: center;
+}
+
+.sync-lever-thumb {
+    position: absolute;
+    left: -2px;
+    top: 50%;
+    width: 24px;
+    height: 24px;
+    border-radius: 9999px;
+    background-color: #ffffff;
+    border: 1px solid #d1d5db;
+    box-shadow: 0 1px 3px rgba(0, 0, 0, 0.22);
+    transform: translate(0, -50%);
+    transition: transform 0.2s ease;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+}
+
+.sync-lever-icon-on {
+    display: none;
+    color: #65b87b;
+}
+
+.sync-lever-icon-off {
+    display: inline-flex;
+    color: #ef6c40;
+}
+
+.sync-lever-input:checked + .sync-lever-track {
+    background-color: #65b87b;
+}
+
+.sync-lever-input:checked + .sync-lever-track .sync-lever-thumb {
+    transform: translate(20px, -50%);
+}
+
+.sync-lever-input:checked + .sync-lever-track .sync-lever-icon-on {
+    display: inline-flex;
+}
+
+.sync-lever-input:checked + .sync-lever-track .sync-lever-icon-off {
+    display: none;
+}
+
+.sync-lever-input:focus-visible + .sync-lever-track {
+    outline: 2px solid #ea580c;
+    outline-offset: 3px;
+}
+
+.sync-lever-input:disabled + .sync-lever-track {
+    opacity: 0.55;
+    cursor: not-allowed;
+}
+
+.sync-lever:has(.sync-lever-input:disabled) {
+    cursor: not-allowed;
+}
+
+.sync-order-item.sync-step-disabled {
+    opacity: 0.65;
+}
+
+/* Active running step glow animation on Sync screen */
+@keyframes syncStepGlow {
+    0%, 100% {
+        box-shadow: 0 0 0 2px rgba(249, 115, 22, 0.45), 0 0 14px rgba(249, 115, 22, 0.28);
+        border-color: #f97316;
+    }
+    50% {
+        box-shadow: 0 0 0 3px rgba(249, 115, 22, 0.75), 0 0 24px rgba(249, 115, 22, 0.5);
+        border-color: #ea580c;
+    }
+}
+
+.sync-order-item.sync-step-running {
+    animation: syncStepGlow 1.5s ease-in-out infinite;
+    opacity: 1;
+}
+
+.sync-order-item.sync-step-done {
+    border-color: #65b87b;
+}
+
+body.dark .sync-order-item.sync-step-done,
+html.dark .sync-order-item.sync-step-done {
+    border-color: rgba(101, 184, 123, 0.6);
+}
+
+
+
+
 

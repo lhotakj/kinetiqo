@@ -6,6 +6,10 @@ from datetime import datetime, timezone, timedelta
 from typing import Optional, Set, List, Dict, Any, Tuple
 
 from kinetiqo.config import Config
+from kinetiqo.db.activity_row import prepare_activity_fields, prepare_stream_rows
+from kinetiqo.db.migrations import run_startup_migrations
+from kinetiqo.db.pagination import encode_cursor, decode_cursor
+from kinetiqo.db.search_builder import build_search_activities_query, process_search_rows
 from kinetiqo.db.repository import DatabaseRepository
 from kinetiqo.db.schema import SchemaManager
 
@@ -28,6 +32,8 @@ class FirebirdRepository(DatabaseRepository):
     and includes connection verification, schema initialization and data
     access methods optimized for the Firebird engine.
     """
+
+    db_type = "firebird"
 
     # Minimum seconds between active connection probes.  Within this window
     # only a cheap ``is_closed()`` check is performed.  The web layer creates
@@ -283,61 +289,10 @@ class FirebirdRepository(DatabaseRepository):
                 )
 
     def initialize_schema(self):
-        """Create or update the database schema."""
+        """Create or update the database schema using versioned startup migrations."""
         self._ensure_connected()
-        schema_manager = SchemaManager(self.conn, 'firebird')
-
-        with self.conn.cursor() as cur:
-            try:
-                cur.execute("CREATE SEQUENCE logs_id_seq")
-                self.conn.commit()
-            except Exception:
-                try:
-                    self.conn.rollback()
-                except Exception:
-                    pass
-
-            try:
-                cur.execute("""
-                    CREATE GLOBAL TEMPORARY TABLE "gtt_activity_ids" (
-                        "activity_id" BIGINT NOT NULL PRIMARY KEY
-                    ) ON COMMIT DELETE ROWS
-                """)
-                self.conn.commit()
-            except Exception:
-                try:
-                    self.conn.rollback()
-                except Exception:
-                    pass
-
-        schema_manager.ensure_schema()
-
-        # --- Migration: BLOB → VARCHAR for the name column ----------------
-        # Firebird stores BLOBs out-of-line.  The pure-Python firebird-driver
-        # must open / read-segments / close each BLOB value individually,
-        # adding ~3 network round-trips per row.  With 2 000 activities this
-        # means ~6 000 extra round-trips just for the name field.
-        # Converting to VARCHAR(500) stores the value inline on the data
-        # page so it arrives with the row fetch buffer — zero extra trips.
+        run_startup_migrations(self.conn, 'firebird', self.config)
         self._migrate_blob_columns()
-
-        with self.conn.cursor() as cur:
-            try:
-                cur.execute("""
-                    CREATE TRIGGER logs_bi FOR "logs"
-                    ACTIVE BEFORE INSERT POSITION 0
-                    AS
-                    BEGIN
-                        IF (NEW."id" IS NULL) THEN
-                            NEW."id" = NEXT VALUE FOR logs_id_seq;
-                    END
-                """)
-                self.conn.commit()
-            except Exception:
-                try:
-                    self.conn.rollback()
-                except Exception:
-                    pass
 
     def flightcheck(self) -> bool:
         """Perform a health check on the database."""
@@ -368,18 +323,18 @@ class FirebirdRepository(DatabaseRepository):
             return None
 
     def get_synced_activity_ids(self) -> Set[str]:
-        """Get all activity IDs already in the database."""
+        """Get all internal activity IDs already in the database."""
         self._ensure_connected()
         with self.conn.cursor() as cur:
-            cur.execute('SELECT "activity_id" FROM "activities"')
+            cur.execute('SELECT "id" FROM "activities"')
             return {str(row[0]) for row in cur.fetchall()}
 
     def get_synced_activity_ids_since(self, after_epoch: int) -> Set[str]:
-        """Get activity IDs whose start_date is at or after *after_epoch*."""
+        """Get internal activity IDs whose start_date is at or after *after_epoch*."""
         self._ensure_connected()
         dt = datetime.fromtimestamp(after_epoch, tz=timezone.utc)
         with self.conn.cursor() as cur:
-            cur.execute('SELECT "activity_id" FROM "activities" WHERE "start_date" >= ?', (dt,))
+            cur.execute('SELECT "id" FROM "activities" WHERE "start_date" >= ?', (dt,))
             return {str(row[0]) for row in cur.fetchall()}
 
     def get_activities(self, limit: int = 50) -> List[Dict[str, Any]]:
@@ -388,9 +343,16 @@ class FirebirdRepository(DatabaseRepository):
         with self.conn.cursor() as cur:
             cur.execute(f"""
                 SELECT FIRST {limit}
-                    "activity_id" as id,
+                    "id",
+                    "profile_id",
+                    "garmin_activity_id",
+                    "strava_activity_id",
+                    "garmin_sync_state",
                     CAST("name" AS VARCHAR(500)) as "name",
+                    "description",
                     "sport" as type,
+                    "commute",
+                    "visibility",
                     "distance",
                     "moving_time",
                     "total_elevation_gain",
@@ -420,38 +382,46 @@ class FirebirdRepository(DatabaseRepository):
 
             activities = []
             for row in cur.fetchall():
+                desc_val = row[6].read() if hasattr(row[6], "read") else row[6]
                 trophies_parsed = None
-                if len(row) > 25 and row[25]:
+                if len(row) > 32 and row[32]:
                     try:
-                        trophies_parsed = json.loads(row[25]) if isinstance(row[25], str) else row[25]
+                        trophies_parsed = json.loads(row[32]) if isinstance(row[32], str) else row[32]
                     except Exception:
                         trophies_parsed = None
                 activity = {
                     'id': row[0],
-                    'name': row[1],
-                    'type': row[2],
-                    'distance': row[3],
-                    'moving_time': row[4],
-                    'total_elevation_gain': row[5],
-                    'start_date': row[6].isoformat() if isinstance(row[6], datetime) else row[6],
-                    'average_speed': row[7],
-                    'average_heartrate': row[8],
-                    'average_cadence': row[9],
-                    'average_watts': row[10],
-                    'max_watts': row[11],
-                    'weighted_average_watts': row[12],
-                    'device_watts': row[13],
-                    'calories': row[14],
-                    'kilojoules': row[15],
-                    'achievement_count': row[16],
-                    'pr_count': row[17],
-                    'suffer_score': row[18],
-                    'average_temp': row[19],
-                    'elev_high': row[20],
-                    'elev_low': row[21],
-                    'gear_id': row[22],
-                    'has_heartrate': row[23],
-                    'workout_type': row[24],
+                    'profile_id': row[1],
+                    'garmin_activity_id': row[2],
+                    'strava_activity_id': row[3],
+                    'garmin_sync_state': row[4],
+                    'name': row[5],
+                    'description': desc_val,
+                    'type': row[7],
+                    'commute': bool(row[8]) if row[8] is not None else False,
+                    'visibility': row[9],
+                    'distance': row[10],
+                    'moving_time': row[11],
+                    'total_elevation_gain': row[12],
+                    'start_date': row[13].isoformat() if isinstance(row[13], datetime) else row[13],
+                    'average_speed': row[14],
+                    'average_heartrate': row[15],
+                    'average_cadence': row[16],
+                    'average_watts': row[17],
+                    'max_watts': row[18],
+                    'weighted_average_watts': row[19],
+                    'device_watts': row[20],
+                    'calories': row[21],
+                    'kilojoules': row[22],
+                    'achievement_count': row[23],
+                    'pr_count': row[24],
+                    'suffer_score': row[25],
+                    'average_temp': row[26],
+                    'elev_high': row[27],
+                    'elev_low': row[28],
+                    'gear_id': row[29],
+                    'has_heartrate': row[30],
+                    'workout_type': row[31],
                     'trophies': trophies_parsed
                 }
                 activities.append(activity)
@@ -461,8 +431,11 @@ class FirebirdRepository(DatabaseRepository):
                            start_date=None, end_date=None):
         """Fetch activities with pagination and sorting from Firebird"""
         self._ensure_connected()
-        allowed_columns = ['start_date', 'activity_id', 'name', 'sport', 'distance', 'moving_time',
-                           'total_elevation_gain', 'average_speed', 'average_heartrate', 'average_cadence', 'average_watts', 'max_watts']
+        allowed_columns = ['start_date', 'id', 'name', 'sport', 'distance', 'moving_time',
+                           'total_elevation_gain', 'average_speed', 'average_heartrate', 'average_cadence', 'average_watts', 'max_watts',
+                           'weather_temp_avg', 'weather_wind_speed']
+        if sort_by == 'activity_id':
+            sort_by = 'id'
         if sort_by not in allowed_columns:
             sort_by = 'start_date'
 
@@ -499,9 +472,16 @@ class FirebirdRepository(DatabaseRepository):
         first_skip = f"FIRST {limit} SKIP {offset}" if limit is not None else ""
         query = f"""
             SELECT {first_skip}
-                "activity_id" as id,
+                "id",
+                "profile_id",
+                "garmin_activity_id",
+                "strava_activity_id",
+                "garmin_sync_state",
                 CAST("name" AS VARCHAR(500)) as "name",
+                "description",
                 "sport" as type,
+                "commute",
+                "visibility",
                 "distance",
                 "moving_time",
                 "total_elevation_gain",
@@ -525,7 +505,17 @@ class FirebirdRepository(DatabaseRepository):
                 "has_heartrate",
                 "workout_type",
                 "max_speed",
-                "trophies"
+                "trophies",
+                "ai_responses",
+                "weather_temp_min",
+                "weather_temp_max",
+                "weather_temp_avg",
+                "weather_condition",
+                "weather_condition_icon",
+                "weather_wind_deg",
+                "weather_wind_speed",
+                "weather_precipitation",
+                "weather_wind_gust_max"
             FROM "activities"
             {where_clause}
             ORDER BY {sort_by} {sort_order}
@@ -536,46 +526,71 @@ class FirebirdRepository(DatabaseRepository):
 
             activities = []
             for row in cur.fetchall():
+                desc_val = row[6].read() if hasattr(row[6], "read") else row[6]
                 trophies_parsed = None
-                if len(row) > 26 and row[26]:
+                if len(row) > 33 and row[33]:
                     try:
-                        trophies_parsed = json.loads(row[26]) if isinstance(row[26], str) else row[26]
+                        trophies_parsed = json.loads(row[33]) if isinstance(row[33], str) else row[33]
                     except Exception:
                         trophies_parsed = None
+                ai_parsed = None
+                if len(row) > 34 and row[34]:
+                    val = row[34].read() if hasattr(row[34], 'read') else row[34]
+                    try:
+                        ai_parsed = json.loads(val) if isinstance(val, str) else val
+                    except Exception:
+                        ai_parsed = val
                 activity = {
                     'id': row[0],
-                    'name': row[1],
-                    'type': row[2],
-                    'distance': row[3],
-                    'moving_time': row[4],
-                    'total_elevation_gain': row[5],
-                    'start_date': row[6].isoformat() if isinstance(row[6], datetime) else row[6],
-                    'average_speed': row[7],
-                    'average_heartrate': row[8],
-                    'average_cadence': row[9],
-                    'average_watts': row[10],
-                    'max_watts': row[11],
-                    'weighted_average_watts': row[12],
-                    'device_watts': row[13],
-                    'calories': row[14],
-                    'kilojoules': row[15],
-                    'achievement_count': row[16],
-                    'pr_count': row[17],
-                    'suffer_score': row[18],
-                    'average_temp': row[19],
-                    'elev_high': row[20],
-                    'elev_low': row[21],
-                    'gear_id': row[22],
-                    'has_heartrate': row[23],
-                    'workout_type': row[24],
-                    'max_speed': row[25],
-                    'trophies': trophies_parsed
+                    'profile_id': row[1],
+                    'garmin_activity_id': row[2],
+                    'strava_activity_id': row[3],
+                    'garmin_sync_state': row[4],
+                    'name': row[5],
+                    'description': desc_val,
+                    'type': row[7],
+                    'commute': bool(row[8]) if row[8] is not None else False,
+                    'visibility': row[9],
+                    'distance': row[10],
+                    'moving_time': row[11],
+                    'total_elevation_gain': row[12],
+                    'start_date': row[13].isoformat() if isinstance(row[13], datetime) else row[13],
+                    'average_speed': row[14],
+                    'average_heartrate': row[15],
+                    'average_cadence': row[16],
+                    'average_watts': row[17],
+                    'max_watts': row[18],
+                    'weighted_average_watts': row[19],
+                    'device_watts': row[20],
+                    'calories': row[21],
+                    'kilojoules': row[22],
+                    'achievement_count': row[23],
+                    'pr_count': row[24],
+                    'suffer_score': row[25],
+                    'average_temp': row[26],
+                    'elev_high': row[27],
+                    'elev_low': row[28],
+                    'gear_id': row[29],
+                    'has_heartrate': row[30],
+                    'workout_type': row[31],
+                    'max_speed': row[32],
+                    'trophies': trophies_parsed,
+                    'ai_responses': ai_parsed,
+                    'weather_temp_min': row[35] if len(row) > 35 else None,
+                    'weather_temp_max': row[36] if len(row) > 36 else None,
+                    'weather_temp_avg': row[37] if len(row) > 37 else None,
+                    'weather_condition': row[38] if len(row) > 38 else None,
+                    'weather_condition_icon': row[39] if len(row) > 39 else None,
+                    'weather_wind_deg': row[40] if len(row) > 40 else None,
+                    'weather_wind_speed': row[41] if len(row) > 41 else None,
+                    'weather_precipitation': row[42] if len(row) > 42 else None,
+                    'weather_wind_gust_max': row[43] if len(row) > 43 else None
                 }
                 activities.append(activity)
             return activities
 
     def get_activities_by_ids(self, activity_ids: List[str]) -> List[Dict[str, Any]]:
-        """Get a list of activities by their IDs."""
+        """Get a list of activities by their internal IDs."""
         if not activity_ids:
             return []
 
@@ -586,9 +601,16 @@ class FirebirdRepository(DatabaseRepository):
         with self.conn.cursor() as cur:
             cur.execute(f"""
                 SELECT 
-                    "activity_id" as id,
+                    "id",
+                    "profile_id",
+                    "garmin_activity_id",
+                    "strava_activity_id",
+                    "garmin_sync_state",
                     CAST("name" AS VARCHAR(500)) as "name",
+                    "description",
                     "sport" as type,
+                    "commute",
+                    "visibility",
                     "distance",
                     "moving_time",
                     "total_elevation_gain",
@@ -613,48 +635,185 @@ class FirebirdRepository(DatabaseRepository):
                     "workout_type",
                     "trophies"
                 FROM "activities" 
-                WHERE "activity_id" IN ({placeholders})
+                WHERE "id" IN ({placeholders})
                 ORDER BY "start_date" DESC
             """, int_ids)
 
             activities = []
             for row in cur.fetchall():
+                desc_val = row[6].read() if hasattr(row[6], "read") else row[6]
                 trophies_parsed = None
-                if len(row) > 25 and row[25]:
+                if len(row) > 32 and row[32]:
                     try:
-                        trophies_parsed = json.loads(row[25]) if isinstance(row[25], str) else row[25]
+                        trophies_parsed = json.loads(row[32]) if isinstance(row[32], str) else row[32]
                     except Exception:
                         trophies_parsed = None
                 activity = {
                     'id': row[0],
-                    'name': row[1],
-                    'type': row[2],
-                    'distance': row[3],
-                    'moving_time': row[4],
-                    'total_elevation_gain': row[5],
-                    'start_date': row[6].isoformat() if isinstance(row[6], datetime) else row[6],
-                    'average_speed': row[7],
-                    'average_heartrate': row[8],
-                    'average_cadence': row[9],
-                    'average_watts': row[10],
-                    'max_watts': row[11],
-                    'weighted_average_watts': row[12],
-                    'device_watts': row[13],
-                    'calories': row[14],
-                    'kilojoules': row[15],
-                    'achievement_count': row[16],
-                    'pr_count': row[17],
-                    'suffer_score': row[18],
-                    'average_temp': row[19],
-                    'elev_high': row[20],
-                    'elev_low': row[21],
-                    'gear_id': row[22],
-                    'has_heartrate': row[23],
-                    'workout_type': row[24],
+                    'profile_id': row[1],
+                    'garmin_activity_id': row[2],
+                    'strava_activity_id': row[3],
+                    'garmin_sync_state': row[4],
+                    'name': row[5],
+                    'description': desc_val,
+                    'type': row[7],
+                    'commute': bool(row[8]) if row[8] is not None else False,
+                    'visibility': row[9],
+                    'distance': row[10],
+                    'moving_time': row[11],
+                    'total_elevation_gain': row[12],
+                    'start_date': row[13].isoformat() if isinstance(row[13], datetime) else row[13],
+                    'average_speed': row[14],
+                    'average_heartrate': row[15],
+                    'average_cadence': row[16],
+                    'average_watts': row[17],
+                    'max_watts': row[18],
+                    'weighted_average_watts': row[19],
+                    'device_watts': row[20],
+                    'calories': row[21],
+                    'kilojoules': row[22],
+                    'achievement_count': row[23],
+                    'pr_count': row[24],
+                    'suffer_score': row[25],
+                    'average_temp': row[26],
+                    'elev_high': row[27],
+                    'elev_low': row[28],
+                    'gear_id': row[29],
+                    'has_heartrate': row[30],
+                    'workout_type': row[31],
                     'trophies': trophies_parsed
                 }
                 activities.append(activity)
             return activities
+
+    def get_activity_detail(self, activity_id: int | str) -> Optional[Dict[str, Any]]:
+        """Get comprehensive activity details for a single internal activity ID (Firebird)."""
+        if not activity_id:
+            return None
+
+        self._ensure_connected()
+        with self.conn.cursor() as cur:
+            cur.execute("""
+                SELECT 
+                    "id",
+                    "profile_id",
+                    "garmin_activity_id",
+                    "strava_activity_id",
+                    "garmin_sync_state",
+                    CAST("name" AS VARCHAR(500)) as "name",
+                    "description",
+                    "sport" as type,
+                    "commute",
+                    "visibility",
+                    "distance",
+                    "moving_time",
+                    "elapsed_time",
+                    "total_elevation_gain",
+                    "start_date",
+                    "average_speed",
+                    "max_speed",
+                    "average_heartrate",
+                    "max_heartrate",
+                    "average_cadence",
+                    "average_watts",
+                    "max_watts",
+                    "weighted_average_watts",
+                    "device_watts",
+                    "calories",
+                    "kilojoules",
+                    "achievement_count",
+                    "pr_count",
+                    "suffer_score",
+                    "average_temp",
+                    "elev_high",
+                    "elev_low",
+                    "gear_id",
+                    "has_heartrate",
+                    "workout_type",
+                    "trophies",
+                    "ai_responses",
+                    "weather_temp_min",
+                    "weather_temp_max",
+                    "weather_temp_avg",
+                    "weather_condition",
+                    "weather_condition_icon",
+                    "weather_wind_deg",
+                    "weather_wind_speed",
+                    "weather_wind_gust_max",
+                    "weather_precipitation"
+                FROM "activities"
+                WHERE "id" = ?
+            """, (int(activity_id),))
+            row = cur.fetchone()
+
+        if not row:
+            return None
+
+        desc_val = row[6].read() if hasattr(row[6], "read") else row[6]
+
+        trophies_parsed = None
+        if row[35]:
+            try:
+                trophies_parsed = json.loads(row[35]) if isinstance(row[35], str) else row[35]
+            except Exception:
+                trophies_parsed = None
+
+        ai_parsed = None
+        if row[36]:
+            try:
+                val = row[36].read() if hasattr(row[36], 'read') else row[36]
+                ai_parsed = json.loads(val) if isinstance(val, str) else val
+            except Exception:
+                ai_parsed = None
+
+        return {
+            'id': row[0],
+            'profile_id': row[1],
+            'garmin_activity_id': row[2],
+            'strava_activity_id': row[3],
+            'garmin_sync_state': row[4],
+            'name': row[5],
+            'description': desc_val,
+            'type': row[7],
+            'commute': bool(row[8]) if row[8] is not None else False,
+            'visibility': row[9],
+            'distance': row[10],
+            'moving_time': row[11],
+            'elapsed_time': row[12],
+            'total_elevation_gain': row[13],
+            'start_date': row[14].isoformat() if isinstance(row[14], datetime) else row[14],
+            'average_speed': row[15],
+            'max_speed': row[16],
+            'average_heartrate': row[17],
+            'max_heartrate': row[18],
+            'average_cadence': row[19],
+            'average_watts': row[20],
+            'max_watts': row[21],
+            'weighted_average_watts': row[22],
+            'device_watts': row[23],
+            'calories': row[24],
+            'kilojoules': row[25],
+            'achievement_count': row[26],
+            'pr_count': row[27],
+            'suffer_score': row[28],
+            'average_temp': row[29],
+            'elev_high': row[30],
+            'elev_low': row[31],
+            'gear_id': row[32],
+            'has_heartrate': row[33],
+            'workout_type': row[34],
+            'trophies': trophies_parsed,
+            'ai_responses': ai_parsed,
+            'weather_temp_min': row[37],
+            'weather_temp_max': row[38],
+            'weather_temp_avg': row[39],
+            'weather_condition': row[40],
+            'weather_condition_icon': row[41],
+            'weather_wind_deg': row[42],
+            'weather_wind_speed': row[43],
+            'weather_wind_gust_max': row[44],
+            'weather_precipitation': row[45],
+        }
 
     def get_activities_totals(self, types=None, start_date=None, end_date=None) -> Dict[str, float]:
         """Get totals for distance, elevation, and moving_time for the filtered activities."""
@@ -737,134 +896,251 @@ class FirebirdRepository(DatabaseRepository):
             result = cur.fetchone()
             return result[0] if result else 0
 
-    def write_activity(self, activity: dict):
-        """Write activity metadata to Firebird."""
+    def write_activity(self, activity: dict) -> int:
+        """Insert or update an activity in Firebird and return its internal ``activities.id``."""
         self._ensure_connected()
-        with self.conn.cursor() as cur:
-            def to_int(val):
-                if val is None:
-                    return None
-                return int(val)
+        fields = prepare_activity_fields(activity, bool_as_int=True)
+        internal_id = fields["internal_id"]
+        profile_id = fields["profile_id"]
+        garmin_id = fields["garmin_activity_id"]
+        strava_id = fields["strava_activity_id"]
+        validated_start = self._validate_timestamp(fields["start_date"])
 
-            cur.execute(
-                'UPDATE OR INSERT INTO "activities" ("start_date", "activity_id", "name", "sport", "athlete_id", "distance", "moving_time", "elapsed_time", "total_elevation_gain", "average_speed", "max_speed", "average_heartrate", "max_heartrate", "average_cadence", "average_watts", "max_watts", "achievement_count", "average_temp", "calories", "device_watts", "elev_high", "elev_low", "gear_id", "has_heartrate", "kilojoules", "pr_count", "suffer_score", "weighted_average_watts", "workout_type") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) MATCHING ("activity_id")',
-                (
-                    self._validate_timestamp(datetime.fromisoformat(activity["start_date"].replace("Z", "+00:00"))),
-                    int(activity["id"]),
-                    activity.get("name"),
-                    activity.get("sport_type"),
-                    int(activity["athlete"]["id"]),
-                    float(activity.get("distance", 0.0)),
-                    int(activity.get("moving_time", 0)),
-                    int(activity.get("elapsed_time", 0)),
-                    float(activity.get("total_elevation_gain", 0.0)),
-                    float(activity.get("average_speed", 0.0)),
-                    float(activity.get("max_speed", 0.0)),
-                    to_int(activity.get("average_heartrate")),
-                    to_int(activity.get("max_heartrate")),
-                    activity.get("average_cadence"),
-                    activity.get("average_watts"),
-                    activity.get("max_watts"),
-                    to_int(activity.get("achievement_count")),
-                    activity.get("average_temp"),
-                    activity.get("calories"),
-                    to_int(activity.get("device_watts")) if activity.get("device_watts") is not None else None,
-                    activity.get("elev_high"),
-                    activity.get("elev_low"),
-                    activity.get("gear_id"),
-                    to_int(activity.get("has_heartrate")) if activity.get("has_heartrate") is not None else None,
-                    activity.get("kilojoules"),
-                    to_int(activity.get("pr_count")),
-                    to_int(activity.get("suffer_score")),
-                    activity.get("weighted_average_watts"),
-                    to_int(activity.get("workout_type"))
+        with self.conn.cursor() as cur:
+            if internal_id is None and garmin_id is not None:
+                cur.execute(
+                    'SELECT FIRST 1 "id" FROM "activities" WHERE "profile_id" = ? AND "garmin_activity_id" = ?',
+                    (profile_id, garmin_id),
                 )
+                found = cur.fetchone()
+                if found:
+                    internal_id = int(found[0])
+            if internal_id is None and strava_id is not None:
+                cur.execute(
+                    'SELECT FIRST 1 "id" FROM "activities" WHERE "profile_id" = ? AND "strava_activity_id" = ?',
+                    (profile_id, strava_id),
+                )
+                found = cur.fetchone()
+                if found:
+                    internal_id = int(found[0])
+
+            params = (
+                profile_id, garmin_id, strava_id, fields["garmin_sync_state"],
+                validated_start, fields["name"], fields["description"],
+                fields["sport"], fields["commute"], fields["visibility"],
+                fields["distance"], fields["moving_time"], fields["elapsed_time"],
+                fields["total_elevation_gain"], fields["average_speed"], fields["max_speed"],
+                fields["average_heartrate"], fields["max_heartrate"], fields["average_cadence"],
+                fields["average_watts"], fields["max_watts"], fields["achievement_count"],
+                fields["average_temp"], fields["calories"], fields["device_watts"],
+                fields["elev_high"], fields["elev_low"], fields["gear_id"],
+                fields["has_heartrate"], fields["kilojoules"], fields["pr_count"],
+                fields["suffer_score"], fields["weighted_average_watts"], fields["workout_type"],
+                fields["trophies"], fields["ai_responses"],
             )
-            trophies_val = activity.get("trophies")
-            if trophies_val is not None:
-                trophies_str = json.dumps(trophies_val) if isinstance(trophies_val, dict) else str(trophies_val)
-                cur.execute('UPDATE "activities" SET "trophies" = ? WHERE "activity_id" = ?', (trophies_str, int(activity["id"])))
+
+            if internal_id is not None:
+                cur.execute("""
+                    UPDATE "activities" SET
+                        "profile_id" = ?,
+                        "garmin_activity_id" = COALESCE(?, "garmin_activity_id"),
+                        "strava_activity_id" = COALESCE(?, "strava_activity_id"),
+                        "garmin_sync_state" = COALESCE(?, "garmin_sync_state"),
+                        "start_date" = ?,
+                        "name" = ?,
+                        "description" = COALESCE(?, "description"),
+                        "sport" = ?,
+                        "commute" = COALESCE(?, "commute"),
+                        "visibility" = COALESCE(?, "visibility"),
+                        "distance" = ?,
+                        "moving_time" = ?,
+                        "elapsed_time" = ?,
+                        "total_elevation_gain" = ?,
+                        "average_speed" = ?,
+                        "max_speed" = ?,
+                        "average_heartrate" = ?,
+                        "max_heartrate" = ?,
+                        "average_cadence" = ?,
+                        "average_watts" = ?,
+                        "max_watts" = ?,
+                        "achievement_count" = ?,
+                        "average_temp" = ?,
+                        "calories" = ?,
+                        "device_watts" = ?,
+                        "elev_high" = ?,
+                        "elev_low" = ?,
+                        "gear_id" = ?,
+                        "has_heartrate" = ?,
+                        "kilojoules" = ?,
+                        "pr_count" = ?,
+                        "suffer_score" = COALESCE(?, "suffer_score"),
+                        "weighted_average_watts" = ?,
+                        "workout_type" = ?,
+                        "trophies" = COALESCE(?, "trophies"),
+                        "ai_responses" = COALESCE(?, "ai_responses")
+                    WHERE "id" = ?
+                """, (*params, internal_id))
+            else:
+                cur.execute("""
+                    INSERT INTO "activities" (
+                        "profile_id", "garmin_activity_id", "strava_activity_id", "garmin_sync_state",
+                        "start_date", "name", "description", "sport", "commute", "visibility",
+                        "distance", "moving_time", "elapsed_time", "total_elevation_gain",
+                        "average_speed", "max_speed", "average_heartrate", "max_heartrate",
+                        "average_cadence", "average_watts", "max_watts", "achievement_count",
+                        "average_temp", "calories", "device_watts", "elev_high", "elev_low",
+                        "gear_id", "has_heartrate", "kilojoules", "pr_count", "suffer_score",
+                        "weighted_average_watts", "workout_type", "trophies", "ai_responses"
+                    )
+                    VALUES (
+                        ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
+                        ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
+                        ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
+                        ?, ?, ?, ?, ?, ?
+                    )
+                    RETURNING "id"
+                """, params)
+                inserted = cur.fetchone()
+                internal_id = int(inserted[0]) if inserted else 0
             self.conn.commit()
+            return int(internal_id)
 
     def update_activity_trophies(self, activity_id: Any, trophies: Any):
         """Update placement achievements (trophies ranks 1-10) for an activity."""
         self._ensure_connected()
         val = json.dumps(trophies) if isinstance(trophies, dict) else (trophies or None)
         with self.conn.cursor() as cur:
-            cur.execute('UPDATE "activities" SET "trophies" = ? WHERE "activity_id" = ?', (val, int(activity_id)))
+            cur.execute('UPDATE "activities" SET "trophies" = ? WHERE "id" = ?', (val, int(activity_id)))
         self.conn.commit()
+
+    def update_activity_weather_summary(self, activity_id: Any, summary: Dict[str, Any]):
+        """Update precomputed weather summary columns for an activity."""
+        self._ensure_connected()
+        if not summary:
+            return
+        with self.conn.cursor() as cur:
+            cur.execute(
+                """
+                UPDATE "activities" SET
+                    "weather_temp_min" = ?,
+                    "weather_temp_max" = ?,
+                    "weather_temp_avg" = ?,
+                    "weather_condition" = ?,
+                    "weather_condition_icon" = ?,
+                    "weather_wind_deg" = ?,
+                    "weather_wind_speed" = ?,
+                    "weather_wind_gust_max" = ?,
+                    "weather_precipitation" = ?
+                WHERE "id" = ?
+                """,
+                (
+                    summary.get("weather_temp_min"),
+                    summary.get("weather_temp_max"),
+                    summary.get("weather_temp_avg"),
+                    summary.get("weather_condition"),
+                    summary.get("weather_condition_icon"),
+                    summary.get("weather_wind_deg"),
+                    summary.get("weather_wind_speed"),
+                    summary.get("weather_wind_gust_max"),
+                    summary.get("weather_precipitation"),
+                    int(activity_id),
+                ),
+            )
+        self.conn.commit()
+
+    def update_activity_ai_responses(self, activity_id: Any, ai_responses: Any):
+        """Update cached AI generated variable responses for an activity."""
+        self._ensure_connected()
+        val = json.dumps(ai_responses) if isinstance(ai_responses, dict) else (ai_responses or None)
+        with self.conn.cursor() as cur:
+            cur.execute('UPDATE "activities" SET "ai_responses" = ? WHERE "id" = ?', (val, int(activity_id)))
+        self.conn.commit()
+
+    def get_activity_ai_responses(self, activity_id: Any) -> Optional[Dict[str, Any]]:
+        """Get cached AI responses for an activity."""
+        self._ensure_connected()
+        with self.conn.cursor() as cur:
+            cur.execute('SELECT "ai_responses" FROM "activities" WHERE "id" = ?', (int(activity_id),))
+            row = cur.fetchone()
+            if row and row[0]:
+                raw = row[0]
+                val = raw.read() if hasattr(raw, 'read') else raw
+                if isinstance(val, dict):
+                    return val
+                try:
+                    return json.loads(val)
+                except Exception:
+                    return None
+            return None
+
+    def purge_activities_ai_responses(self, activity_ids: List[Any]):
+        """Clear cached AI generated variable responses for specified activities."""
+        if not activity_ids:
+            return
+        self._ensure_connected()
+        placeholders = ', '.join(['?'] * len(activity_ids))
+        with self.conn.cursor() as cur:
+            cur.execute(f'UPDATE "activities" SET "ai_responses" = NULL WHERE "id" IN ({placeholders})', [int(aid) for aid in activity_ids])
+        self.conn.commit()
+
+    def purge_strava_agent_ai_responses(self, agent_name: str) -> int:
+        self._ensure_connected()
+        tokens = {f"agent-ai-{agent_name}"}
+        affected = 0
+        with self.conn.cursor() as cur:
+            cur.execute('SELECT "id", "ai_responses" FROM "activities" WHERE "ai_responses" IS NOT NULL')
+            for activity_id, raw in cur.fetchall():
+                try:
+                    value = raw.read() if hasattr(raw, "read") else raw
+                    responses = value if isinstance(value, dict) else json.loads(value)
+                except (TypeError, ValueError):
+                    continue
+                if isinstance(responses, dict) and tokens.intersection(responses):
+                    for token in tokens:
+                        responses.pop(token, None)
+                    cur.execute(
+                        'UPDATE "activities" SET "ai_responses" = ? WHERE "id" = ?',
+                        (json.dumps(responses) if responses else None, activity_id),
+                    )
+                    affected += 1
+        self.conn.commit()
+        return affected
 
     def get_activities_needing_trophies(self, limit: int = 50) -> List[Dict[str, Any]]:
         """Get activities with achievements that have not yet had their trophies breakdown extracted."""
         self._ensure_connected()
         with self.conn.cursor() as cur:
             cur.execute("""
-                SELECT FIRST ? "activity_id", "name", "sport", "start_date", "achievement_count", "pr_count", "trophies"
+                SELECT FIRST ? "id", "strava_activity_id", "name", "sport", "start_date", "achievement_count", "pr_count", "trophies"
                 FROM "activities"
-                WHERE "achievement_count" > 0 AND ("trophies" IS NULL)
+                WHERE "strava_activity_id" IS NOT NULL
+                  AND "achievement_count" > 0
+                  AND ("trophies" IS NULL)
                 ORDER BY "start_date" DESC
             """, (limit,))
             cols = [d[0].lower() for d in cur.description]
             activities = []
             for row in cur.fetchall():
                 act = dict(zip(cols, row))
-                act['id'] = act.get('activity_id')
                 if isinstance(act.get('start_date'), datetime):
                     act['start_date'] = act['start_date'].isoformat()
                 activities.append(act)
             return activities
 
-    def write_activity_streams(self, activity: dict, streams: dict):
+    def write_activity_streams(self, activity: dict, streams: dict, internal_activity_id: Optional[int] = None):
         """Write activity streams to Firebird."""
         self._ensure_connected()
+        activity_id = int(internal_activity_id or activity.get("internal_id") or activity["id"])
+        profile_id = int(activity.get("profile_id") or 1)
+        raw_rows = prepare_stream_rows(activity, streams, activity_id, profile_id, bool_as_int=True)
+        rows = [(self._validate_timestamp(r[0]), *r[1:]) for r in raw_rows]
         with self.conn.cursor() as cur:
-            cur.execute('DELETE FROM "streams" WHERE "activity_id" = ?', (int(activity["id"]),))
-            start_date = self._validate_timestamp(datetime.fromisoformat(activity["start_date"].replace("Z", "+00:00")))
-
-            time_stream = streams.get("time", {}).get("data", [])
-            latlng_stream = streams.get("latlng", {}).get("data", [])
-            altitude_stream = streams.get("altitude", {}).get("data", [])
-            hr_stream = streams.get("heartrate", {}).get("data", [])
-            cadence_stream = streams.get("cadence", {}).get("data", [])
-            speed_stream = streams.get("velocity_smooth", {}).get("data", [])
-            distance_stream = streams.get("distance", {}).get("data", [])
-            watts_stream = streams.get("watts", {}).get("data", [])
-            temp_stream = streams.get("temp", {}).get("data", [])
-            grade_stream = streams.get("grade_smooth", {}).get("data", [])
-            moving_stream = streams.get("moving", {}).get("data", [])
-
-            def _val(stream, idx, cast_fn):
-                if idx < len(stream):
-                    val = stream[idx]
-                    return cast_fn(val) if val is not None else None
-                return None
-
-            rows = []
-            for i, t in enumerate(time_stream):
-                lat, lng = latlng_stream[i] if i < len(latlng_stream) else (None, None)
-
-                rows.append((
-                    start_date + timedelta(seconds=t),
-                    int(activity["id"]),
-                    activity["sport_type"],
-                    int(activity["athlete"]["id"]),
-                    float(lat) if lat is not None else None,
-                    float(lng) if lng is not None else None,
-                    _val(altitude_stream, i, float),
-                    _val(hr_stream, i, int),
-                    _val(cadence_stream, i, int),
-                    _val(speed_stream, i, float),
-                    _val(distance_stream, i, float),
-                    _val(watts_stream, i, float),
-                    _val(temp_stream, i, float),
-                    _val(grade_stream, i, float),
-                    _val(moving_stream, i, lambda v: 1 if v else 0)
-                ))
-
-            cur.executemany(
-                'INSERT INTO "streams" ("ts", "activity_id", "sport", "athlete_id", "lat", "lng", "altitude", "heartrate", "cadence", "speed", "distance", "watts", "temp", "grade_smooth", "moving") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
-                rows
-            )
+            cur.execute('DELETE FROM "streams" WHERE "activity_id" = ?', (activity_id,))
+            if rows:
+                cur.executemany(
+                    'INSERT INTO "streams" ("ts", "activity_id", "sport", "profile_id", "lat", "lng", "altitude", "heartrate", "cadence", "speed", "distance", "watts", "temp", "grade_smooth", "moving") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+                    rows
+                )
             self.conn.commit()
 
     def delete_activity(self, activity_id: str):
@@ -872,7 +1148,7 @@ class FirebirdRepository(DatabaseRepository):
         self._ensure_connected()
         aid = int(activity_id)
         with self.conn.cursor() as cur:
-            cur.execute('DELETE FROM "activities" WHERE "activity_id" = ?', (aid,))
+            cur.execute('DELETE FROM "activities" WHERE "id" = ?', (aid,))
             logger.info(f"Deleted activity {aid} and its streams.")
             self.conn.commit()
 
@@ -883,7 +1159,7 @@ class FirebirdRepository(DatabaseRepository):
         self._ensure_connected()
         with self.conn.cursor() as cur:
             placeholders = ','.join(['?'] * len(activity_ids))
-            cur.execute(f'DELETE FROM "activities" WHERE "activity_id" IN ({placeholders})',
+            cur.execute(f'DELETE FROM "activities" WHERE "id" IN ({placeholders})',
                         [int(aid) for aid in activity_ids])
             self.conn.commit()
 
@@ -1011,10 +1287,10 @@ class FirebirdRepository(DatabaseRepository):
         return (min_lat, min_lng, max_lat, max_lng) if found else None
 
     def get_activity_name(self, activity_id: str) -> Optional[str]:
-        """Get the name of an activity by its ID."""
+        """Get the name of an activity by its internal ID."""
         self._ensure_connected()
         with self.conn.cursor() as cur:
-            cur.execute('SELECT CAST("name" AS VARCHAR(500)) FROM "activities" WHERE "activity_id" = ?', (int(activity_id),))
+            cur.execute('SELECT CAST("name" AS VARCHAR(500)) FROM "activities" WHERE "id" = ?', (int(activity_id),))
             row = cur.fetchone()
             return row[0] if row else None
 
@@ -1168,7 +1444,7 @@ class FirebirdRepository(DatabaseRepository):
             if since_date is not None:
                 params = list(types) + [since_date]
                 cur.execute(f"""
-                    SELECT "activity_id", CAST("name" AS VARCHAR(500)) AS "name", "start_date"
+                    SELECT "id", CAST("name" AS VARCHAR(500)) AS "name", "start_date"
                     FROM "activities"
                     WHERE "sport" IN ({placeholders})
                       AND "start_date" >= ?{extra}
@@ -1176,7 +1452,7 @@ class FirebirdRepository(DatabaseRepository):
                 """, params)
             else:
                 cur.execute(f"""
-                    SELECT "activity_id", CAST("name" AS VARCHAR(500)) AS "name", "start_date"
+                    SELECT "id", CAST("name" AS VARCHAR(500)) AS "name", "start_date"
                     FROM "activities"
                     WHERE "sport" IN ({placeholders}){extra}
                     ORDER BY "start_date" DESC
@@ -1240,67 +1516,125 @@ class FirebirdRepository(DatabaseRepository):
         self._ensure_connected()
         with self.conn.cursor() as cur:
             cur.execute(
-                'SELECT "athlete_id", "first_name", "last_name", "weight", "ftp", '
+                'SELECT "id", "strava_athlete_id", "garmin_user_id", "first_name", "last_name", "weight", "ftp", '
                 '"update_strava_cycling_indoor", "update_strava_cycling_outdoor", '
                 '"update_strava_running_indoor", "update_strava_running_outdoor", '
                 '"update_strava_walking", "update_strava_swimming", "refresh_token", '
-                '"gps_simplification" '
-                'FROM "profile" ROWS 1'
+                '"gps_simplification", "strava_agents_config", "enable_weather_data", '
+                '"sync_settings_json", "strava_sync_acknowledged_version", "strava_sync_acknowledged_at" '
+                'FROM "profile" ORDER BY "id" ASC ROWS 1'
             )
             row = cur.fetchone()
             if not row:
                 return None
+
+            def _read_blob(val):
+                return val.read() if hasattr(val, "read") else val
+
+            strava_agents_config_val = _read_blob(row[15]) if len(row) > 15 else ""
+            sync_settings_val = _read_blob(row[17]) if len(row) > 17 else None
             return {
-                'athlete_id': row[0],
-                'first_name': row[1],
-                'last_name': row[2],
-                'weight': row[3],
-                'ftp': row[4],
-                'update_strava_cycling_indoor': row[5],
-                'update_strava_cycling_outdoor': row[6],
-                'update_strava_running_indoor': row[7],
-                'update_strava_running_outdoor': row[8],
-                'update_strava_walking': row[9],
-                'update_strava_swimming': row[10],
-                'refresh_token': row[11],
-                'gps_simplification': row[12],
+                'id': row[0],
+                'strava_athlete_id': row[1],
+                'garmin_user_id': row[2],
+                'first_name': row[3],
+                'last_name': row[4],
+                'weight': row[5],
+                'ftp': row[6],
+                'update_strava_cycling_indoor': row[7],
+                'update_strava_cycling_outdoor': row[8],
+                'update_strava_running_indoor': row[9],
+                'update_strava_running_outdoor': row[10],
+                'update_strava_walking': row[11],
+                'update_strava_swimming': row[12],
+                'refresh_token': row[13],
+                'gps_simplification': row[14],
+                'strava_agents_config': strava_agents_config_val or '',
+                'enable_weather_data': bool(row[16]) if len(row) > 16 else False,
+                'sync_settings_json': sync_settings_val,
+                'strava_sync_acknowledged_version': row[18] if len(row) > 18 else None,
+                'strava_sync_acknowledged_at': row[19] if len(row) > 19 else None,
             }
 
-    def upsert_profile(self, athlete_id: int, first_name: str, last_name: str, weight: float,
-                       update_strava_cycling_indoor: str = "", update_strava_cycling_outdoor: str = "",
-                       update_strava_running_indoor: str = "", update_strava_running_outdoor: str = "",
-                       update_strava_walking: str = "", update_strava_swimming: str = "",
-                       refresh_token: str = "", ftp: Optional[float] = None,
-                       gps_simplification: Optional[int] = None):
+    def upsert_profile(
+        self,
+        profile_id: Optional[int] = None,
+        first_name: str = "",
+        last_name: str = "",
+        weight: float = 0.0,
+        update_strava_cycling_indoor: str = "",
+        update_strava_cycling_outdoor: str = "",
+        update_strava_running_indoor: str = "",
+        update_strava_running_outdoor: str = "",
+        update_strava_walking: str = "",
+        update_strava_swimming: str = "",
+        refresh_token: str = "",
+        ftp: Optional[float] = None,
+        gps_simplification: Optional[int] = None,
+        strava_agents_config: Optional[str] = None,
+        enable_weather_data: Optional[bool] = None,
+        strava_athlete_id: Optional[int] = None,
+        garmin_user_id: Optional[str] = None,
+        sync_settings_json: Optional[str] = None,
+        strava_sync_acknowledged_version: Optional[str] = None,
+        strava_sync_acknowledged_at: Optional[datetime] = None,
+    ) -> int:
         self._ensure_connected()
         existing = self.get_profile()
+        eff_id = int(profile_id) if profile_id is not None else (int(existing["id"]) if existing and existing.get("id") is not None else None)
+        eff_strava_id = strava_athlete_id if strava_athlete_id is not None else (existing.get("strava_athlete_id") if existing else None)
+        eff_garmin_id = garmin_user_id if garmin_user_id is not None else (existing.get("garmin_user_id") if existing else None)
         effective_ftp = ftp if ftp is not None else (existing.get('ftp') if existing else None)
         effective_gps_simplification = gps_simplification if gps_simplification is not None else (existing.get('gps_simplification') if existing else 0)
-        effective_cycling_indoor = update_strava_cycling_indoor
-        effective_cycling_outdoor = update_strava_cycling_outdoor
-        effective_running_indoor = update_strava_running_indoor
-        effective_running_outdoor = update_strava_running_outdoor
-        effective_walking = update_strava_walking
-        effective_swimming = update_strava_swimming
         effective_refresh_token = refresh_token if refresh_token else (existing.get('refresh_token', '') if existing else '')
+        effective_strava_agents_config = strava_agents_config if strava_agents_config is not None else (existing.get('strava_agents_config', '') if existing else '')
+        effective_enable_weather_data = enable_weather_data if enable_weather_data is not None else bool(existing.get('enable_weather_data', False) if existing else False)
+        eff_sync_settings = sync_settings_json if sync_settings_json is not None else (existing.get('sync_settings_json') if existing else None)
+        eff_ack_ver = strava_sync_acknowledged_version if strava_sync_acknowledged_version is not None else (existing.get('strava_sync_acknowledged_version') if existing else None)
+        eff_ack_at = strava_sync_acknowledged_at if strava_sync_acknowledged_at is not None else (existing.get('strava_sync_acknowledged_at') if existing else None)
         with self.conn.cursor() as cur:
-            cur.execute(
-                'UPDATE OR INSERT INTO "profile" '
-                '("athlete_id", "first_name", "last_name", "weight", "ftp", '
-                '"update_strava_cycling_indoor", "update_strava_cycling_outdoor", '
-                '"update_strava_running_indoor", "update_strava_running_outdoor", '
-                '"update_strava_walking", "update_strava_swimming", "refresh_token", "gps_simplification") '
-                'VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) '
-                'MATCHING ("athlete_id")',
-                (athlete_id, first_name, last_name, weight, effective_ftp,
-                 effective_cycling_indoor, effective_cycling_outdoor,
-                 effective_running_indoor, effective_running_outdoor,
-                 effective_walking, effective_swimming, effective_refresh_token,
-                 effective_gps_simplification)
-            )
+            if eff_id is not None:
+                cur.execute(
+                    'UPDATE OR INSERT INTO "profile" '
+                    '("id", "strava_athlete_id", "garmin_user_id", "first_name", "last_name", "weight", "ftp", '
+                    '"update_strava_cycling_indoor", "update_strava_cycling_outdoor", '
+                    '"update_strava_running_indoor", "update_strava_running_outdoor", '
+                    '"update_strava_walking", "update_strava_swimming", "refresh_token", '
+                    '"gps_simplification", "strava_agents_config", "enable_weather_data", '
+                    '"sync_settings_json", "strava_sync_acknowledged_version", "strava_sync_acknowledged_at") '
+                    'VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) '
+                    'MATCHING ("id")',
+                    (eff_id, eff_strava_id, eff_garmin_id, first_name, last_name, weight, effective_ftp,
+                     update_strava_cycling_indoor or '', update_strava_cycling_outdoor or '',
+                     update_strava_running_indoor or '', update_strava_running_outdoor or '',
+                     update_strava_walking or '', update_strava_swimming or '', effective_refresh_token,
+                     effective_gps_simplification, effective_strava_agents_config or '',
+                     int(effective_enable_weather_data), eff_sync_settings, eff_ack_ver, eff_ack_at)
+                )
+            else:
+                cur.execute(
+                    'INSERT INTO "profile" '
+                    '("strava_athlete_id", "garmin_user_id", "first_name", "last_name", "weight", "ftp", '
+                    '"update_strava_cycling_indoor", "update_strava_cycling_outdoor", '
+                    '"update_strava_running_indoor", "update_strava_running_outdoor", '
+                    '"update_strava_walking", "update_strava_swimming", "refresh_token", '
+                    '"gps_simplification", "strava_agents_config", "enable_weather_data", '
+                    '"sync_settings_json", "strava_sync_acknowledged_version", "strava_sync_acknowledged_at") '
+                    'VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) '
+                    'RETURNING "id"',
+                    (eff_strava_id, eff_garmin_id, first_name, last_name, weight, effective_ftp,
+                     update_strava_cycling_indoor or '', update_strava_cycling_outdoor or '',
+                     update_strava_running_indoor or '', update_strava_running_outdoor or '',
+                     update_strava_walking or '', update_strava_swimming or '', effective_refresh_token,
+                     effective_gps_simplification, effective_strava_agents_config or '',
+                     int(effective_enable_weather_data), eff_sync_settings, eff_ack_ver, eff_ack_at)
+                )
+                row = cur.fetchone()
+                eff_id = int(row[0]) if row else 1
         self.conn.commit()
+        return int(eff_id)
 
-    def get_goals(self, athlete_id: int):
+    def get_goals(self, profile_id: int):
         self._ensure_connected()
         with self.conn.cursor() as cur:
             cur.execute("""
@@ -1308,9 +1642,9 @@ class FirebirdRepository(DatabaseRepository):
                        "weekly_distance_goal", "monthly_distance_goal", "yearly_distance_goal",
                        "weekly_elevation_goal", "monthly_elevation_goal", "yearly_elevation_goal"
                 FROM "activity_goals"
-                WHERE "athlete_id" = ?
+                WHERE "profile_id" = ?
                 ORDER BY "activity_type_id"
-            """, (athlete_id,))
+            """, (profile_id,))
             cols = [
                 'activity_type_id',
                 'weekly_distance_goal', 'monthly_distance_goal', 'yearly_distance_goal',
@@ -1318,19 +1652,19 @@ class FirebirdRepository(DatabaseRepository):
             ]
             return [dict(zip(cols, row)) for row in cur.fetchall()]
 
-    def upsert_goal(self, athlete_id, activity_type_id,
+    def upsert_goal(self, profile_id, activity_type_id,
                     weekly_distance_goal, monthly_distance_goal, yearly_distance_goal,
                     weekly_elevation_goal, monthly_elevation_goal, yearly_elevation_goal):
         self._ensure_connected()
         with self.conn.cursor() as cur:
             cur.execute(
                 'UPDATE OR INSERT INTO "activity_goals" '
-                '("athlete_id", "activity_type_id", '
+                '("profile_id", "activity_type_id", '
                 '"weekly_distance_goal", "monthly_distance_goal", "yearly_distance_goal", '
                 '"weekly_elevation_goal", "monthly_elevation_goal", "yearly_elevation_goal") '
                 'VALUES (?, ?, ?, ?, ?, ?, ?, ?) '
-                'MATCHING ("athlete_id", "activity_type_id")',
-                (athlete_id, activity_type_id,
+                'MATCHING ("profile_id", "activity_type_id")',
+                (profile_id, activity_type_id,
                  weekly_distance_goal, monthly_distance_goal, yearly_distance_goal,
                  weekly_elevation_goal, monthly_elevation_goal, yearly_elevation_goal)
             )
@@ -1367,7 +1701,7 @@ class FirebirdRepository(DatabaseRepository):
             cur.execute("""
                 SELECT s."activity_id", s."lat", s."lng"
                 FROM "activities" a
-                JOIN "streams" s ON s."activity_id" = a."activity_id"
+                JOIN "streams" s ON s."activity_id" = a."id"
                 WHERE a."start_date" >= ?
                   AND s."lat" IS NOT NULL
                   AND s."lng" IS NOT NULL
@@ -1434,6 +1768,158 @@ class FirebirdRepository(DatabaseRepository):
             'suffer_count': suffer_count,
             'count_ms': count_ms,
             'activity_count': activity_count,
+        }
+
+    def search_activities(
+        self,
+        profile_id: Optional[int] = None,
+        filters: Optional[Dict[str, Any]] = None,
+        limit: int = 50,
+        cursor: Optional[str] = None,
+        *,
+        athlete_id: Optional[int] = None,
+    ) -> Tuple[List[Dict[str, Any]], Optional[str], bool]:
+        """Search activities with multi-metric bounds, keyword search, and keyset pagination."""
+        self._ensure_connected()
+        eff_pid = profile_id if profile_id is not None else athlete_id
+        query, params, sort_col, _ = build_search_activities_query(
+            "firebird", profile_id=eff_pid, filters=filters, limit=limit, cursor=cursor
+        )
+        with self.conn.cursor() as cur:
+            cur.execute(query, tuple(params))
+            col_names = [d[0].lower() for d in cur.description]
+            raw_rows = [dict(zip(col_names, r)) for r in cur.fetchall()]
+        return process_search_rows(raw_rows, limit=limit, sort_col=sort_col)
+
+    def get_stream_coverage(self, activity_id: int) -> Dict[str, Any]:
+        """Retrieve sensor presence, row counts, and timestamp coverage for an activity."""
+        self._ensure_connected()
+        with self.conn.cursor() as cur:
+            cur.execute("""
+                SELECT 
+                    COUNT(*),
+                    MIN("ts"),
+                    MAX("ts"),
+                    COUNT("watts"),
+                    COUNT("heartrate"),
+                    COUNT("cadence"),
+                    COUNT("altitude"),
+                    COUNT("lat"),
+                    COUNT("speed"),
+                    COUNT("temp")
+                FROM "streams"
+                WHERE "activity_id" = ?
+            """, (activity_id,))
+            row = cur.fetchone() or (0, None, None, 0, 0, 0, 0, 0, 0, 0)
+
+        first_ts = row[1]
+        last_ts = row[2]
+        if isinstance(first_ts, datetime) and first_ts.tzinfo is None:
+            first_ts = first_ts.replace(tzinfo=timezone.utc)
+        if isinstance(last_ts, datetime) and last_ts.tzinfo is None:
+            last_ts = last_ts.replace(tzinfo=timezone.utc)
+        first_iso = first_ts.isoformat() if isinstance(first_ts, datetime) else str(first_ts) if first_ts else None
+        last_iso = last_ts.isoformat() if isinstance(last_ts, datetime) else str(last_ts) if last_ts else None
+
+        channels = {
+            "watts": {"present": (row[3] or 0) > 0, "count": int(row[3] or 0)},
+            "heartrate": {"present": (row[4] or 0) > 0, "count": int(row[4] or 0)},
+            "cadence": {"present": (row[5] or 0) > 0, "count": int(row[5] or 0)},
+            "altitude": {"present": (row[6] or 0) > 0, "count": int(row[6] or 0)},
+            "latlng": {"present": (row[7] or 0) > 0, "count": int(row[7] or 0)},
+            "speed": {"present": (row[8] or 0) > 0, "count": int(row[8] or 0)},
+            "temp": {"present": (row[9] or 0) > 0, "count": int(row[9] or 0)},
+        }
+
+        return {
+            "activity_id": activity_id,
+            "total_points": int(row[0] or 0),
+            "first_ts": first_iso,
+            "last_ts": last_iso,
+            "channels": channels,
+        }
+
+    def get_activity_stream_window(
+        self,
+        activity_id: int,
+        columns: List[str],
+        start_ts: Optional[int] = None,
+        end_ts: Optional[int] = None,
+        max_rows: int = 500,
+    ) -> List[Dict[str, Any]]:
+        """Retrieve timestamp-aligned multi-channel stream samples within a window."""
+        self._ensure_connected()
+        allowed = {"ts", "lat", "lng", "altitude", "heartrate", "cadence", "speed", "distance", "watts", "temp", "grade_smooth", "moving"}
+        cols = [c for c in columns if c in allowed]
+        if "ts" not in cols:
+            cols.insert(0, "ts")
+        if len(cols) == 1 and cols[0] == "ts":
+            cols.extend(["watts", "heartrate", "cadence", "altitude"])
+
+        col_str = ", ".join([f'"{c}"' for c in cols])
+        where_clauses = ['"activity_id" = ?']
+        params: List[Any] = [activity_id]
+
+        if start_ts is not None:
+            where_clauses.append('"ts" >= ?')
+            params.append(datetime.fromtimestamp(start_ts, tz=timezone.utc))
+
+        if end_ts is not None:
+            where_clauses.append('"ts" <= ?')
+            params.append(datetime.fromtimestamp(end_ts, tz=timezone.utc))
+
+        where_sql = " AND ".join(where_clauses)
+        limit = max(1, min(int(max_rows), 20000))
+
+        query = f'SELECT FIRST {limit} {col_str} FROM "streams" WHERE {where_sql} ORDER BY "ts" ASC'
+        with self.conn.cursor() as cur:
+            cur.execute(query, tuple(params))
+            col_names = [d[0].lower() for d in cur.description]
+            raw_rows = cur.fetchall()
+
+        result = []
+        for r in raw_rows:
+            d = dict(zip(col_names, r))
+            if isinstance(d.get("ts"), datetime):
+                dt = d["ts"]
+                if dt.tzinfo is None:
+                    dt = dt.replace(tzinfo=timezone.utc)
+                d["ts"] = dt.isoformat()
+            result.append(d)
+        return result
+
+    def update_statistics(self) -> Dict[str, Any]:
+        """Update index selectivity statistics in Firebird via SET STATISTICS INDEX.
+
+        This is a lightweight, non-destructive operation that recalculates
+        index selectivity values for Firebird query optimizer.
+        """
+        self._ensure_connected()
+        t0 = time.perf_counter()
+        target_indexes = ["idx_activities_start_date"]
+        updated = []
+        with self.conn.cursor() as cur:
+            for idx in target_indexes:
+                try:
+                    cur.execute(f"SET STATISTICS INDEX {idx};")
+                    updated.append(idx)
+                except Exception:
+                    try:
+                        cur.execute(f'SET STATISTICS INDEX "{idx}";')
+                        updated.append(idx)
+                    except Exception as err:
+                        logger.warning(f"Could not update Firebird statistics for index {idx}: {err}")
+            self.conn.commit()
+        elapsed_ms = round((time.perf_counter() - t0) * 1000, 2)
+        details = ", ".join(updated) if updated else "None"
+        logger.info(
+            f"Firebird index statistics updated for [{details}] (non-destructive) in {elapsed_ms} ms"
+        )
+        return {
+            "engine": "firebird",
+            "success": True,
+            "indexes": updated,
+            "elapsed_ms": elapsed_ms,
         }
 
     def __del__(self):

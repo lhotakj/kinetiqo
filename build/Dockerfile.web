@@ -1,7 +1,7 @@
 # =============================================================================
 # Kinetiqo Application Image
 # =============================================================================
-# Uses the pre-built lhotakj/firebird-python base image which contains:
+# Uses the pre-built kinetiqo/firebird-python base image which contains:
 #   • Compiled Firebird 5.x client library
 #   • System Chromium browser with all its deps
 #   • Playwright ENV vars (PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH, etc.)
@@ -10,7 +10,7 @@
 # `playwright install chromium` — saving ~465 MB from every app build.
 # Playwright uses the system Chromium via PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH.
 #
-# To rebuild the base image: build/build-base.sh  (or GitHub Actions)
+# To rebuild the base image: ./build/build.sh base  (or GitHub Actions)
 # =============================================================================
 
 # -----------------------------------------------------------------------------
@@ -35,9 +35,19 @@ RUN pip install --only-binary=:all: --no-cache-dir --no-compile --prefix=/instal
     && find /install -name "*.pyo" -delete
 
 # -----------------------------------------------------------------------------
+# Stage 1b: Isolated Garmin MCP Builder (installed cleanly outside requirements.txt)
+# -----------------------------------------------------------------------------
+FROM python:3.14-slim AS garmin_mcp_builder
+ARG GARMIN_MCP_REF=main
+RUN apt-get update && apt-get install -y --no-install-recommends git \
+    && pip install --no-cache-dir --no-compile --target=/opt/garmin-mcp "git+https://github.com/taxuspt/garmin_mcp.git@${GARMIN_MCP_REF}" \
+    && rm -rf /var/lib/apt/lists/* \
+    && find /opt/garmin-mcp -type d -name "__pycache__" -exec rm -rf {} + 2>/dev/null || true
+
+# -----------------------------------------------------------------------------
 # Stage 2: Runtime — application on top of the Firebird + Chromium base image
 # -----------------------------------------------------------------------------
-FROM lhotakj/firebird-python:3.14
+FROM kinetiqo/firebird-python:3.14
 
 ARG VERSION
 LABEL maintainer="jarda@lhotak.net" \
@@ -49,6 +59,8 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     LOG_LEVEL=INFO \
     FULL_SYNC="" \
     FAST_SYNC="" \
+    GARMIN_MCP_PYTHONPATH=/opt/garmin-mcp \
+    GARMINTOKENS=/tmp/kinetiqo-garmintokens \
     PYTHONPATH=/usr/local/lib/python3.14/site-packages
 # LD_LIBRARY_PATH, FIREBIRD_LIB, PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH,
 # PLAYWRIGHT_BROWSERS_PATH, PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD are all
@@ -56,8 +68,9 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
 
 WORKDIR /app
 
-# Copy installed Python packages from the builder stage
+# Copy installed Python packages from builder stages
 COPY --from=builder /install /usr/local
+COPY --from=garmin_mcp_builder /opt/garmin-mcp /opt/garmin-mcp
 
 # Copy application source and the container entrypoint
 COPY src ./

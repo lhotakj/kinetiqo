@@ -1,0 +1,2391 @@
+{% extends "base.html" %}
+
+{% block head %}
+<script src="{{ url_for('static', filename='vendor/sortable/sortable-1.15.7.min.js', v=app_version) }}"></script>
+<script src="{{ url_for('static', filename='js/sync_workflow.js', v=app_version) }}"></script>
+{% endblock %}
+
+{% block content %}
+{% macro info_hint(title, body, aria_label, align='left') %}
+<div class="relative group inline-flex items-center">
+    <button type="button" aria-label="{{ aria_label }}"
+        class="inline-flex items-center justify-center w-4 h-4 rounded-full text-[10px] font-bold bg-gray-200 dark:bg-gray-700 text-gray-600 dark:text-gray-300 hover:bg-orange-100 hover:text-orange-700 dark:hover:bg-orange-900/50 dark:hover:text-orange-300 transition-colors cursor-help focus:outline-none focus:ring-1 focus:ring-orange-500">
+        ?
+    </button>
+    <div role="tooltip"
+        class="absolute {{ 'right-0' if align == 'right' else 'left-0' }} top-full mt-2 w-[26rem] sm:w-[34rem] max-w-[90vw] p-4 bg-white dark:bg-zinc-800 rounded-xl shadow-2xl border border-gray-200 dark:border-zinc-700 invisible opacity-0 group-hover:visible group-hover:opacity-100 group-focus-within:visible group-focus-within:opacity-100 transition-all z-30 text-xs text-gray-600 dark:text-gray-300 leading-relaxed pointer-events-none text-left font-normal">
+        <div class="font-bold text-gray-900 dark:text-gray-100 mb-1.5 flex items-center gap-1.5">
+            <svg xmlns="http://www.w3.org/2000/svg" class="h-3.5 w-3.5 text-orange-500 flex-shrink-0" fill="none"
+                viewBox="0 0 24 24" stroke="currentColor" aria-hidden="true">
+                <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2"
+                    d="M13 16h-1v-4h-1m1-4h.01M21 12a9 9 0 11-18 0 9 9 0 0118 0z" />
+            </svg>
+            <span>{{ title }}</span>
+        </div>
+        <p class="text-[11px] leading-relaxed text-gray-600 dark:text-gray-300">{{ body }}</p>
+    </div>
+</div>
+{% endmacro %}
+<div class="mb-6 flex flex-wrap items-start justify-between gap-4">
+    <div>
+        <h1 class="font-serif text-3xl font-bold text-gray-900 dark:text-gray-100 mb-2">Sync Options</h1>
+        <p class="text-sm text-gray-600 dark:text-gray-400">
+            Configure Garmin Connect, Personal API, read-only Strava ingestion, matching tolerances, conflict resolution
+            policies, and AI MCP data routing.
+        </p>
+    </div>
+    <div class="flex items-center gap-2">
+        <button id="btn-reset-sync-options" type="button"
+            class="px-3 py-2 text-xs font-medium rounded-lg border border-gray-300 dark:border-gray-600 bg-white dark:bg-gray-800 text-gray-700 dark:text-gray-200 hover:bg-gray-50 dark:hover:bg-gray-700 transition">
+            Reset to Defaults
+        </button>
+        <button id="btn-save-sync-options" type="button"
+            class="px-4 py-2 text-xs font-semibold rounded-lg bg-orange-600 hover:bg-orange-700 text-white shadow-sm transition inline-flex items-center gap-2">
+            Save Sync Settings
+        </button>
+    </div>
+</div>
+
+<div id="sync-options-banner" class="hidden mb-6 rounded-lg border p-3 text-sm" role="status" aria-live="polite"></div>
+
+<div class="space-y-6">
+    <!-- 1. Global AI Data Source -->
+    <section class="bg-white dark:bg-gray-800 rounded-xl border border-gray-200 dark:border-gray-700 p-6">
+        <div class="flex flex-wrap items-center justify-between gap-2 mb-4">
+            <div>
+                <h2 class="text-lg font-semibold text-gray-900 dark:text-gray-100">AI Data Source &amp; MCP Routing</h2>
+                <p class="text-xs text-gray-500 dark:text-gray-400">Select the exclusive MCP tool source used by AI Chat
+                    and Activity AI Coach (strict zero-fallback).</p>
+            </div>
+            <span id="status-ai-source" class="text-xs font-medium text-green-600 dark:text-green-400"></span>
+        </div>
+        <div class="grid grid-cols-1 md:grid-cols-2 gap-4">
+            <div>
+                <div class="flex items-center gap-1.5 mb-1">
+                    <label for="ai-data-source-select"
+                        class="block text-xs font-medium text-gray-700 dark:text-gray-300">Active AI Data Source</label>
+                    {{ info_hint('Exclusive AI MCP Source', 'Choose which MCP server powers AI Chat and Activity AI
+                    Coach. Garmin MCP reads live wellness, sleep, HRV, readiness, and Connect activities; Kinetiqo MCP
+                    queries your local SQL database, power curves, and weather archive. No silent fallback occurs
+                    between sources.', 'Active AI Data Source hint') }}
+                </div>
+                <select id="ai-data-source-select"
+                    class="w-full h-10 px-3 rounded-lg border border-gray-300 dark:border-gray-600 bg-white dark:bg-gray-700 text-sm text-gray-900 dark:text-gray-100">
+                    <option value="garmin_mcp">Garmin MCP Server (taxuspt/garmin_mcp — wellness, sleep, training status
+                        &amp; activities)</option>
+                    <option value="kinetiqo_mcp">Kinetiqo MCP Server (local relational warehouse &amp; multi-provider
+                        telemetry)</option>
+                </select>
+            </div>
+            <div class="flex items-end pb-2 gap-1.5">
+                <label for="garmin-mcp-unlock-all"
+                    class="inline-flex items-center gap-2 text-xs font-medium text-gray-700 dark:text-gray-300 cursor-pointer">
+                    <input id="garmin-mcp-unlock-all" type="checkbox"
+                        class="h-4 w-4 rounded border-gray-300 dark:border-gray-600 text-orange-600 focus:ring-orange-500">
+                    Expose extended Garmin MCP wellness/body composition read tools (still read-only)
+                </label>
+                {{ info_hint('Extended Read-Only Tools', 'Unlocks additional non-mutating Garmin MCP tools (e.g.
+                hydration, body composition, gear, badges) beyond the curated default allowlist. Delete/upload/write
+                tools remain blocked.', 'Extended Garmin MCP tools hint', 'right') }}
+            </div>
+        </div>
+    </section>
+
+    <!-- 2. Provider Connections -->
+    <div class="grid grid-cols-1 lg:grid-cols-2 gap-6">
+        <!-- Garmin Connect & Personal API -->
+        <section id="garmin-provider-card"
+            class="bg-white dark:bg-gray-800 rounded-xl border border-gray-200 dark:border-gray-700 p-6 space-y-5 transition-colors">
+            <div class="flex items-start justify-between gap-3">
+                <div class="flex items-start gap-3 min-w-0">
+                    <input id="garmin-enabled" type="checkbox" aria-label="Enable Garmin Sync"
+                        class="mt-1.5 h-4 w-4 rounded border-gray-300 dark:border-gray-600 text-orange-600 focus:ring-orange-500 cursor-pointer flex-shrink-0">
+                    <img src="{{ url_for('static', filename='icons/garmin.svg') }}" alt="Garmin logo"
+                        class="mt-0.5 h-7 w-7 flex-shrink-0" width="28" height="28">
+                    <div class="min-w-0">
+                        <h2 class="text-lg font-semibold text-gray-900 dark:text-gray-100">
+                            <label for="garmin-enabled" class="cursor-pointer select-none">Garmin Connection</label>
+                        </h2>
+                        <p class="text-xs text-gray-500 dark:text-gray-400">AES-256-GCM encrypted credentials &amp;
+                            tokens stored in PostgreSQL/MySQL/Firebird.</p>
+                    </div>
+                </div>
+                <div class="flex flex-wrap items-center justify-end gap-1.5 flex-shrink-0">
+                    <span id="garmin-enabled-pill"
+                        class="px-2 py-0.5 rounded-full text-[11px] font-semibold bg-gray-100 dark:bg-gray-700 text-gray-600 dark:text-gray-300">Checking...</span>
+                    <span id="garmin-conn-badge"
+                        class="px-2.5 py-1 rounded-full text-xs font-semibold bg-gray-100 dark:bg-gray-700 text-gray-700 dark:text-gray-300 flex-shrink-0">Checking...</span>
+                </div>
+            </div>
+
+            <div id="garmin-card-body" class="space-y-5 transition-opacity">
+                <div id="garmin-token-status-box"
+                    class="hidden rounded-lg border border-gray-200 dark:border-gray-700 bg-gray-50 dark:bg-gray-900/40 p-3 text-xs space-y-1.5">
+                    <div class="font-semibold text-gray-800 dark:text-gray-200">Token Validity &amp; Session Expiration
+                    </div>
+                    <div id="garmin-token-status-lines" class="space-y-1 text-gray-600 dark:text-gray-300"></div>
+                </div>
+
+                <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                    <div class="inline-flex items-center gap-1.5">
+                        <label for="garmin-official-enabled"
+                            class="inline-flex items-center gap-2 text-xs font-medium text-gray-700 dark:text-gray-300 cursor-pointer">
+                            <input id="garmin-official-enabled" type="checkbox"
+                                class="h-4 w-4 rounded border-gray-300 dark:border-gray-600 text-orange-600">
+                            Personal API (Primary)
+                        </label>
+                        {{ info_hint('Official Personal API', 'Preferred ingestion source when configured with Garmin
+                        Health API OAuth2 credentials. Unofficial Connect remains required for raw FIT download/upload
+                        and Garmin MCP.', 'Personal API hint') }}
+                    </div>
+                    <div class="inline-flex items-center gap-1.5">
+                        <label for="garmin-unofficial-enabled"
+                            class="inline-flex items-center gap-2 text-xs font-medium text-gray-700 dark:text-gray-300 cursor-pointer">
+                            <input id="garmin-unofficial-enabled" type="checkbox"
+                                class="h-4 w-4 rounded border-gray-300 dark:border-gray-600 text-orange-600">
+                            Unofficial Connect
+                        </label>
+                        {{ info_hint('Unofficial Connect Session', 'Uses encrypted Garmin Connect OAuth1/OAuth2 session
+                        tokens (MFA-supported) to fetch raw FIT streams, push missing FIT activities, and power Garmin
+                        MCP.', 'Unofficial Connect hint', 'right') }}
+                    </div>
+                </div>
+
+                <div class="border-t border-gray-200 dark:border-gray-700 pt-4 space-y-3">
+                    <h3 class="text-sm font-semibold text-gray-800 dark:text-gray-200">Unofficial Garmin Connect Login
+                        &amp; MFA</h3>
+                    <div class="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                        <div>
+                            <label for="garmin-domain"
+                                class="block text-xs font-medium text-gray-700 dark:text-gray-300 mb-1">Region
+                                Domain</label>
+                            <select id="garmin-domain"
+                                class="w-full h-9 px-2.5 rounded-lg border border-gray-300 dark:border-gray-600 bg-white dark:bg-gray-700 text-xs text-gray-900 dark:text-gray-100">
+                                <option value="garmin.com">Global (garmin.com)</option>
+                                <option value="garmin.cn">China (garmin.cn)</option>
+                            </select>
+                        </div>
+                        <div>
+                            <label for="garmin-email"
+                                class="block text-xs font-medium text-gray-700 dark:text-gray-300 mb-1">Connect
+                                Email</label>
+                            <input id="garmin-email" type="email" autocomplete="off" placeholder="user@example.com"
+                                class="w-full h-9 px-2.5 rounded-lg border border-gray-300 dark:border-gray-600 bg-white dark:bg-gray-700 text-xs text-gray-900 dark:text-gray-100">
+                        </div>
+                        <div>
+                            <div class="flex items-center justify-between gap-1 mb-1">
+                                <label for="garmin-password"
+                                    class="block text-xs font-medium text-gray-700 dark:text-gray-300">Connect
+                                    Password</label>
+                                <span id="garmin-password-saved-badge"
+                                    class="hidden text-[10px] font-semibold text-emerald-700 dark:text-emerald-300">Saved</span>
+                            </div>
+                            <input id="garmin-password" type="password" autocomplete="new-password"
+                                placeholder="••••••••"
+                                class="w-full h-9 px-2.5 rounded-lg border border-gray-300 dark:border-gray-600 bg-white dark:bg-gray-700 text-xs text-gray-900 dark:text-gray-100">
+                        </div>
+                    </div>
+                    <div id="garmin-mfa-box"
+                        class="hidden rounded-lg border border-amber-300 dark:border-amber-700 bg-amber-50 dark:bg-amber-950/30 p-3 space-y-2">
+                        <p class="text-xs font-medium text-amber-900 dark:text-amber-200">Garmin Connect requested
+                            Multi-Factor Authentication. Enter the verification code:</p>
+                        <div class="flex items-center gap-2">
+                            <label for="garmin-mfa-code" class="sr-only">MFA Verification Code</label>
+                            <input id="garmin-mfa-code" type="text" placeholder="123456"
+                                class="h-9 px-2.5 rounded-lg border border-gray-300 dark:border-gray-600 bg-white dark:bg-gray-700 text-xs text-gray-900 dark:text-gray-100 w-40">
+                            <button id="btn-garmin-mfa-submit" type="button"
+                                class="px-3 py-2 rounded-lg bg-amber-600 hover:bg-amber-700 text-white text-xs font-medium">Verify
+                                MFA</button>
+                        </div>
+                    </div>
+                    <div class="flex flex-wrap items-center gap-2">
+                        <button id="btn-garmin-connect-login" type="button"
+                            class="px-3 py-1.5 rounded-lg bg-sky-600 hover:bg-sky-700 text-white text-xs font-medium transition">Connect
+                            Garmin Account</button>
+                        <button id="btn-garmin-test" type="button"
+                            class="px-3 py-1.5 rounded-lg border border-gray-300 dark:border-gray-600 text-xs font-medium text-gray-700 dark:text-gray-200 hover:bg-gray-50 dark:hover:bg-gray-700">Test
+                            Connection</button>
+                        <button id="btn-garmin-disconnect" type="button"
+                            class="px-3 py-1.5 rounded-lg border border-red-300 dark:border-red-700 text-xs font-medium text-red-700 dark:text-red-300 hover:bg-red-50 dark:hover:bg-red-950/30">Disconnect</button>
+                    </div>
+                </div>
+
+                <div class="border-t border-gray-200 dark:border-gray-700 pt-4 space-y-3">
+                    <h3 class="text-sm font-semibold text-gray-800 dark:text-gray-200">Garmin Schedule &amp;
+                        Reconciliation</h3>
+                    <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                        <div>
+                            <div class="flex items-center gap-1.5 mb-1">
+                                <label for="garmin-cron"
+                                    class="block text-xs font-medium text-gray-700 dark:text-gray-300">Garmin Sync Cron
+                                    (5-field)</label>
+                                {{ info_hint('5-Field Cron Expression', 'Standard UTC/local scheduler pattern: "min hour
+                                day month weekday". Examples: "*/15 * * * *" runs every 15 minutes, "0 */2 * * *" every
+                                2 hours, "30 6 * * *" daily at 06:30.', 'Garmin Sync Cron hint') }}
+                            </div>
+                            <input id="garmin-cron" type="text" placeholder="*/15 * * * *"
+                                class="w-full h-9 px-2.5 rounded-lg border border-gray-300 dark:border-gray-600 bg-white dark:bg-gray-700 font-mono text-xs text-gray-900 dark:text-gray-100">
+                        </div>
+                        <div>
+                            <div class="flex items-center gap-1.5 mb-1">
+                                <label for="garmin-recon-days"
+                                    class="block text-xs font-medium text-gray-700 dark:text-gray-300">Garmin
+                                    Reconciliation Window (days)</label>
+                                {{ info_hint('Garmin Reconciliation Window', 'How many recent days (1–3650, default 30)
+                                Kinetiqo re-scans during full reconciliation to detect edited titles/descriptions,
+                                missing FIT files, or deleted activities.', 'Garmin Reconciliation Window hint',
+                                'right') }}
+                            </div>
+                            <input id="garmin-recon-days" type="number" min="1" max="3650"
+                                class="w-full h-9 px-2.5 rounded-lg border border-gray-300 dark:border-gray-600 bg-white dark:bg-gray-700 text-xs text-gray-900 dark:text-gray-100">
+                        </div>
+                    </div>
+                </div>
+
+                <div class="border-t border-gray-200 dark:border-gray-700 pt-4 space-y-3">
+                    <div class="flex items-center gap-1.5">
+                        <h3 class="text-sm font-semibold text-gray-800 dark:text-gray-200">Official Garmin Personal API
+                            Token</h3>
+                        {{ info_hint('Official Personal API Tokens', 'Optional OAuth2 tokens for Garmin
+                        Health/Wellness/Activity Partner APIs. Leave empty if you only use Garmin Connect SSO login
+                        above.', 'Official Garmin Personal API hint') }}
+                    </div>
+                    <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                        <div>
+                            <div class="flex items-center justify-between gap-1 mb-1">
+                                <label for="garmin-personal-access"
+                                    class="block text-xs font-medium text-gray-700 dark:text-gray-300">Personal API
+                                    Access Token</label>
+                                <span id="garmin-personal-access-saved-badge"
+                                    class="hidden text-[10px] font-semibold text-emerald-700 dark:text-emerald-300">Saved</span>
+                            </div>
+                            <input id="garmin-personal-access" type="password" autocomplete="new-password"
+                                placeholder="Optional OAuth2 Bearer Token"
+                                class="w-full h-9 px-2.5 rounded-lg border border-gray-300 dark:border-gray-600 bg-white dark:bg-gray-700 text-xs text-gray-900 dark:text-gray-100">
+                        </div>
+                        <div>
+                            <div class="flex items-center justify-between gap-1 mb-1">
+                                <label for="garmin-personal-refresh"
+                                    class="block text-xs font-medium text-gray-700 dark:text-gray-300">Personal API
+                                    Refresh Token</label>
+                                <span id="garmin-personal-refresh-saved-badge"
+                                    class="hidden text-[10px] font-semibold text-emerald-700 dark:text-emerald-300">Saved</span>
+                            </div>
+                            <input id="garmin-personal-refresh" type="password" autocomplete="new-password"
+                                placeholder="Optional Refresh Token"
+                                class="w-full h-9 px-2.5 rounded-lg border border-gray-300 dark:border-gray-600 bg-white dark:bg-gray-700 text-xs text-gray-900 dark:text-gray-100">
+                        </div>
+                    </div>
+                    <div class="flex flex-wrap items-center gap-2">
+                        <button id="btn-garmin-personal-save" type="button"
+                            class="px-3 py-1.5 rounded-lg border border-gray-300 dark:border-gray-600 text-xs font-medium text-gray-700 dark:text-gray-200 hover:bg-gray-50 dark:hover:bg-gray-700">Save
+                            Personal API Credentials</button>
+                        <button id="btn-garmin-personal-clear" type="button"
+                            class="hidden px-3 py-1.5 rounded-lg border border-red-300 dark:border-red-700 text-xs font-medium text-red-700 dark:text-red-300 hover:bg-red-50 dark:hover:bg-red-900/30">Clear
+                            Personal API Token</button>
+                    </div>
+                </div>
+            </div>
+        </section>
+
+        <!-- Strava Read-Only Integration -->
+        <section id="strava-provider-card"
+            class="bg-white dark:bg-gray-800 rounded-xl border border-gray-200 dark:border-gray-700 p-6 space-y-4 transition-colors">
+            <div class="flex items-start justify-between gap-3">
+                <div class="flex items-start gap-3 min-w-0">
+                    <input id="strava-enabled" type="checkbox" aria-label="Enable Strava -> Kinetiqo Synchronization"
+                        class="mt-1.5 h-4 w-4 rounded border-gray-300 dark:border-gray-600 text-orange-600 focus:ring-orange-500 cursor-pointer flex-shrink-0">
+                    <img src="{{ url_for('static', filename='icons/strava.svg') }}" alt="Strava logo"
+                        class="mt-0.5 h-7 w-7 flex-shrink-0" width="28" height="28">
+                    <div class="min-w-0">
+                        <h2 class="text-lg font-semibold text-gray-900 dark:text-gray-100">
+                            <label for="strava-enabled" class="cursor-pointer select-none">Strava Connection (Read-Only
+                                Ingestion)</label>
+                        </h2>
+                        <p class="text-xs text-gray-500 dark:text-gray-400">One-way ingestion into Kinetiqo; Kinetiqo
+                            never bridges Garmin activities back to Strava.</p>
+                    </div>
+                </div>
+                <div class="flex flex-wrap items-center justify-end gap-1.5 flex-shrink-0">
+                    <span id="strava-enabled-pill"
+                        class="px-2 py-0.5 rounded-full text-[11px] font-semibold bg-gray-100 dark:bg-gray-700 text-gray-600 dark:text-gray-300">Checking...</span>
+                    <span id="strava-conn-badge"
+                        class="px-2.5 py-1 rounded-full text-xs font-semibold bg-gray-100 dark:bg-gray-700 text-gray-700 dark:text-gray-300 flex-shrink-0">Checking...</span>
+                </div>
+            </div>
+
+            <div id="strava-card-body" class="space-y-4 transition-opacity">
+                <div
+                    class="rounded-lg border border-amber-200 dark:border-amber-800 bg-amber-50/70 dark:bg-amber-950/30 p-3 text-xs text-amber-900 dark:text-amber-200 space-y-1">
+                    <p class="font-semibold">Strava API Policy &amp; Non-Re-Publication Notice</p>
+                    <p>Enabling Strava synchronization for new setups requires acknowledging Strava API terms regarding
+                        local archiving and single-direction ingestion into your private warehouse.</p>
+                </div>
+
+                <div class="space-y-2">
+                    <label for="strava-ack-checkbox"
+                        class="flex items-start gap-2 text-xs text-gray-700 dark:text-gray-300 cursor-pointer">
+                        <input id="strava-ack-checkbox" type="checkbox"
+                            class="mt-0.5 h-4 w-4 rounded border-gray-300 dark:border-gray-600 text-orange-600">
+                        <span>I acknowledge the Strava API terms and understand Strava sync is strictly read-only into
+                            Kinetiqo.</span>
+                    </label>
+                </div>
+
+                <div class="border-t border-gray-200 dark:border-gray-700 pt-4 space-y-3">
+                    <div class="flex flex-wrap items-center justify-between gap-2">
+                        <div>
+                            <h3 class="text-sm font-semibold text-gray-800 dark:text-gray-200">Authorization &amp;
+                                Athlete Profile</h3>
+                            <p class="text-xs text-gray-500 dark:text-gray-400">Manage Strava API OAuth connection and
+                                manual athlete profile synchronization.</p>
+                        </div>
+                        <span id="status-profile-sync"
+                            class="text-xs font-medium opacity-0 transition-opacity duration-300"></span>
+                    </div>
+                    <div class="flex flex-wrap items-center justify-between gap-3">
+                        <p class="flex items-start gap-1.5 text-xs text-gray-500 dark:text-gray-400 max-w-xl">
+                            <svg xmlns="http://www.w3.org/2000/svg"
+                                class="mt-0.5 h-3.5 w-3.5 shrink-0 text-gray-500 dark:text-gray-400" viewBox="0 0 18 18"
+                                fill="none" aria-hidden="true">
+                                <circle cx="9" cy="9" r="7" stroke="currentColor" stroke-width="1.5" />
+                                <path d="M9 8v4m0-7h.01" stroke="currentColor" stroke-width="1.5"
+                                    stroke-linecap="round" />
+                            </svg>
+                            <span>
+                                Need to refresh your Strava authorization? Reconnecting requests <code
+                                    class="px-1 py-0.5 rounded bg-gray-100 dark:bg-gray-700">profile:read_all</code> so
+                                the app can read your profile details, and <code
+                                    class="px-1 py-0.5 rounded bg-gray-100 dark:bg-gray-700">activity:write</code> so
+                                <code class="px-1 py-0.5 rounded bg-gray-100 dark:bg-gray-700">UPDATE_STRAVA_*</code>
+                                can update activity descriptions.
+                            </span>
+                        </p>
+                        <div class="flex flex-wrap items-center gap-2">
+                            <button id="btn-sync-profile" type="button"
+                                class="inline-flex items-center justify-center gap-2 px-3 py-1.5 rounded-lg bg-sky-600 hover:bg-sky-700 text-white text-xs font-medium shadow-sm transition whitespace-nowrap min-w-[120px]">
+                                <span class="inline-flex h-5 w-5 items-center justify-center rounded-full bg-white/20"
+                                    aria-hidden="true">
+                                    <svg xmlns="http://www.w3.org/2000/svg" class="h-3.5 w-3.5" viewBox="0 0 32 32"
+                                        fill="currentColor">
+                                        <path
+                                            d="M29 8h-4c1.735 1.999 2.497 4.328 2.497 7.001-.001 2.94-1.145 5.701-3.222 7.778-2.145 2.145-4.963 3.217-7.78 3.217H16V22h.495c1.793 0 3.587-.685 4.952-2.05 1.322-1.322 2.05-3.08 2.05-4.95.001-1.569-.551-2.78-1.497-4v4h-4l.033-11H29V8ZM15.505 9.996H16V6h-.495c-2.818 0-5.635 1.072-7.78 3.217-2.077 2.077-3.221 4.839-3.222 7.778 0 2.672.762 5.002 2.497 7.001H3v4h11V17h-4v3.996c-.946-1.22-1.497-2.431-1.497-4 0-1.87.729-3.629 2.05-4.95 1.365-1.366 3.159-2.051 4.952-2.05Z" />
+                                    </svg>
+                                </span>
+                                <span>Sync Profile</span>
+                            </button>
+                            <a href="{{ url_for('strava_reconnect') }}"
+                                class="inline-flex items-center justify-center gap-2 px-3 py-1.5 rounded-lg bg-orange-500 hover:bg-orange-600 text-white text-xs font-medium transition whitespace-nowrap">
+                                <svg xmlns="http://www.w3.org/2000/svg" class="h-4 w-4 shrink-0" viewBox="0 0 64 64"
+                                    aria-hidden="true">
+                                    <path d="M41.03 47.852l-5.572-10.976h-8.172L41.03 64l13.736-27.124h-8.18"
+                                        fill="#f9b797" />
+                                    <path d="M27.898 21.944l7.564 14.928h11.124L27.898 0 9.234 36.876H20.35"
+                                        fill="#f05222" />
+                                </svg>
+                                Reconnect with Strava
+                            </a>
+                        </div>
+                    </div>
+                    <div id="athlete-profile-summary"
+                        class="text-xs text-gray-500 dark:text-gray-400 p-3 rounded-xl border border-gray-200 dark:border-gray-700 bg-gray-50 dark:bg-gray-900/50 flex flex-wrap items-center justify-between gap-3">
+                        <div class="flex items-center gap-4">
+                            <span>Athlete: <strong id="athlete-summary-name"
+                                    class="font-medium text-gray-800 dark:text-gray-200">—</strong></span>
+                            <span>Weight: <strong id="athlete-summary-weight"
+                                    class="font-medium text-gray-800 dark:text-gray-200">—</strong></span>
+                        </div>
+                        <a href="{{ url_for('profile_page') }}"
+                            class="inline-flex items-center gap-1.5 rounded-lg bg-blue-600 hover:bg-blue-700 px-3 py-1.5 text-xs font-semibold text-white shadow-sm transition">
+                            <svg xmlns="http://www.w3.org/2000/svg" class="h-3.5 w-3.5" fill="none" viewBox="0 0 24 24"
+                                stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"
+                                aria-hidden="true">
+                                <path d="m16 4 4 4M4 20l4-.8L19 8a2.1 2.1 0 0 0-3-3L5 16l-1 4Z" />
+                            </svg>
+                            Edit profile and FTP
+                        </a>
+                    </div>
+                </div>
+
+                <div class="border-t border-gray-200 dark:border-gray-700 pt-4 space-y-3">
+                    <h3 class="text-sm font-semibold text-gray-800 dark:text-gray-200">Strava Schedule &amp;
+                        Reconciliation</h3>
+                    <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                        <div>
+                            <div class="flex items-center gap-1.5 mb-1">
+                                <label for="strava-cron"
+                                    class="block text-xs font-medium text-gray-700 dark:text-gray-300">Strava Sync Cron
+                                    (5-field)</label>
+                                {{ info_hint('5-Field Cron Expression', 'How often Kinetiqo polls Strava for new
+                                activities: "min hour day month weekday". Default "*/15 * * * *" checks every 15 minutes
+                                within Strava API rate limits.', 'Strava Sync Cron hint') }}
+                            </div>
+                            <input id="strava-cron" type="text" placeholder="*/15 * * * *"
+                                class="w-full h-9 px-2.5 rounded-lg border border-gray-300 dark:border-gray-600 bg-white dark:bg-gray-700 font-mono text-xs text-gray-900 dark:text-gray-100">
+                        </div>
+                        <div>
+                            <div class="flex items-center gap-1.5 mb-1">
+                                <label for="strava-recon-days"
+                                    class="block text-xs font-medium text-gray-700 dark:text-gray-300">Strava
+                                    Reconciliation Window (days)</label>
+                                {{ info_hint('Strava Reconciliation Window', 'Number of past days (1–3650, default 30)
+                                re-inspected during full reconciliation to pull late Strava edits/missing streams and
+                                link existing workouts with Garmin.', 'Strava Reconciliation Window hint', 'right') }}
+                            </div>
+                            <input id="strava-recon-days" type="number" min="1" max="3650"
+                                class="w-full h-9 px-2.5 rounded-lg border border-gray-300 dark:border-gray-600 bg-white dark:bg-gray-700 text-xs text-gray-900 dark:text-gray-100">
+                        </div>
+                    </div>
+                </div>
+            </div>
+        </section>
+    </div>
+
+    <!-- 2b. Sync Order (Two-Column Workflow Builder) -->
+    <section id="sync-order-card"
+        class="sync-order-panel rounded-xl border border-gray-200 dark:border-zinc-700 p-6 space-y-4">
+        <div class="flex flex-wrap items-center justify-between gap-2">
+            <div>
+                <div class="flex items-center gap-2">
+                    <h2 class="text-lg font-semibold text-gray-900 dark:text-gray-100">Sync Order</h2>
+                    {{ info_hint('Sync Order Workflow', 'Drag enabled actions between Available Actions (right) and
+                    Active Workflow (left), and order active steps from top to bottom. Deactivated steps (such as
+                    Weather without VISUAL_CROSSING_API_KEY, disabled Strava, or disconnected Garmin) automatically move
+                    to Available Actions. Changes save automatically to your profile.', 'Sync Order hint') }}
+                    <span id="status-sync-order"
+                        class="text-xs font-medium text-green-600 dark:text-green-400 opacity-0 transition-opacity duration-300">Saved
+                        ✓</span>
+                </div>
+                <p class="text-xs text-gray-500 dark:text-gray-400">
+                    Order active sync steps from top to bottom on the left. Drag steps to the right column to skip them,
+                    or drag from right to left to activate.
+                </p>
+            </div>
+        </div>
+
+        <div class="grid grid-cols-1 lg:grid-cols-2 gap-5">
+            <!-- Left Column: Active Workflow (Top -> Bottom) -->
+            <div class="space-y-2">
+                <div class="flex items-center justify-between">
+                    <h3 class="text-xs font-semibold uppercase tracking-wider text-gray-700 dark:text-gray-300">Active
+                        Workflow</h3>
+                    <span class="text-[11px] text-gray-500 dark:text-gray-400">Runs top → bottom</span>
+                </div>
+                <div id="sync-order-active-list"
+                    class="sync-order-dropzone sync-order-flow-list flex flex-col min-h-[200px] rounded-xl border border-dashed"
+                    role="list" aria-label="Active sync workflow order">
+                    <div id="sync-order-active-empty"
+                        class="hidden text-center py-8 text-xs text-gray-500 dark:text-gray-400 select-none">
+                        Drag enabled actions from the right column here to build your sync workflow.
+                    </div>
+
+                    <div data-direction="garmin_to_kinetiqo" role="listitem"
+                        class="sync-order-item group rounded-xl border p-3 flex items-center justify-between gap-3 cursor-move transition-all select-none">
+                        <div class="flex items-center gap-2.5 min-w-0">
+                            <span class="sync-order-grip text-gray-400 dark:text-gray-400 flex-shrink-0"
+                                aria-hidden="true" title="Drag to reorder">
+                                <svg class="h-4 w-4" fill="currentColor" viewBox="0 0 20 20">
+                                    <path
+                                        d="M7 4a1.5 1.5 0 11-3 0 1.5 1.5 0 013 0zm0 6a1.5 1.5 0 11-3 0 1.5 1.5 0 013 0zm0 6a1.5 1.5 0 11-3 0 1.5 1.5 0 013 0zm9-12a1.5 1.5 0 11-3 0 1.5 1.5 0 013 0zm0 6a1.5 1.5 0 11-3 0 1.5 1.5 0 013 0zm0 6a1.5 1.5 0 11-3 0 1.5 1.5 0 013 0z" />
+                                </svg>
+                            </span>
+                            <span
+                                class="sync-order-step-badge inline-flex items-center justify-center h-6 w-6 rounded-full text-xs font-bold bg-emerald-600 text-white flex-shrink-0">1</span>
+                            <div class="flex items-center gap-1.5 flex-shrink-0">
+                                <img src="{{ url_for('static', filename='icons/garmin.svg') }}" alt="Garmin logo"
+                                    class="h-6 w-6 flex-shrink-0" width="24" height="24">
+                                <svg class="h-4 w-4 text-emerald-600 dark:text-emerald-400 flex-shrink-0" fill="none"
+                                    viewBox="0 0 24 24" stroke="currentColor" aria-hidden="true">
+                                    <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2"
+                                        d="M13 7l5 5m0 0l-5 5m5-5H6" />
+                                </svg>
+                                <img src="{{ url_for('static', filename='img/kinetiqo_logo.png') }}" alt="Kinetiqo logo"
+                                    class="h-6 w-6 rounded flex-shrink-0" width="24" height="24">
+                            </div>
+                            <div class="min-w-0">
+                                <div class="text-sm font-semibold truncate">Garmin → Kinetiqo</div>
+                                <div class="sync-order-detail text-[11px] text-gray-500 dark:text-gray-400 truncate">
+                                    Imports Garmin activities &amp; FIT streams</div>
+                            </div>
+                        </div>
+                        <div class="flex items-center gap-1.5 flex-shrink-0">
+                            <span
+                                class="sync-order-status-pill px-2 py-0.5 rounded-full text-[11px] font-semibold bg-gray-200 dark:bg-zinc-700 text-gray-700 dark:text-gray-200">Checking...</span>
+                            <button type="button"
+                                class="sync-order-action-btn sync-order-move-up p-1 rounded border disabled:opacity-30 disabled:cursor-not-allowed"
+                                aria-label="Move Garmin to Kinetiqo up" title="Move up">
+                                <svg class="h-3.5 w-3.5" fill="none" viewBox="0 0 24 24" stroke="currentColor"
+                                    aria-hidden="true">
+                                    <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2"
+                                        d="M5 15l7-7 7 7" />
+                                </svg>
+                            </button>
+                            <button type="button"
+                                class="sync-order-action-btn sync-order-move-down p-1 rounded border disabled:opacity-30 disabled:cursor-not-allowed"
+                                aria-label="Move Garmin to Kinetiqo down" title="Move down">
+                                <svg class="h-3.5 w-3.5" fill="none" viewBox="0 0 24 24" stroke="currentColor"
+                                    aria-hidden="true">
+                                    <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2"
+                                        d="M19 9l-7 7-7-7" />
+                                </svg>
+                            </button>
+                            <button type="button" class="sync-order-action-btn sync-order-deactivate p-1 rounded border"
+                                aria-label="Move Garmin to Kinetiqo to Available Actions"
+                                title="Remove from active workflow">
+                                <svg class="h-3.5 w-3.5" fill="none" viewBox="0 0 24 24" stroke="currentColor"
+                                    aria-hidden="true">
+                                    <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2"
+                                        d="M13 7l5 5m0 0l-5 5m5-5H6" />
+                                </svg>
+                            </button>
+                            <button type="button"
+                                class="sync-order-action-btn sync-order-activate hidden p-1 rounded border disabled:opacity-30 disabled:cursor-not-allowed"
+                                aria-label="Add Garmin to Kinetiqo to Active Workflow" title="Add to active workflow">
+                                <svg class="h-3.5 w-3.5" fill="none" viewBox="0 0 24 24" stroke="currentColor"
+                                    aria-hidden="true">
+                                    <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2"
+                                        d="M11 17l-5-5m0 0l5-5m-5 5h12" />
+                                </svg>
+                            </button>
+                        </div>
+                    </div>
+
+                    <div data-direction="strava_to_kinetiqo" role="listitem"
+                        class="sync-order-item group rounded-xl border p-3 flex items-center justify-between gap-3 cursor-move transition-all select-none">
+                        <div class="flex items-center gap-2.5 min-w-0">
+                            <span class="sync-order-grip text-gray-400 dark:text-gray-400 flex-shrink-0"
+                                aria-hidden="true" title="Drag to reorder">
+                                <svg class="h-4 w-4" fill="currentColor" viewBox="0 0 20 20">
+                                    <path
+                                        d="M7 4a1.5 1.5 0 11-3 0 1.5 1.5 0 013 0zm0 6a1.5 1.5 0 11-3 0 1.5 1.5 0 013 0zm0 6a1.5 1.5 0 11-3 0 1.5 1.5 0 013 0zm9-12a1.5 1.5 0 11-3 0 1.5 1.5 0 013 0zm0 6a1.5 1.5 0 11-3 0 1.5 1.5 0 013 0zm0 6a1.5 1.5 0 11-3 0 1.5 1.5 0 013 0z" />
+                                </svg>
+                            </span>
+                            <span
+                                class="sync-order-step-badge inline-flex items-center justify-center h-6 w-6 rounded-full text-xs font-bold bg-orange-600 text-white flex-shrink-0">2</span>
+                            <div class="flex items-center gap-1.5 flex-shrink-0">
+                                <img src="{{ url_for('static', filename='icons/strava.svg') }}" alt="Strava logo"
+                                    class="h-6 w-6 flex-shrink-0" width="24" height="24">
+                                <svg class="h-4 w-4 text-orange-600 dark:text-orange-400 flex-shrink-0" fill="none"
+                                    viewBox="0 0 24 24" stroke="currentColor" aria-hidden="true">
+                                    <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2"
+                                        d="M13 7l5 5m0 0l-5 5m5-5H6" />
+                                </svg>
+                                <img src="{{ url_for('static', filename='img/kinetiqo_logo.png') }}" alt="Kinetiqo logo"
+                                    class="h-6 w-6 rounded flex-shrink-0" width="24" height="24">
+                            </div>
+                            <div class="min-w-0">
+                                <div class="text-sm font-semibold truncate">Strava → Kinetiqo</div>
+                                <div class="sync-order-detail text-[11px] text-gray-500 dark:text-gray-400 truncate">
+                                    Downloads activities &amp; streams into Kinetiqo</div>
+                            </div>
+                        </div>
+                        <div class="flex items-center gap-1.5 flex-shrink-0">
+                            <span
+                                class="sync-order-status-pill px-2 py-0.5 rounded-full text-[11px] font-semibold bg-gray-200 dark:bg-zinc-700 text-gray-700 dark:text-gray-200">Checking...</span>
+                            <button type="button"
+                                class="sync-order-action-btn sync-order-move-up p-1 rounded border disabled:opacity-30 disabled:cursor-not-allowed"
+                                aria-label="Move Strava to Kinetiqo up" title="Move up">
+                                <svg class="h-3.5 w-3.5" fill="none" viewBox="0 0 24 24" stroke="currentColor"
+                                    aria-hidden="true">
+                                    <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2"
+                                        d="M5 15l7-7 7 7" />
+                                </svg>
+                            </button>
+                            <button type="button"
+                                class="sync-order-action-btn sync-order-move-down p-1 rounded border disabled:opacity-30 disabled:cursor-not-allowed"
+                                aria-label="Move Strava to Kinetiqo down" title="Move down">
+                                <svg class="h-3.5 w-3.5" fill="none" viewBox="0 0 24 24" stroke="currentColor"
+                                    aria-hidden="true">
+                                    <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2"
+                                        d="M19 9l-7 7-7-7" />
+                                </svg>
+                            </button>
+                            <button type="button" class="sync-order-action-btn sync-order-deactivate p-1 rounded border"
+                                aria-label="Move Strava to Kinetiqo to Available Actions"
+                                title="Remove from active workflow">
+                                <svg class="h-3.5 w-3.5" fill="none" viewBox="0 0 24 24" stroke="currentColor"
+                                    aria-hidden="true">
+                                    <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2"
+                                        d="M13 7l5 5m0 0l-5 5m5-5H6" />
+                                </svg>
+                            </button>
+                            <button type="button"
+                                class="sync-order-action-btn sync-order-activate hidden p-1 rounded border disabled:opacity-30 disabled:cursor-not-allowed"
+                                aria-label="Add Strava to Kinetiqo to Active Workflow" title="Add to active workflow">
+                                <svg class="h-3.5 w-3.5" fill="none" viewBox="0 0 24 24" stroke="currentColor"
+                                    aria-hidden="true">
+                                    <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2"
+                                        d="M11 17l-5-5m0 0l5-5m-5 5h12" />
+                                </svg>
+                            </button>
+                        </div>
+                    </div>
+
+                    <div data-direction="kinetiqo_to_garmin" role="listitem"
+                        class="sync-order-item group rounded-xl border p-3 flex items-center justify-between gap-3 cursor-move transition-all select-none">
+                        <div class="flex items-center gap-2.5 min-w-0">
+                            <span class="sync-order-grip text-gray-400 dark:text-gray-400 flex-shrink-0"
+                                aria-hidden="true" title="Drag to reorder">
+                                <svg class="h-4 w-4" fill="currentColor" viewBox="0 0 20 20">
+                                    <path
+                                        d="M7 4a1.5 1.5 0 11-3 0 1.5 1.5 0 013 0zm0 6a1.5 1.5 0 11-3 0 1.5 1.5 0 013 0zm0 6a1.5 1.5 0 11-3 0 1.5 1.5 0 013 0zm9-12a1.5 1.5 0 11-3 0 1.5 1.5 0 013 0zm0 6a1.5 1.5 0 11-3 0 1.5 1.5 0 013 0zm0 6a1.5 1.5 0 11-3 0 1.5 1.5 0 013 0z" />
+                                </svg>
+                            </span>
+                            <span
+                                class="sync-order-step-badge inline-flex items-center justify-center h-6 w-6 rounded-full text-xs font-bold bg-sky-600 text-white flex-shrink-0">3</span>
+                            <div class="flex items-center gap-1.5 flex-shrink-0">
+                                <img src="{{ url_for('static', filename='img/kinetiqo_logo.png') }}" alt="Kinetiqo logo"
+                                    class="h-6 w-6 rounded flex-shrink-0" width="24" height="24">
+                                <svg class="h-4 w-4 text-sky-600 dark:text-sky-400 flex-shrink-0" fill="none"
+                                    viewBox="0 0 24 24" stroke="currentColor" aria-hidden="true">
+                                    <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2"
+                                        d="M13 7l5 5m0 0l-5 5m5-5H6" />
+                                </svg>
+                                <img src="{{ url_for('static', filename='icons/garmin.svg') }}" alt="Garmin logo"
+                                    class="h-6 w-6 flex-shrink-0" width="24" height="24">
+                            </div>
+                            <div class="min-w-0">
+                                <div class="text-sm font-semibold truncate">Kinetiqo → Garmin</div>
+                                <div class="sync-order-detail text-[11px] text-gray-500 dark:text-gray-400 truncate">
+                                    Uploads missing activities (latest first)</div>
+                            </div>
+                        </div>
+                        <div class="flex items-center gap-1.5 flex-shrink-0">
+                            <span
+                                class="sync-order-status-pill px-2 py-0.5 rounded-full text-[11px] font-semibold bg-gray-200 dark:bg-zinc-700 text-gray-700 dark:text-gray-200">Checking...</span>
+                            <button type="button"
+                                class="sync-order-action-btn sync-order-move-up p-1 rounded border disabled:opacity-30 disabled:cursor-not-allowed"
+                                aria-label="Move Kinetiqo to Garmin up" title="Move up">
+                                <svg class="h-3.5 w-3.5" fill="none" viewBox="0 0 24 24" stroke="currentColor"
+                                    aria-hidden="true">
+                                    <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2"
+                                        d="M5 15l7-7 7 7" />
+                                </svg>
+                            </button>
+                            <button type="button"
+                                class="sync-order-action-btn sync-order-move-down p-1 rounded border disabled:opacity-30 disabled:cursor-not-allowed"
+                                aria-label="Move Kinetiqo to Garmin down" title="Move down">
+                                <svg class="h-3.5 w-3.5" fill="none" viewBox="0 0 24 24" stroke="currentColor"
+                                    aria-hidden="true">
+                                    <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2"
+                                        d="M19 9l-7 7-7-7" />
+                                </svg>
+                            </button>
+                            <button type="button" class="sync-order-action-btn sync-order-deactivate p-1 rounded border"
+                                aria-label="Move Kinetiqo to Garmin to Available Actions"
+                                title="Remove from active workflow">
+                                <svg class="h-3.5 w-3.5" fill="none" viewBox="0 0 24 24" stroke="currentColor"
+                                    aria-hidden="true">
+                                    <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2"
+                                        d="M13 7l5 5m0 0l-5 5m5-5H6" />
+                                </svg>
+                            </button>
+                            <button type="button"
+                                class="sync-order-action-btn sync-order-activate hidden p-1 rounded border disabled:opacity-30 disabled:cursor-not-allowed"
+                                aria-label="Add Kinetiqo to Garmin to Active Workflow" title="Add to active workflow">
+                                <svg class="h-3.5 w-3.5" fill="none" viewBox="0 0 24 24" stroke="currentColor"
+                                    aria-hidden="true">
+                                    <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2"
+                                        d="M11 17l-5-5m0 0l5-5m-5 5h12" />
+                                </svg>
+                            </button>
+                        </div>
+                    </div>
+
+                    <div data-direction="add_weather_info" role="listitem"
+                        class="sync-order-item group rounded-xl border p-3 flex flex-col gap-2 cursor-move transition-all select-none">
+                        <div class="flex items-center justify-between gap-3">
+                            <div class="flex items-center gap-2.5 min-w-0">
+                                <span class="sync-order-grip text-gray-400 dark:text-gray-400 flex-shrink-0"
+                                    aria-hidden="true" title="Drag to reorder">
+                                    <svg class="h-4 w-4" fill="currentColor" viewBox="0 0 20 20">
+                                        <path
+                                            d="M7 4a1.5 1.5 0 11-3 0 1.5 1.5 0 013 0zm0 6a1.5 1.5 0 11-3 0 1.5 1.5 0 013 0zm0 6a1.5 1.5 0 11-3 0 1.5 1.5 0 013 0zm9-12a1.5 1.5 0 11-3 0 1.5 1.5 0 013 0zm0 6a1.5 1.5 0 11-3 0 1.5 1.5 0 013 0zm0 6a1.5 1.5 0 11-3 0 1.5 1.5 0 013 0z" />
+                                    </svg>
+                                </span>
+                                <span
+                                    class="sync-order-step-badge inline-flex items-center justify-center h-6 w-6 rounded-full text-xs font-bold bg-amber-500 text-white flex-shrink-0">4</span>
+                                <div class="flex items-center gap-1.5 flex-shrink-0">
+                                    <img src="{{ url_for('static', filename='img/visual_crossing_logo.png') }}"
+                                        alt="Visual Crossing logo" class="h-6 w-6 rounded flex-shrink-0" width="24"
+                                        height="24">
+                                    <svg class="h-4 w-4 text-amber-500 dark:text-amber-400 flex-shrink-0" fill="none"
+                                        viewBox="0 0 24 24" stroke="currentColor" aria-hidden="true">
+                                        <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2"
+                                            d="M13 7l5 5m0 0l-5 5m5-5H6" />
+                                    </svg>
+                                    <img src="{{ url_for('static', filename='img/kinetiqo_logo.png') }}"
+                                        alt="Kinetiqo logo" class="h-6 w-6 rounded flex-shrink-0" width="24"
+                                        height="24">
+                                </div>
+                                <div class="min-w-0">
+                                    <div class="text-sm font-semibold truncate">Add weather info</div>
+                                    <div
+                                        class="sync-order-detail text-[11px] text-gray-500 dark:text-gray-400 truncate">
+                                        Enriches outdoor GPS activities with weather</div>
+                                </div>
+                            </div>
+                            <div class="flex items-center gap-1.5 flex-shrink-0">
+                                <span
+                                    class="sync-order-status-pill px-2 py-0.5 rounded-full text-[11px] font-semibold bg-gray-200 dark:bg-zinc-700 text-gray-700 dark:text-gray-200">Checking...</span>
+                                <button type="button"
+                                    class="sync-order-action-btn sync-order-move-up p-1 rounded border disabled:opacity-30 disabled:cursor-not-allowed"
+                                    aria-label="Move Add weather info up" title="Move up">
+                                    <svg class="h-3.5 w-3.5" fill="none" viewBox="0 0 24 24" stroke="currentColor"
+                                        aria-hidden="true">
+                                        <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2"
+                                            d="M5 15l7-7 7 7" />
+                                    </svg>
+                                </button>
+                                <button type="button"
+                                    class="sync-order-action-btn sync-order-move-down p-1 rounded border disabled:opacity-30 disabled:cursor-not-allowed"
+                                    aria-label="Move Add weather info down" title="Move down">
+                                    <svg class="h-3.5 w-3.5" fill="none" viewBox="0 0 24 24" stroke="currentColor"
+                                        aria-hidden="true">
+                                        <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2"
+                                            d="M19 9l-7 7-7-7" />
+                                    </svg>
+                                </button>
+                                <button type="button"
+                                    class="sync-order-action-btn sync-order-deactivate p-1 rounded border"
+                                    aria-label="Move Add weather info to Available Actions"
+                                    title="Remove from active workflow">
+                                    <svg class="h-3.5 w-3.5" fill="none" viewBox="0 0 24 24" stroke="currentColor"
+                                        aria-hidden="true">
+                                        <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2"
+                                            d="M13 7l5 5m0 0l-5 5m5-5H6" />
+                                    </svg>
+                                </button>
+                                <button type="button"
+                                    class="sync-order-action-btn sync-order-activate hidden p-1 rounded border disabled:opacity-30 disabled:cursor-not-allowed"
+                                    aria-label="Add Add weather info to Active Workflow" title="Add to active workflow">
+                                    <svg class="h-3.5 w-3.5" fill="none" viewBox="0 0 24 24" stroke="currentColor"
+                                        aria-hidden="true">
+                                        <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2"
+                                            d="M11 17l-5-5m0 0l5-5m-5 5h12" />
+                                    </svg>
+                                </button>
+                            </div>
+                        </div>
+                        <div
+                            class="sync-step-options flex flex-wrap items-center gap-x-4 gap-y-1.5 pl-7 pt-0.5 cursor-default">
+                            <label for="opt-weather-skip-full"
+                                class="inline-flex items-center gap-1.5 text-xs text-gray-700 dark:text-gray-300 cursor-pointer"
+                                title="Protects your 1,000/day Visual Crossing quota by skipping weather during Full Sync.">
+                                <input id="opt-weather-skip-full" type="checkbox"
+                                    class="sync-step-option-input rounded border-gray-300 dark:border-gray-600 text-amber-500 focus:ring-amber-500 h-3.5 w-3.5"
+                                    data-step-option="add_weather_info.skip_on_full_sync" data-step-enabled="true"
+                                    aria-label="Skip weather enrichment on Full Sync" checked>
+                                <span>Skip on Full Sync</span>
+                            </label>
+                            <label for="opt-weather-resync"
+                                class="inline-flex items-center gap-1.5 text-xs text-gray-700 dark:text-gray-300 cursor-pointer"
+                                title="Replaces already stored weather data for eligible activities in this sync scope (default off).">
+                                <input id="opt-weather-resync" type="checkbox"
+                                    class="sync-step-option-input rounded border-gray-300 dark:border-gray-600 text-amber-500 focus:ring-amber-500 h-3.5 w-3.5"
+                                    data-step-option="add_weather_info.resync_weather" data-step-enabled="true"
+                                    aria-label="Overwrite cached weather">
+                                <span>Overwrite cached weather</span>
+                            </label>
+                        </div>
+                    </div>
+
+                    <div data-direction="run_agent" role="listitem"
+                        class="sync-order-item group rounded-xl border p-3 flex flex-col gap-2 cursor-move transition-all select-none">
+                        <div class="flex items-center justify-between gap-3">
+                            <div class="flex items-center gap-2.5 min-w-0">
+                                <span class="sync-order-grip text-gray-400 dark:text-gray-400 flex-shrink-0"
+                                    aria-hidden="true" title="Drag to reorder">
+                                    <svg class="h-4 w-4" fill="currentColor" viewBox="0 0 20 20">
+                                        <path
+                                            d="M7 4a1.5 1.5 0 11-3 0 1.5 1.5 0 013 0zm0 6a1.5 1.5 0 11-3 0 1.5 1.5 0 013 0zm0 6a1.5 1.5 0 11-3 0 1.5 1.5 0 013 0zm9-12a1.5 1.5 0 11-3 0 1.5 1.5 0 013 0zm0 6a1.5 1.5 0 11-3 0 1.5 1.5 0 013 0zm0 6a1.5 1.5 0 11-3 0 1.5 1.5 0 013 0z" />
+                                    </svg>
+                                </span>
+                                <span
+                                    class="sync-order-step-badge inline-flex items-center justify-center h-6 w-6 rounded-full text-xs font-bold bg-purple-600 text-white flex-shrink-0">5</span>
+                                <div class="flex items-center gap-1.5 flex-shrink-0">
+                                    <span
+                                        class="inline-flex items-center justify-center h-6 w-6 rounded bg-purple-100 dark:bg-purple-900/50 text-purple-600 dark:text-purple-300 flex-shrink-0"
+                                        aria-hidden="true">
+                                        <svg class="h-4 w-4" fill="none" viewBox="0 0 24 24" stroke="currentColor"
+                                            stroke-width="1.8">
+                                            <path stroke-linecap="round" stroke-linejoin="round"
+                                                d="M9.813 15.904L9 18.75l-.813-2.846a4.5 4.5 0 00-3.09-3.09L2.25 12l2.846-.813a4.5 4.5 0 003.09-3.09L9 5.25l.813 2.846a4.5 4.5 0 003.09 3.09L15.75 12l-2.846.813a4.5 4.5 0 00-3.09 3.09z" />
+                                        </svg>
+                                    </span>
+                                    <svg class="h-4 w-4 text-purple-600 dark:text-purple-400 flex-shrink-0" fill="none"
+                                        viewBox="0 0 24 24" stroke="currentColor" aria-hidden="true">
+                                        <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2"
+                                            d="M13 7l5 5m0 0l-5 5m5-5H6" />
+                                    </svg>
+                                    <img src="{{ url_for('static', filename='img/kinetiqo_logo.png') }}"
+                                        alt="Kinetiqo logo" class="h-6 w-6 rounded flex-shrink-0" width="24"
+                                        height="24">
+                                </div>
+                                <div class="min-w-0">
+                                    <div class="text-sm font-semibold truncate">Run agent</div>
+                                    <div
+                                        class="sync-order-detail text-[11px] text-gray-500 dark:text-gray-400 truncate">
+                                        Triggers AI enrichment on synced activities</div>
+                                </div>
+                            </div>
+                            <div class="flex items-center gap-1.5 flex-shrink-0">
+                                <span
+                                    class="sync-order-status-pill px-2 py-0.5 rounded-full text-[11px] font-semibold bg-gray-200 dark:bg-zinc-700 text-gray-700 dark:text-gray-200">Checking...</span>
+                                <button type="button"
+                                    class="sync-order-action-btn sync-order-move-up p-1 rounded border disabled:opacity-30 disabled:cursor-not-allowed"
+                                    aria-label="Move Run agent up" title="Move up">
+                                    <svg class="h-3.5 w-3.5" fill="none" viewBox="0 0 24 24" stroke="currentColor"
+                                        aria-hidden="true">
+                                        <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2"
+                                            d="M5 15l7-7 7 7" />
+                                    </svg>
+                                </button>
+                                <button type="button"
+                                    class="sync-order-action-btn sync-order-move-down p-1 rounded border disabled:opacity-30 disabled:cursor-not-allowed"
+                                    aria-label="Move Run agent down" title="Move down">
+                                    <svg class="h-3.5 w-3.5" fill="none" viewBox="0 0 24 24" stroke="currentColor"
+                                        aria-hidden="true">
+                                        <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2"
+                                            d="M19 9l-7 7-7-7" />
+                                    </svg>
+                                </button>
+                                <button type="button"
+                                    class="sync-order-action-btn sync-order-deactivate p-1 rounded border"
+                                    aria-label="Move Run agent to Available Actions"
+                                    title="Remove from active workflow">
+                                    <svg class="h-3.5 w-3.5" fill="none" viewBox="0 0 24 24" stroke="currentColor"
+                                        aria-hidden="true">
+                                        <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2"
+                                            d="M13 7l5 5m0 0l-5 5m5-5H6" />
+                                    </svg>
+                                </button>
+                                <button type="button"
+                                    class="sync-order-action-btn sync-order-activate hidden p-1 rounded border disabled:opacity-30 disabled:cursor-not-allowed"
+                                    aria-label="Add Run agent to Active Workflow" title="Add to active workflow">
+                                    <svg class="h-3.5 w-3.5" fill="none" viewBox="0 0 24 24" stroke="currentColor"
+                                        aria-hidden="true">
+                                        <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2"
+                                            d="M11 17l-5-5m0 0l5-5m-5 5h12" />
+                                    </svg>
+                                </button>
+                            </div>
+                        </div>
+                        <div
+                            class="sync-step-options flex flex-wrap items-center gap-x-4 gap-y-1.5 pl-7 pt-0.5 cursor-default">
+                            <label for="opt-agent-retrigger"
+                                class="inline-flex items-center gap-1.5 text-xs text-gray-700 dark:text-gray-300 cursor-pointer"
+                                title="Regenerates cached AI agent responses for activities in this sync scope instead of reusing saved replies.">
+                                <input id="opt-agent-retrigger" type="checkbox"
+                                    class="sync-step-option-input rounded border-gray-300 dark:border-gray-600 text-purple-600 focus:ring-purple-500 h-3.5 w-3.5"
+                                    data-step-option="run_agent.retrigger_ai_agents" data-step-enabled="true"
+                                    aria-label="Retrigger AI agents">
+                                <span>Retrigger AI agents</span>
+                            </label>
+                        </div>
+                    </div>
+
+                    <div data-direction="update_strava_description" role="listitem"
+                        class="sync-order-item group rounded-xl border p-3 flex items-center justify-between gap-3 cursor-move transition-all select-none">
+                        <div class="flex items-center gap-2.5 min-w-0">
+                            <span class="sync-order-grip text-gray-400 dark:text-gray-400 flex-shrink-0"
+                                aria-hidden="true" title="Drag to reorder">
+                                <svg class="h-4 w-4" fill="currentColor" viewBox="0 0 20 20">
+                                    <path
+                                        d="M7 4a1.5 1.5 0 11-3 0 1.5 1.5 0 013 0zm0 6a1.5 1.5 0 11-3 0 1.5 1.5 0 013 0zm0 6a1.5 1.5 0 11-3 0 1.5 1.5 0 013 0zm9-12a1.5 1.5 0 11-3 0 1.5 1.5 0 013 0zm0 6a1.5 1.5 0 11-3 0 1.5 1.5 0 013 0zm0 6a1.5 1.5 0 11-3 0 1.5 1.5 0 013 0z" />
+                                </svg>
+                            </span>
+                            <span
+                                class="sync-order-step-badge inline-flex items-center justify-center h-6 w-6 rounded-full text-xs font-bold bg-orange-600 text-white flex-shrink-0">6</span>
+                            <div class="flex items-center gap-1.5 flex-shrink-0">
+                                <img src="{{ url_for('static', filename='img/kinetiqo_logo.png') }}" alt="Kinetiqo logo"
+                                    class="h-6 w-6 rounded flex-shrink-0" width="24" height="24">
+                                <svg class="h-4 w-4 text-orange-600 dark:text-orange-400 flex-shrink-0" fill="none"
+                                    viewBox="0 0 24 24" stroke="currentColor" aria-hidden="true">
+                                    <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2"
+                                        d="M13 7l5 5m0 0l-5 5m5-5H6" />
+                                </svg>
+                                <img src="{{ url_for('static', filename='icons/strava.svg') }}" alt="Strava logo"
+                                    class="h-6 w-6 flex-shrink-0" width="24" height="24">
+                            </div>
+                            <div class="min-w-0">
+                                <div class="text-sm font-semibold truncate">Update Strava description</div>
+                                <div class="sync-order-detail text-[11px] text-gray-500 dark:text-gray-400 truncate">
+                                    Updates Strava descriptions from templates</div>
+                            </div>
+                        </div>
+                        <div class="flex items-center gap-1.5 flex-shrink-0">
+                            <span
+                                class="sync-order-status-pill px-2 py-0.5 rounded-full text-[11px] font-semibold bg-gray-200 dark:bg-zinc-700 text-gray-700 dark:text-gray-200">Checking...</span>
+                            <button type="button"
+                                class="sync-order-action-btn sync-order-move-up p-1 rounded border disabled:opacity-30 disabled:cursor-not-allowed"
+                                aria-label="Move Update Strava description up" title="Move up">
+                                <svg class="h-3.5 w-3.5" fill="none" viewBox="0 0 24 24" stroke="currentColor"
+                                    aria-hidden="true">
+                                    <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2"
+                                        d="M5 15l7-7 7 7" />
+                                </svg>
+                            </button>
+                            <button type="button"
+                                class="sync-order-action-btn sync-order-move-down p-1 rounded border disabled:opacity-30 disabled:cursor-not-allowed"
+                                aria-label="Move Update Strava description down" title="Move down">
+                                <svg class="h-3.5 w-3.5" fill="none" viewBox="0 0 24 24" stroke="currentColor"
+                                    aria-hidden="true">
+                                    <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2"
+                                        d="M19 9l-7 7-7-7" />
+                                </svg>
+                            </button>
+                            <button type="button" class="sync-order-action-btn sync-order-deactivate p-1 rounded border"
+                                aria-label="Move Update Strava description to Available Actions"
+                                title="Remove from active workflow">
+                                <svg class="h-3.5 w-3.5" fill="none" viewBox="0 0 24 24" stroke="currentColor"
+                                    aria-hidden="true">
+                                    <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2"
+                                        d="M13 7l5 5m0 0l-5 5m5-5H6" />
+                                </svg>
+                            </button>
+                            <button type="button"
+                                class="sync-order-action-btn sync-order-activate hidden p-1 rounded border disabled:opacity-30 disabled:cursor-not-allowed"
+                                aria-label="Add Update Strava description to Active Workflow"
+                                title="Add to active workflow">
+                                <svg class="h-3.5 w-3.5" fill="none" viewBox="0 0 24 24" stroke="currentColor"
+                                    aria-hidden="true">
+                                    <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2"
+                                        d="M11 17l-5-5m0 0l5-5m-5 5h12" />
+                                </svg>
+                            </button>
+                        </div>
+                    </div>
+                </div>
+            </div>
+
+            <!-- Right Column: Available / Inactive Actions -->
+            <div class="space-y-2">
+                <div class="flex items-center justify-between">
+                    <h3 class="text-xs font-semibold uppercase tracking-wider text-gray-700 dark:text-gray-300">
+                        Available Actions</h3>
+                    <span class="text-[11px] text-gray-500 dark:text-gray-400">Inactive / Deactivated</span>
+                </div>
+                <div id="sync-order-available-list"
+                    class="sync-order-dropzone flex flex-col gap-2.5 min-h-[200px] p-3 rounded-xl border border-dashed"
+                    role="list" aria-label="Available sync actions">
+                    <div id="sync-order-available-empty"
+                        class="hidden text-center py-8 text-xs text-gray-500 dark:text-gray-400 select-none">
+                        All enabled actions are currently in the active workflow.
+                    </div>
+                </div>
+            </div>
+        </div>
+    </section>
+
+    <!-- 3. Matching & Bidirectional Policy Controls -->
+    <div class="grid grid-cols-1 lg:grid-cols-2 gap-6">
+        <section class="bg-white dark:bg-gray-800 rounded-xl border border-gray-200 dark:border-gray-700 p-6 space-y-4">
+            <h2 class="text-lg font-semibold text-gray-900 dark:text-gray-100">Activity Matching &amp; Outbound
+                Guardrails</h2>
+            <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div>
+                    <div class="flex items-center gap-1.5 mb-1">
+                        <label for="match-sport-mode"
+                            class="block text-xs font-medium text-gray-700 dark:text-gray-300">Sport Matching
+                            Mode</label>
+                        {{ info_hint('Sport Matching Mode', 'How Kinetiqo compares sport types when deduplicating
+                        activities across Garmin and Strava: "Canonical Sport Group" treats Ride/VirtualRide/GravelRide
+                        as compatible; "Exact" requires exact matches.', 'Sport Matching Mode hint') }}
+                    </div>
+                    <select id="match-sport-mode"
+                        class="w-full h-9 px-2.5 rounded-lg border border-gray-300 dark:border-gray-600 bg-white dark:bg-gray-700 text-xs text-gray-900 dark:text-gray-100">
+                        <option value="canonical_group">Canonical Sport Group</option>
+                        <option value="exact_sport">Exact Sport Match</option>
+                        <option value="any">Any Sport</option>
+                    </select>
+                </div>
+                <div>
+                    <div class="flex items-center gap-1.5 mb-1">
+                        <label for="match-confidence"
+                            class="block text-xs font-medium text-gray-700 dark:text-gray-300">Auto-Match Confidence
+                            Threshold</label>
+                        {{ info_hint('Auto-Match Confidence (0.10–1.00)', 'Minimum score (default 0.85) from start/end
+                        timestamps, distance, duration, and sport required to auto-merge activities. Borderline scores
+                        below this go to Ambiguous Match Review instead of auto-linking.', 'Auto-Match Confidence
+                        Threshold hint', 'right') }}
+                    </div>
+                    <div class="flex items-center justify-between gap-2">
+                        <input id="match-confidence" data-range-output="" type="range" step="0.05" min="0.1" max="1.0"
+                            class="w-full accent-orange-600">
+                        <output id="match-confidence-value" for="match-confidence"
+                            class="text-xs tabular-nums text-gray-600 dark:text-gray-300 min-w-10 text-right"></output>
+                    </div>
+                </div>
+                <div>
+                    <div class="flex items-center gap-1.5 mb-1">
+                        <label for="match-start-tol"
+                            class="block text-xs font-medium text-gray-700 dark:text-gray-300">Start Time Tolerance
+                            (sec)</label>
+                        {{ info_hint('Start Time Tolerance', 'Maximum allowed clock/recording offset in seconds (default
+                        60s) between a Garmin workout and a Strava/local workout to be considered a match candidate.',
+                        'Start Time Tolerance hint') }}
+                    </div>
+                    <div class="flex items-center justify-between gap-2">
+                        <input id="match-start-tol" data-range-output="s" type="range" min="0" max="600" step="5"
+                            class="w-full accent-orange-600">
+                        <output id="match-start-tol-value" for="match-start-tol"
+                            class="text-xs tabular-nums text-gray-600 dark:text-gray-300 min-w-12 text-right"></output>
+                    </div>
+                </div>
+                <div
+                    class="sm:col-span-2 grid grid-cols-1 sm:grid-cols-2 gap-4 border-t border-gray-200 dark:border-gray-700 pt-4 mt-2">
+                    <div>
+                        <div class="flex items-center justify-between gap-2 mb-1">
+                            <label for="match-end-tol"
+                                class="block text-xs font-medium text-gray-700 dark:text-gray-300">End Time
+                                Tolerance</label>
+                            <output id="match-end-tol-value" for="match-end-tol"
+                                class="text-xs tabular-nums text-gray-600 dark:text-gray-300"></output>
+                        </div>
+                        <input id="match-end-tol" data-range-output="s" type="range" min="0" max="600" step="5"
+                            class="w-full accent-orange-600">
+                        <p class="text-[11px] text-gray-500 dark:text-gray-400">If end drift exceeds this value, a
+                            candidate is rejected only when duration difference also exceeds its cutoff. 0 disables this
+                            check (default 120 seconds).</p>
+                    </div>
+                    <div>
+                        <div class="flex items-center justify-between gap-2 mb-1">
+                            <label for="match-max-distance"
+                                class="block text-xs font-medium text-gray-700 dark:text-gray-300">General Distance
+                                Difference</label>
+                            <output id="match-max-distance-value" for="match-max-distance"
+                                class="text-xs tabular-nums text-gray-600 dark:text-gray-300"></output>
+                        </div>
+                        <input id="match-max-distance" data-range-output="%" type="range" min="0" max="50" step="1"
+                            class="w-full accent-orange-600">
+                        <p class="text-[11px] text-gray-500 dark:text-gray-400">General candidate distance threshold
+                            (default 25%).</p>
+                    </div>
+                    <div>
+                        <div class="flex items-center justify-between gap-2 mb-1">
+                            <label for="match-max-duration"
+                                class="block text-xs font-medium text-gray-700 dark:text-gray-300">General Duration
+                                Difference</label>
+                            <output id="match-max-duration-value" for="match-max-duration"
+                                class="text-xs tabular-nums text-gray-600 dark:text-gray-300"></output>
+                        </div>
+                        <input id="match-max-duration" data-range-output="%" type="range" min="0" max="50" step="1"
+                            class="w-full accent-orange-600">
+                        <p class="text-[11px] text-gray-500 dark:text-gray-400">Duration cutoff used together with
+                            end-time drift; not a standalone rejection (default 25%).</p>
+                    </div>
+                    <div>
+                        <div class="flex items-center justify-between gap-2 mb-1">
+                            <label for="match-min-margin"
+                                class="block text-xs font-medium text-gray-700 dark:text-gray-300">Ambiguous Candidate
+                                Margin</label>
+                            <output id="match-min-margin-value" for="match-min-margin"
+                                class="text-xs tabular-nums text-gray-600 dark:text-gray-300"></output>
+                        </div>
+                        <input id="match-min-margin" data-range-output="" type="range" min="0" max="0.5" step="0.01"
+                            class="w-full accent-orange-600">
+                        <p class="text-[11px] text-gray-500 dark:text-gray-400">Minimum score gap between top candidates
+                            (default 0.15).</p>
+                    </div>
+                    <div class="sm:col-span-2 border-t border-gray-200 dark:border-gray-700 pt-3">
+                        <h3 class="text-sm font-semibold text-gray-800 dark:text-gray-200">Kinetiqo → Garmin Duplicate
+                            Guard</h3>
+                        <p class="text-xs text-gray-500 dark:text-gray-400 mt-1">These checks run before a FIT upload. A
+                            match links to the existing Garmin activity and updates its writable metadata instead of
+                            uploading a duplicate FIT file.</p>
+                    </div>
+                    <div>
+                        <div class="flex items-center justify-between gap-2 mb-1">
+                            <label for="outbound-start-tol"
+                                class="block text-xs font-medium text-gray-700 dark:text-gray-300">Outbound Start
+                                Window</label>
+                            <output id="outbound-start-tol-value" for="outbound-start-tol"
+                                class="text-xs tabular-nums text-gray-600 dark:text-gray-300"></output>
+                        </div>
+                        <input id="outbound-start-tol" data-range-output="s" type="range" min="0" max="600" step="5"
+                            class="w-full accent-orange-600">
+                        <p class="text-[11px] text-gray-500 dark:text-gray-400">Maximum start-time drift (default 180
+                            seconds).</p>
+                    </div>
+                    <div>
+                        <div class="flex items-center justify-between gap-2 mb-1">
+                            <label for="outbound-end-tol"
+                                class="block text-xs font-medium text-gray-700 dark:text-gray-300">Outbound End
+                                Window</label>
+                            <output id="outbound-end-tol-value" for="outbound-end-tol"
+                                class="text-xs tabular-nums text-gray-600 dark:text-gray-300"></output>
+                        </div>
+                        <input id="outbound-end-tol" data-range-output="s" type="range" min="0" max="900" step="5"
+                            class="w-full accent-orange-600">
+                        <p class="text-[11px] text-gray-500 dark:text-gray-400">Maximum end-time drift (default 240
+                            seconds).</p>
+                    </div>
+                    <div>
+                        <div class="flex items-center justify-between gap-2 mb-1">
+                            <label for="outbound-distance-diff"
+                                class="block text-xs font-medium text-gray-700 dark:text-gray-300">Outbound Distance
+                                Difference</label>
+                            <output id="outbound-distance-diff-value" for="outbound-distance-diff"
+                                class="text-xs tabular-nums text-gray-600 dark:text-gray-300"></output>
+                        </div>
+                        <input id="outbound-distance-diff" data-range-output="%" type="range" min="0" max="25"
+                            step="0.5" class="w-full accent-orange-600">
+                        <p class="text-[11px] text-gray-500 dark:text-gray-400">Maximum distance difference (default
+                            5%).</p>
+                    </div>
+                    <div>
+                        <div class="flex items-center justify-between gap-2 mb-1">
+                            <label for="outbound-duration-diff"
+                                class="block text-xs font-medium text-gray-700 dark:text-gray-300">Outbound Duration
+                                Difference</label>
+                            <output id="outbound-duration-diff-value" for="outbound-duration-diff"
+                                class="text-xs tabular-nums text-gray-600 dark:text-gray-300"></output>
+                        </div>
+                        <input id="outbound-duration-diff" data-range-output="%" type="range" min="0" max="50"
+                            step="0.5" class="w-full accent-orange-600">
+                        <p class="text-[11px] text-gray-500 dark:text-gray-400">Maximum duration difference (default
+                            15%).</p>
+                    </div>
+                    <div>
+                        <div class="flex items-center justify-between gap-2 mb-1">
+                            <label for="outbound-exact-confidence"
+                                class="block text-xs font-medium text-gray-700 dark:text-gray-300">Exact-Pass
+                                Confidence</label>
+                            <output id="outbound-exact-confidence-value" for="outbound-exact-confidence"
+                                class="text-xs tabular-nums text-gray-600 dark:text-gray-300"></output>
+                        </div>
+                        <input id="outbound-exact-confidence" data-range-output="" type="range" min="0" max="1"
+                            step="0.05" class="w-full accent-orange-600">
+                        <p class="text-[11px] text-gray-500 dark:text-gray-400">Confidence required for the first pass
+                            (default 0.70).</p>
+                    </div>
+                    <div>
+                        <div class="flex items-center justify-between gap-2 mb-1">
+                            <label for="outbound-min-confidence"
+                                class="block text-xs font-medium text-gray-700 dark:text-gray-300">Relaxed-Pass
+                                Confidence</label>
+                            <output id="outbound-min-confidence-value" for="outbound-min-confidence"
+                                class="text-xs tabular-nums text-gray-600 dark:text-gray-300"></output>
+                        </div>
+                        <input id="outbound-min-confidence" data-range-output="" type="range" min="0" max="1"
+                            step="0.05" class="w-full accent-orange-600">
+                        <p class="text-[11px] text-gray-500 dark:text-gray-400">Minimum score for relaxed matching
+                            (default 0.60).</p>
+                    </div>
+                    <div>
+                        <div class="flex items-center justify-between gap-2 mb-1">
+                            <label for="outbound-time-fallback"
+                                class="block text-xs font-medium text-gray-700 dark:text-gray-300">Relaxed Time
+                                Fallback</label>
+                            <output id="outbound-time-fallback-value" for="outbound-time-fallback"
+                                class="text-xs tabular-nums text-gray-600 dark:text-gray-300"></output>
+                        </div>
+                        <input id="outbound-time-fallback" data-range-output="s" type="range" min="0" max="600" step="5"
+                            class="w-full accent-orange-600">
+                        <p class="text-[11px] text-gray-500 dark:text-gray-400">Time-only fallback when score is low; 0
+                            disables it (default 180 seconds).</p>
+                    </div>
+                </div>
+                <div>
+                    <div class="flex items-center gap-1.5 mb-1">
+                        <label for="garmin-max-uploads"
+                            class="block text-xs font-medium text-gray-700 dark:text-gray-300">Max Garmin Uploads per
+                            Run</label>
+                        {{ info_hint('Outbound Upload Batch Cap', 'Maximum number of missing local activities uploaded
+                        to Garmin Connect during a single sync pass (default 25) to prevent rate-limit blocks (HTTP
+                        429).', 'Max Garmin Uploads per Run hint', 'right') }}
+                    </div>
+                    <input id="garmin-max-uploads" type="number" min="0" max="1000"
+                        class="w-full h-9 px-2.5 rounded-lg border border-gray-300 dark:border-gray-600 bg-white dark:bg-gray-700 text-xs text-gray-900 dark:text-gray-100">
+                </div>
+                <div>
+                    <div class="flex items-center gap-1.5 mb-1">
+                        <label for="garmin-upload-delay"
+                            class="block text-xs font-medium text-gray-700 dark:text-gray-300">Upload Pacing Delay
+                            (sec)</label>
+                        {{ info_hint('Outbound Pacing Delay', 'Pause duration in seconds between consecutive FIT uploads
+                        to Garmin Connect (default 2.0s) to keep upload traffic gentle.', 'Upload Pacing Delay hint') }}
+                    </div>
+                    <input id="garmin-upload-delay" type="number" step="0.5" min="0" max="60"
+                        class="w-full h-9 px-2.5 rounded-lg border border-gray-300 dark:border-gray-600 bg-white dark:bg-gray-700 text-xs text-gray-900 dark:text-gray-100">
+                </div>
+                <div>
+                    <div class="flex items-center gap-1.5 mb-1">
+                        <label for="garmin-retry-limit"
+                            class="block text-xs font-medium text-gray-700 dark:text-gray-300">Upload Retry
+                            Limit</label>
+                        {{ info_hint('Failed Upload Retry Cap', 'Maximum automatic retry attempts (default 5) after
+                        transient upload errors before moving the activity to the Failed Garmin Uploads list below.',
+                        'Upload Retry Limit hint', 'right') }}
+                    </div>
+                    <input id="garmin-retry-limit" type="number" min="0" max="20"
+                        class="w-full h-9 px-2.5 rounded-lg border border-gray-300 dark:border-gray-600 bg-white dark:bg-gray-700 text-xs text-gray-900 dark:text-gray-100">
+                </div>
+            </div>
+            <div class="space-y-2 pt-1">
+                <label for="garmin-upload-missing"
+                    class="flex items-center gap-2 text-xs text-gray-700 dark:text-gray-300 cursor-pointer">
+                    <input id="garmin-upload-missing" type="checkbox"
+                        class="h-4 w-4 rounded border-gray-300 dark:border-gray-600 text-orange-600">
+                    Upload local activities missing from Garmin Connect (never replaces existing Garmin FIT files)
+                </label>
+                <label for="match-wait-ambiguous"
+                    class="flex items-center gap-2 text-xs text-gray-700 dark:text-gray-300 cursor-pointer">
+                    <input id="match-wait-ambiguous" type="checkbox"
+                        class="h-4 w-4 rounded border-gray-300 dark:border-gray-600 text-orange-600">
+                    Pause all Kinetiqo -&gt; Garmin actions while ambiguous matches await review
+                </label>
+            </div>
+        </section>
+
+        <section class="bg-white dark:bg-gray-800 rounded-xl border border-gray-200 dark:border-gray-700 p-6 space-y-4">
+            <div class="flex items-center gap-1.5">
+                <h2 class="text-lg font-semibold text-gray-900 dark:text-gray-100">Per-Direction Conflict &amp; Deletion
+                    Policies</h2>
+                {{ info_hint('Conflict & Deletion Rules', 'Controls which side wins when a matched activity exists in
+                both Kinetiqo and a provider. Null source values never erase populated local fields.', 'Conflict and
+                Deletion Policies hint') }}
+            </div>
+            <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div>
+                    <div class="flex items-center gap-1.5 mb-1">
+                        <label for="g2k-meta-default"
+                            class="block text-xs font-medium text-gray-700 dark:text-gray-300">Garmin -&gt; Kinetiqo
+                            Metadata</label>
+                        {{ info_hint('Garmin to Kinetiqo Metadata', 'When Garmin updates a matched workout name,
+                        description, commute, or visibility: Prefer Garmin (overwrite local) or Keep Kinetiqo.', 'Garmin
+                        to Kinetiqo Metadata hint') }}
+                    </div>
+                    <select id="g2k-meta-default"
+                        class="w-full h-9 px-2.5 rounded-lg border border-gray-300 dark:border-gray-600 bg-white dark:bg-gray-700 text-xs text-gray-900 dark:text-gray-100">
+                        <option value="source_except_name">Prefer Garmin, keep Name (default)</option>
+                        <option value="source">Prefer Garmin (source)</option>
+                        <option value="target">Keep Kinetiqo (target)</option>
+                        <option value="skip">Skip overwrites</option>
+                        <option value="custom" hidden disabled>Custom (per-field)</option>
+                    </select>
+                </div>
+                <div>
+                    <div class="flex items-center gap-1.5 mb-1">
+                        <label for="g2k-deletion"
+                            class="block text-xs font-medium text-gray-700 dark:text-gray-300">Garmin -&gt; Kinetiqo
+                            Deletions</label>
+                        {{ info_hint('Garmin to Kinetiqo Deletions', 'Keep local activity preserves your warehouse
+                        history if deleted on Garmin (marks tombstone so it is not re-uploaded); Delete removes the
+                        local row too.', 'Garmin to Kinetiqo Deletions hint', 'right') }}
+                    </div>
+                    <select id="g2k-deletion"
+                        class="w-full h-9 px-2.5 rounded-lg border border-gray-300 dark:border-gray-600 bg-white dark:bg-gray-700 text-xs text-gray-900 dark:text-gray-100">
+                        <option value="keep">Keep local activity (default)</option>
+                        <option value="delete">Delete local on confirmed removal</option>
+                    </select>
+                </div>
+                <div>
+                    <div class="flex items-center gap-1.5 mb-1">
+                        <label for="s2k-meta-default"
+                            class="block text-xs font-medium text-gray-700 dark:text-gray-300">Strava -&gt; Kinetiqo
+                            Metadata</label>
+                        {{ info_hint('Strava to Kinetiqo Metadata', 'Controls whether Strava metadata overwrites
+                        existing Kinetiqo/Garmin fields on matched workouts (default keeps Kinetiqo).', 'Strava to
+                        Kinetiqo Metadata hint') }}
+                    </div>
+                    <select id="s2k-meta-default"
+                        class="w-full h-9 px-2.5 rounded-lg border border-gray-300 dark:border-gray-600 bg-white dark:bg-gray-700 text-xs text-gray-900 dark:text-gray-100">
+                        <option value="name_only">Prefer Strava Name only (default)</option>
+                        <option value="source_except_sport">Prefer Strava, keep Sport</option>
+                        <option value="target">Keep Kinetiqo (target)</option>
+                        <option value="source">Prefer Strava (source)</option>
+                        <option value="skip">Skip overwrites</option>
+                        <option value="custom" hidden disabled>Custom (per-field)</option>
+                    </select>
+                </div>
+                <div>
+                    <div class="flex items-center gap-1.5 mb-1">
+                        <label for="s2k-streams-default"
+                            class="block text-xs font-medium text-gray-700 dark:text-gray-300">Strava -&gt; Kinetiqo
+                            Streams</label>
+                        {{ info_hint('Strava to Kinetiqo Streams', 'Fill missing channels only (default) supplements
+                        missing HR/Power/GPS telemetry without replacing Garmin FIT precision; Always overwrite replaces
+                        all streams.', 'Strava to Kinetiqo Streams hint', 'right') }}
+                    </div>
+                    <select id="s2k-streams-default"
+                        class="w-full h-9 px-2.5 rounded-lg border border-gray-300 dark:border-gray-600 bg-white dark:bg-gray-700 text-xs text-gray-900 dark:text-gray-100">
+                        <option value="import_if_missing">Fill missing channels only (default)</option>
+                        <option value="always_overwrite">Always overwrite streams</option>
+                        <option value="keep_target">Keep existing streams</option>
+                    </select>
+                </div>
+                <div>
+                    <div class="flex items-center gap-1.5 mb-1">
+                        <label for="k2g-meta-default"
+                            class="block text-xs font-medium text-gray-700 dark:text-gray-300">Kinetiqo -&gt; Garmin
+                            Metadata Push</label>
+                        {{ info_hint('Kinetiqo to Garmin Metadata Push', 'Controls pushing local edits (title,
+                        description, sport type) to Garmin Connect without modifying the underlying FIT file.',
+                        'Kinetiqo to Garmin Metadata Push hint') }}
+                    </div>
+                    <select id="k2g-meta-default"
+                        class="w-full h-9 px-2.5 rounded-lg border border-gray-300 dark:border-gray-600 bg-white dark:bg-gray-700 text-xs text-gray-900 dark:text-gray-100">
+                        <option value="source_except_sport">Push Kinetiqo, keep Garmin Sport (default)</option>
+                        <option value="source">Push Kinetiqo metadata (source)</option>
+                        <option value="target">Keep Garmin metadata</option>
+                        <option value="skip">Skip metadata push</option>
+                        <option value="custom" hidden disabled>Custom (per-field)</option>
+                    </select>
+                </div>
+                <div>
+                    <div class="flex items-center gap-1.5 mb-1">
+                        <label for="k2g-deletion"
+                            class="block text-xs font-medium text-gray-700 dark:text-gray-300">Kinetiqo -&gt; Garmin
+                            Deletions</label>
+                        {{ info_hint('Kinetiqo to Garmin Deletions', 'Keep on Garmin leaves Garmin Connect activities
+                        intact when deleted locally (default); Propagate deletes the linked Garmin Connect copy too.',
+                        'Kinetiqo to Garmin Deletions hint', 'right') }}
+                    </div>
+                    <select id="k2g-deletion"
+                        class="w-full h-9 px-2.5 rounded-lg border border-gray-300 dark:border-gray-600 bg-white dark:bg-gray-700 text-xs text-gray-900 dark:text-gray-100">
+                        <option value="keep">Keep on Garmin (default)</option>
+                        <option value="delete">Propagate confirmed deletion</option>
+                    </select>
+                </div>
+            </div>
+        </section>
+    </div>
+
+    <!-- 4. Ambiguous Match Review & Failed Garmin Uploads -->
+    <div class="grid grid-cols-1 lg:grid-cols-2 gap-6">
+        <section class="bg-white dark:bg-gray-800 rounded-xl border border-gray-200 dark:border-gray-700 p-6">
+            <h2 class="text-lg font-semibold text-gray-900 dark:text-gray-100 mb-2">Ambiguous Match Review Queue</h2>
+            <p class="text-xs text-gray-500 dark:text-gray-400 mb-4">Confirm linking or keep separate when
+                cross-provider activities fall inside the review confidence band.</p>
+            <div id="match-review-list" class="space-y-2 text-xs text-gray-600 dark:text-gray-300">Loading...</div>
+        </section>
+
+        <section class="bg-white dark:bg-gray-800 rounded-xl border border-gray-200 dark:border-gray-700 p-6">
+            <h2 class="text-lg font-semibold text-gray-900 dark:text-gray-100 mb-2">Failed Garmin Uploads</h2>
+            <p class="text-xs text-gray-500 dark:text-gray-400 mb-4">Activities that failed outbound FIT upload and can
+                be retried after transient issues clear.</p>
+            <div id="failed-uploads-list" class="space-y-2 text-xs text-gray-600 dark:text-gray-300">Loading...</div>
+        </section>
+    </div>
+</div>
+
+<script>
+    (() => {
+        const csrfToken = document.querySelector('meta[name="csrf-token"]')?.getAttribute('content') || '';
+        const banner = document.getElementById('sync-options-banner');
+        let currentSettings = null;
+        let currentPayload = null;
+        let pendingMfaState = null;
+
+        function showBanner(msg, type = 'success') {
+            banner.textContent = msg;
+            banner.className = 'mb-6 rounded-lg border p-3 text-sm ' + (
+                type === 'error'
+                    ? 'border-red-300 dark:border-red-700 bg-red-50 dark:bg-red-950/40 text-red-900 dark:text-red-200'
+                    : 'border-green-300 dark:border-green-700 bg-green-50 dark:bg-green-950/40 text-green-900 dark:text-green-200'
+            );
+            banner.classList.remove('hidden');
+        }
+
+        function apiFetch(url, opts = {}) {
+            const headers = Object.assign({ 'Content-Type': 'application/json', 'X-CSRFToken': csrfToken }, opts.headers || {});
+            return fetch(url, Object.assign({}, opts, { headers }));
+        }
+
+        async function withButtonLoading(btn, fn) {
+            if (!btn || btn.disabled) return;
+            const origHtml = btn.innerHTML;
+            const origWidth = btn.offsetWidth;
+            if (origWidth > 0) {
+                btn.style.minWidth = `${origWidth}px`;
+            }
+            btn.disabled = true;
+            btn.classList.add('opacity-60', 'cursor-wait');
+            btn.innerHTML = '<img src="/static/img/kinetiqo-loading-32x32.webp" alt="Loading..." class="h-4 w-4 inline-block mx-auto" width="16" height="16">';
+            try {
+                await fn();
+            } finally {
+                btn.disabled = false;
+                btn.classList.remove('opacity-60', 'cursor-wait');
+                btn.style.minWidth = '';
+                btn.innerHTML = origHtml;
+            }
+        }
+
+        function formatValidityDuration(totalSeconds) {
+            if (!Number.isFinite(totalSeconds)) return '';
+            const abs = Math.abs(Math.trunc(totalSeconds));
+            const days = Math.floor(abs / 86400);
+            const hours = Math.floor((abs % 86400) / 3600);
+            const mins = Math.floor((abs % 3600) / 60);
+            const secs = abs % 60;
+            const parts = [];
+            if (days > 0) parts.push(`${days}d`);
+            if (hours > 0 || days > 0) parts.push(`${hours}h`);
+            if (mins > 0 || hours > 0 || days > 0) parts.push(`${mins}m`);
+            else parts.push(`${secs}s`);
+            return parts.slice(0, 2).join(' ');
+        }
+
+        function formatTokenExpiryLine(label, isoTimestamp, secondsRemaining, extraNote = '') {
+            if (!isoTimestamp) return null;
+            const localStr = new Date(isoTimestamp).toLocaleString();
+            const isExpired = Number.isFinite(secondsRemaining) && secondsRemaining <= 0;
+            const durText = Number.isFinite(secondsRemaining) ? formatValidityDuration(secondsRemaining) : '';
+            const row = document.createElement('div');
+            row.className = 'flex flex-wrap items-center justify-between gap-2';
+            const left = document.createElement('span');
+            left.className = 'font-medium text-gray-700 dark:text-gray-200';
+            left.textContent = label;
+            const right = document.createElement('span');
+            if (isExpired) {
+                right.className = 'text-amber-700 dark:text-amber-300';
+                right.textContent = `Expired ${durText} ago (${localStr})${extraNote ? ' — ' + extraNote : ''}`;
+            } else {
+                right.className = 'text-emerald-700 dark:text-emerald-300';
+                right.textContent = `Valid for ${durText} (expires ${localStr})${extraNote ? ' — ' + extraNote : ''}`;
+            }
+            row.append(left, right);
+            return row;
+        }
+
+        function renderGarminTokenStatus(garminAccount) {
+            const box = document.getElementById('garmin-token-status-box');
+            const linesEl = document.getElementById('garmin-token-status-lines');
+            linesEl.textContent = '';
+            if (!garminAccount || garminAccount.status !== 'connected' || !garminAccount.token_status) {
+                box.classList.add('hidden');
+                return;
+            }
+            const ts = garminAccount.token_status;
+            let count = 0;
+
+            if (ts.oauth2_present) {
+                const row = formatTokenExpiryLine(
+                    'Connect OAuth2 Bearer:',
+                    ts.oauth2_expires_at,
+                    ts.oauth2_expires_in_seconds,
+                    ts.oauth1_present ? 'auto-refreshes via OAuth1' : ''
+                );
+                if (row) {
+                    linesEl.appendChild(row);
+                    count += 1;
+                }
+            }
+            if (ts.oauth1_present) {
+                const row = document.createElement('div');
+                row.className = 'flex flex-wrap items-center justify-between gap-2';
+                const left = document.createElement('span');
+                left.className = 'font-medium text-gray-700 dark:text-gray-200';
+                left.textContent = 'Connect OAuth1 Session:';
+                const right = document.createElement('span');
+                right.className = 'text-emerald-700 dark:text-emerald-300';
+                const upd = ts.updated_at ? ` · last updated ${new Date(ts.updated_at).toLocaleString()}` : '';
+                right.textContent = `Active (auto-renews bearer tokens${upd})`;
+                row.append(left, right);
+                linesEl.appendChild(row);
+                count += 1;
+            }
+            if (ts.mfa_expires_at) {
+                const row = formatTokenExpiryLine('MFA Trust Token:', ts.mfa_expires_at, ts.mfa_expires_in_seconds);
+                if (row) {
+                    linesEl.appendChild(row);
+                    count += 1;
+                }
+            }
+            if (ts.personal_api_present) {
+                const row = ts.personal_api_expires_at
+                    ? formatTokenExpiryLine('Personal API Token:', ts.personal_api_expires_at, ts.personal_api_expires_in_seconds)
+                    : (() => {
+                        const r = document.createElement('div');
+                        r.className = 'flex flex-wrap items-center justify-between gap-2';
+                        const l = document.createElement('span');
+                        l.className = 'font-medium text-gray-700 dark:text-gray-200';
+                        l.textContent = 'Personal API Token:';
+                        const v = document.createElement('span');
+                        v.className = 'text-gray-600 dark:text-gray-300';
+                        v.textContent = 'Configured (no expiry timestamp stored in token)';
+                        r.append(l, v);
+                        return r;
+                    })();
+                if (row) {
+                    linesEl.appendChild(row);
+                    count += 1;
+                }
+            }
+
+            if (count > 0) {
+                box.classList.remove('hidden');
+            } else {
+                box.classList.add('hidden');
+            }
+        }
+
+        const ALL_SYNC_STEPS = [
+            'garmin_to_kinetiqo',
+            'strava_to_kinetiqo',
+            'kinetiqo_to_garmin',
+            'add_weather_info',
+            'run_agent',
+            'update_strava_description',
+        ];
+        let syncOrderSaveTimer = null;
+        const stepOptionsController = (typeof window.kinetiqoInitWorkflowStepOptions === 'function')
+            ? window.kinetiqoInitWorkflowStepOptions({
+                container: document.getElementById('sync-order-card'),
+                statusEl: document.getElementById('status-sync-order'),
+                onSaved: (payload) => {
+                    if (payload && payload.settings) {
+                        currentPayload = payload;
+                        currentSettings = payload.settings;
+                    }
+                },
+            })
+            : null;
+
+        function getSelectedSyncOrder() {
+            const activeList = document.getElementById('sync-order-active-list');
+            if (!activeList) return [...ALL_SYNC_STEPS];
+            return Array.from(activeList.querySelectorAll('.sync-order-item[data-direction]'))
+                .map((el) => el.dataset.direction)
+                .filter((k) => ALL_SYNC_STEPS.includes(k));
+        }
+
+        function computeStepAvailability() {
+            const garminEnabled = Boolean(document.getElementById('garmin-enabled')?.checked);
+            const officialEnabled = Boolean(document.getElementById('garmin-official-enabled')?.checked);
+            const unofficialEnabled = Boolean(document.getElementById('garmin-unofficial-enabled')?.checked);
+            const uploadMissing = Boolean(document.getElementById('garmin-upload-missing')?.checked);
+            const k2gMeta = document.getElementById('k2g-meta-default')?.value || 'source_except_sport';
+            const stravaEnabled = Boolean(document.getElementById('strava-enabled')?.checked);
+
+            const gAcct = currentPayload?.garmin_account || null;
+            const garminConnected = Boolean(gAcct && gAcct.status === 'connected');
+            const hasDetailedCaps = gAcct && (gAcct.has_personal_api !== undefined || gAcct.has_unofficial_connect !== undefined);
+            const hasGarminReadClient = Boolean(
+                garminConnected && (
+                    hasDetailedCaps
+                        ? ((officialEnabled && gAcct.has_personal_api) || (unofficialEnabled && gAcct.has_unofficial_connect))
+                        : (officialEnabled || unofficialEnabled)
+                )
+            );
+            const hasUnofficialConnect = Boolean(
+                garminConnected && unofficialEnabled && (!hasDetailedCaps || gAcct.has_unofficial_connect)
+            );
+            const stravaConfigured = Boolean(currentPayload?.strava_configured);
+            const weatherConfigured = Boolean(currentPayload?.weather_configured);
+            const aiAgentsConfigured = Boolean(currentPayload?.ai_agents_configured);
+            const aiAgentsEnabled = currentPayload?.ai_agents_enabled !== false;
+
+            const g2kActive = garminEnabled && hasGarminReadClient && (currentSettings?.directions?.garmin_to_kinetiqo?.source_only_action || 'import') === 'import';
+            let g2kBadge = 'Disabled';
+            if (!garminEnabled) g2kBadge = 'Disabled';
+            else if (!garminConnected) g2kBadge = 'Not Connected';
+            else if (!officialEnabled && !unofficialEnabled) g2kBadge = 'No Garmin API';
+            else if (g2kActive) g2kBadge = 'Active';
+
+            const s2kActive = stravaEnabled && stravaConfigured && (currentSettings?.directions?.strava_to_kinetiqo?.source_only_action || 'import') === 'import';
+            let s2kBadge = 'Disabled';
+            if (!stravaConfigured) s2kBadge = 'Not Configured';
+            else if (!stravaEnabled) s2kBadge = 'Disabled';
+            else if (s2kActive) s2kBadge = 'Active';
+
+            const k2gFit = garminEnabled && hasUnofficialConnect && uploadMissing && (currentSettings?.directions?.kinetiqo_to_garmin?.source_only_action || 'upload') === 'upload';
+            const k2gMetaActive = garminEnabled && hasUnofficialConnect && (
+                k2gMeta === 'custom'
+                    ? Object.values(currentSettings?.directions?.kinetiqo_to_garmin?.metadata || {}).some((r) => r !== 'target' && r !== 'skip')
+                    : (k2gMeta !== 'target' && k2gMeta !== 'skip')
+            );
+            const k2gActive = k2gFit || k2gMetaActive;
+            let k2gBadge = 'Disabled';
+            if (!garminEnabled) k2gBadge = 'Disabled';
+            else if (!garminConnected) k2gBadge = 'Not Connected';
+            else if (!unofficialEnabled) k2gBadge = 'Needs Unofficial';
+            else if (k2gFit && k2gMetaActive) k2gBadge = 'Active (FIT + Meta)';
+            else if (k2gFit) k2gBadge = 'Active (FIT)';
+            else if (k2gMetaActive) k2gBadge = 'Active (Meta)';
+
+            const weatherActive = weatherConfigured;
+            const weatherBadge = weatherActive ? 'Active' : 'API Key Missing';
+
+            const agentActive = aiAgentsConfigured;
+            let agentBadge = 'Active';
+            if (!aiAgentsEnabled) agentBadge = 'Disabled';
+            else if (!aiAgentsConfigured) agentBadge = 'No Agents';
+
+            const hasStravaTemplates = Boolean(currentPayload?.has_strava_templates);
+            const usdActive = stravaEnabled && stravaConfigured && hasStravaTemplates;
+            let usdBadge = 'Disabled';
+            if (!stravaConfigured) usdBadge = 'Not Configured';
+            else if (!stravaEnabled) usdBadge = 'Disabled';
+            else if (!hasStravaTemplates) usdBadge = 'No Templates';
+            else usdBadge = 'Active';
+
+            return {
+                garmin_to_kinetiqo: { active: g2kActive, badge: g2kBadge, accent: 'emerald' },
+                strava_to_kinetiqo: { active: s2kActive, badge: s2kBadge, accent: 'orange' },
+                kinetiqo_to_garmin: { active: k2gActive, badge: k2gBadge, accent: 'sky' },
+                add_weather_info: { active: weatherActive, badge: weatherBadge, accent: 'amber' },
+                run_agent: { active: agentActive, badge: agentBadge, accent: 'purple' },
+                update_strava_description: { active: usdActive, badge: usdBadge, accent: 'orange' },
+            };
+        }
+
+        async function persistSyncOrderNow() {
+            const syncOrder = getSelectedSyncOrder();
+            if (currentSettings) {
+                currentSettings.sync_order = syncOrder;
+            }
+            try {
+                const res = await apiFetch('/api/sync-options/order', {
+                    method: 'PUT',
+                    body: JSON.stringify({ sync_order: syncOrder }),
+                });
+                if (res.ok) {
+                    const statusEl = document.getElementById('status-sync-order');
+                    if (statusEl) {
+                        statusEl.textContent = 'Saved ✓';
+                        statusEl.classList.remove('opacity-0');
+                        statusEl.classList.add('opacity-100');
+                        if (syncOrderSaveTimer) clearTimeout(syncOrderSaveTimer);
+                        syncOrderSaveTimer = setTimeout(() => {
+                            statusEl.classList.remove('opacity-100');
+                            statusEl.classList.add('opacity-0');
+                        }, 2500);
+                    }
+                }
+            } catch (err) {
+                console.error('Failed to persist sync_order:', err);
+            }
+        }
+
+        function refreshSyncOrderUI(shouldPersist = false) {
+            const activeList = document.getElementById('sync-order-active-list');
+            const availList = document.getElementById('sync-order-available-list');
+            if (!activeList || !availList) return;
+
+            const states = computeStepAvailability();
+
+            // Automatically move deactivated steps from Active Workflow to Available Actions
+            for (const item of Array.from(activeList.querySelectorAll('.sync-order-item[data-direction]'))) {
+                const st = states[item.dataset.direction];
+                if (st && !st.active) {
+                    availList.appendChild(item);
+                }
+            }
+
+            const activeItems = Array.from(activeList.querySelectorAll('.sync-order-item[data-direction]'));
+            const availItems = Array.from(availList.querySelectorAll('.sync-order-item[data-direction]'));
+
+            // Rebuild connector pins after every reorder/activation so the diagram
+            // always represents one serial path from START through each active step to END.
+            if (typeof window.kinetiqoRenderSyncWorkflowConnectors === 'function') {
+                window.kinetiqoRenderSyncWorkflowConnectors(activeList, availList);
+            } else {
+                activeList.classList.toggle('is-empty', activeItems.length === 0);
+            }
+            document.getElementById('sync-order-active-empty')?.classList.toggle('hidden', activeItems.length > 0);
+            document.getElementById('sync-order-available-empty')?.classList.toggle('hidden', availItems.length > 0);
+
+            const activeBadgeClasses = {
+                emerald: 'sync-order-status-pill px-2 py-0.5 rounded-full text-[11px] font-semibold bg-emerald-100 dark:bg-emerald-900/50 text-emerald-800 dark:text-emerald-200',
+                orange: 'sync-order-status-pill px-2 py-0.5 rounded-full text-[11px] font-semibold bg-orange-100 dark:bg-orange-900/50 text-orange-800 dark:text-orange-200',
+                sky: 'sync-order-status-pill px-2 py-0.5 rounded-full text-[11px] font-semibold bg-sky-100 dark:bg-sky-900/50 text-sky-800 dark:text-sky-200',
+                amber: 'sync-order-status-pill px-2 py-0.5 rounded-full text-[11px] font-semibold bg-amber-100 dark:bg-amber-900/50 text-amber-800 dark:text-amber-200',
+                purple: 'sync-order-status-pill px-2 py-0.5 rounded-full text-[11px] font-semibold bg-purple-100 dark:bg-purple-900/50 text-purple-800 dark:text-purple-200',
+            };
+
+            const applyCardState = (item, isInActiveCol, index, total) => {
+                const key = item.dataset.direction;
+                const st = states[key] || { active: false, badge: 'Disabled', accent: 'emerald' };
+                const badgeEl = item.querySelector('.sync-order-step-badge');
+                const upBtn = item.querySelector('.sync-order-move-up');
+                const downBtn = item.querySelector('.sync-order-move-down');
+                const deactBtn = item.querySelector('.sync-order-deactivate');
+                const actBtn = item.querySelector('.sync-order-activate');
+                const pill = item.querySelector('.sync-order-status-pill');
+                const grip = item.querySelector('.sync-order-grip');
+
+                if (badgeEl) {
+                    badgeEl.textContent = isInActiveCol ? String(index + 1) : '–';
+                    badgeEl.classList.toggle('opacity-50', !isInActiveCol);
+                }
+                if (upBtn) {
+                    upBtn.classList.toggle('hidden', !isInActiveCol);
+                    upBtn.disabled = !isInActiveCol || index === 0;
+                }
+                if (downBtn) {
+                    downBtn.classList.toggle('hidden', !isInActiveCol);
+                    downBtn.disabled = !isInActiveCol || index === total - 1;
+                }
+                if (deactBtn) deactBtn.classList.toggle('hidden', !isInActiveCol);
+                if (actBtn) {
+                    actBtn.classList.toggle('hidden', isInActiveCol);
+                    actBtn.disabled = !st.active;
+                }
+
+                item.classList.toggle('sync-order-locked', !st.active);
+                item.classList.toggle('cursor-move', st.active);
+                item.classList.toggle('cursor-not-allowed', !st.active);
+                if (grip) grip.classList.toggle('opacity-30', !st.active);
+
+                if (pill) {
+                    pill.textContent = st.badge;
+                    if (st.active) {
+                        pill.className = 'sync-order-status-pill hidden';
+                    } else {
+                        pill.className = 'sync-order-status-pill px-2 py-0.5 rounded-full text-[11px] font-semibold bg-gray-200 dark:bg-zinc-700 text-gray-600 dark:text-gray-300';
+                    }
+                }
+            };
+
+            activeItems.forEach((item, idx) => applyCardState(item, true, idx, activeItems.length));
+            availItems.forEach((item, idx) => applyCardState(item, false, idx, availItems.length));
+
+            if (shouldPersist) {
+                void persistSyncOrderNow();
+            }
+        }
+
+        function renderSyncOrder(order) {
+            const activeList = document.getElementById('sync-order-active-list');
+            const availList = document.getElementById('sync-order-available-list');
+            if (!activeList || !availList) return;
+
+            const states = computeStepAvailability();
+            const byKey = new Map();
+            for (const container of [activeList, availList]) {
+                for (const item of container.querySelectorAll('.sync-order-item[data-direction]')) {
+                    byKey.set(item.dataset.direction, item);
+                }
+            }
+
+            const requested = Array.isArray(order) ? order.filter((k) => ALL_SYNC_STEPS.includes(k)) : [...ALL_SYNC_STEPS];
+            const placed = new Set();
+
+            // Active & eligible items go to the Left column (Active Workflow) in top->bottom order
+            for (const key of requested) {
+                const card = byKey.get(key);
+                const st = states[key];
+                if (card && st && st.active) {
+                    activeList.appendChild(card);
+                    placed.add(key);
+                }
+            }
+            // Remaining (disabled/deactivated or explicitly removed) go to the Right column (Available Actions)
+            for (const key of ALL_SYNC_STEPS) {
+                if (!placed.has(key)) {
+                    const card = byKey.get(key);
+                    if (card) availList.appendChild(card);
+                }
+            }
+            refreshSyncOrderUI(false);
+        }
+
+        function initSyncOrderControls() {
+            const card = document.getElementById('sync-order-card');
+            const activeList = document.getElementById('sync-order-active-list');
+            const availList = document.getElementById('sync-order-available-list');
+            if (!card || !activeList || !availList || card.dataset.sortableBound === '1') return;
+            card.dataset.sortableBound = '1';
+
+            if (typeof Sortable !== 'undefined') {
+                const commonOpts = {
+                    group: { name: 'kinetiqo-sync-order', pull: true, put: true },
+                    animation: 150,
+                    ghostClass: 'opacity-40',
+                    draggable: '.sync-order-item',
+                    filter: '.sync-order-locked',
+                    preventOnFilter: true,
+                    onMove: (evt) => !evt.dragged.classList.contains('sync-order-locked'),
+                    onEnd: () => refreshSyncOrderUI(true),
+                };
+                Sortable.create(activeList, commonOpts);
+                Sortable.create(availList, commonOpts);
+            }
+
+            card.addEventListener('click', (ev) => {
+                const btn = ev.target.closest('.sync-order-move-up, .sync-order-move-down, .sync-order-deactivate, .sync-order-activate');
+                if (!btn || btn.disabled) return;
+                const item = btn.closest('.sync-order-item');
+                if (!item) return;
+
+                if (btn.classList.contains('sync-order-move-up')) {
+                    const prev = item.previousElementSibling;
+                    if (prev && prev.classList.contains('sync-order-item')) {
+                        activeList.insertBefore(item, prev);
+                    }
+                } else if (btn.classList.contains('sync-order-move-down')) {
+                    const next = item.nextElementSibling;
+                    if (next && next.classList.contains('sync-order-item')) {
+                        activeList.insertBefore(next, item);
+                    }
+                } else if (btn.classList.contains('sync-order-deactivate')) {
+                    availList.appendChild(item);
+                } else if (btn.classList.contains('sync-order-activate')) {
+                    activeList.appendChild(item);
+                }
+                refreshSyncOrderUI(true);
+            });
+
+            for (const id of [
+                'garmin-enabled',
+                'garmin-official-enabled',
+                'garmin-unofficial-enabled',
+                'garmin-upload-missing',
+                'strava-enabled',
+                'k2g-meta-default',
+            ]) {
+                document.getElementById(id)?.addEventListener('change', () => refreshSyncOrderUI(false));
+            }
+        }
+
+        initSyncOrderControls();
+
+        function encodeMetadataRulePreset(metaObj) {
+            const entries = Object.entries(metaObj || {});
+            if (!entries.length) return 'source';
+            const vals = entries.map(([, v]) => v);
+            if (vals.every((v) => v === 'source')) return 'source';
+            if (vals.every((v) => v === 'target')) return 'target';
+            if (vals.every((v) => v === 'skip')) return 'skip';
+            if (
+                metaObj.name === 'target'
+                && entries.every(([k, v]) => k === 'name' || v === 'source')
+            ) {
+                return 'source_except_name';
+            }
+            if (
+                metaObj.name === 'source'
+                && entries.every(([k, v]) => k === 'name' || v === 'target')
+            ) {
+                return 'name_only';
+            }
+            if (
+                metaObj.sport === 'target'
+                && entries.every(([k, v]) => k === 'sport' || v === 'source')
+            ) {
+                return 'source_except_sport';
+            }
+            return 'custom';
+        }
+
+        function applyMetadataRulePreset(metaObj, preset) {
+            if (!metaObj || typeof metaObj !== 'object' || preset === 'custom') return;
+            const keys = Object.keys(metaObj);
+            if (preset === 'source_except_name') {
+                for (const k of keys) metaObj[k] = (k === 'name') ? 'target' : 'source';
+            } else if (preset === 'name_only') {
+                for (const k of keys) metaObj[k] = (k === 'name') ? 'source' : 'target';
+            } else if (preset === 'source_except_sport') {
+                for (const k of keys) metaObj[k] = (k === 'sport') ? 'target' : 'source';
+            } else {
+                for (const k of keys) metaObj[k] = preset;
+            }
+        }
+
+        function renderSettings(payload) {
+            currentPayload = payload;
+            currentSettings = payload.settings;
+            const s = currentSettings;
+            document.getElementById('ai-data-source-select').value = s.ai_data_source || 'garmin_mcp';
+            document.getElementById('garmin-mcp-unlock-all').checked = Boolean(s.garmin_mcp_unlock_all_tools);
+            document.getElementById('garmin-enabled').checked = Boolean(s.providers.garmin.enabled);
+            document.getElementById('garmin-official-enabled').checked = Boolean(s.providers.garmin.official_personal_api_enabled);
+            document.getElementById('garmin-unofficial-enabled').checked = Boolean(s.providers.garmin.unofficial_connect_enabled);
+            document.getElementById('garmin-cron').value = s.providers.garmin.incremental_schedule || '*/15 * * * *';
+            document.getElementById('garmin-recon-days').value = s.providers.garmin.full_reconciliation_days || 30;
+            document.getElementById('garmin-upload-missing').checked = Boolean(s.providers.garmin.upload_missing_activities);
+            document.getElementById('garmin-max-uploads').value = s.providers.garmin.max_uploads_per_run ?? 25;
+            document.getElementById('garmin-upload-delay').value = s.providers.garmin.upload_delay_seconds ?? 2;
+            document.getElementById('garmin-retry-limit').value = s.providers.garmin.retry_limit ?? 5;
+
+            document.getElementById('strava-enabled').checked = Boolean(s.providers.strava.enabled);
+            document.getElementById('strava-cron').value = s.providers.strava.incremental_schedule || '*/15 * * * *';
+            document.getElementById('strava-recon-days').value = s.providers.strava.full_reconciliation_days || 30;
+            document.getElementById('strava-ack-checkbox').checked = Boolean(payload.strava_acknowledged);
+
+            document.getElementById('match-sport-mode').value = s.matching.sport_match_mode || 'canonical_group';
+            document.getElementById('match-confidence').value = s.matching.confidence_threshold ?? 0.85;
+            document.getElementById('match-start-tol').value = s.matching.start_tolerance_seconds ?? 60;
+            const matchingRanges = {
+                'match-confidence': [s.matching.confidence_threshold, 0.85],
+                'match-end-tol': [s.matching.end_tolerance_seconds, 120],
+                'match-max-distance': [s.matching.max_distance_difference_pct, 25],
+                'match-max-duration': [s.matching.max_duration_difference_pct, 25],
+                'match-min-margin': [s.matching.minimum_candidate_margin, 0.15],
+                'outbound-start-tol': [s.matching.outbound_start_tolerance_seconds, 180],
+                'outbound-end-tol': [s.matching.outbound_end_tolerance_seconds, 240],
+                'outbound-distance-diff': [s.matching.outbound_max_distance_difference_pct, 5],
+                'outbound-duration-diff': [s.matching.outbound_max_duration_difference_pct, 15],
+                'outbound-exact-confidence': [s.matching.outbound_exact_confidence_threshold, 0.70],
+                'outbound-min-confidence': [s.matching.outbound_min_confidence, 0.60],
+                'outbound-time-fallback': [s.matching.outbound_time_fallback_seconds, 180],
+            };
+            for (const [id, [value, fallback]] of Object.entries(matchingRanges)) {
+                const input = document.getElementById(id);
+                input.value = value ?? fallback;
+                updateRangeOutput(input);
+            }
+            updateRangeOutput(document.getElementById('match-start-tol'));
+            document.getElementById('match-wait-ambiguous').checked = Boolean(s.matching.wait_for_ambiguous_matches_before_garmin_uploads);
+
+            document.getElementById('g2k-meta-default').value = encodeMetadataRulePreset(s.directions.garmin_to_kinetiqo.metadata);
+            document.getElementById('g2k-deletion').value = s.directions.garmin_to_kinetiqo.deletion || 'keep';
+            document.getElementById('s2k-meta-default').value = encodeMetadataRulePreset(s.directions.strava_to_kinetiqo.metadata);
+            document.getElementById('s2k-streams-default').value = (s.directions.strava_to_kinetiqo.streams || {}).gps || 'import_if_missing';
+            document.getElementById('k2g-meta-default').value = encodeMetadataRulePreset(s.directions.kinetiqo_to_garmin.metadata);
+            document.getElementById('k2g-deletion').value = s.directions.kinetiqo_to_garmin.deletion || 'keep';
+
+            const gBadge = document.getElementById('garmin-conn-badge');
+            if (payload.garmin_account && payload.garmin_account.status === 'connected') {
+                const userLabel = payload.garmin_account.display_name || payload.garmin_account.external_user_id;
+                const hostPart = payload.garmin_account.domain || 'garmin.com';
+                gBadge.textContent = userLabel ? `Connected (${userLabel} · ${hostPart})` : `Connected (${hostPart})`;
+                gBadge.className = 'px-2.5 py-1 rounded-full text-xs font-semibold bg-green-100 dark:bg-green-900/50 text-green-800 dark:text-green-200 flex-shrink-0';
+            } else {
+                gBadge.textContent = 'Not Connected';
+                gBadge.className = 'px-2.5 py-1 rounded-full text-xs font-semibold bg-gray-100 dark:bg-gray-700 text-gray-700 dark:text-gray-300 flex-shrink-0';
+            }
+            renderGarminTokenStatus(payload.garmin_account);
+
+            const gAcct = payload.garmin_account || {};
+            applySecretMask('garmin-password', 'garmin-password-saved-badge', Boolean(gAcct.status === 'connected' && gAcct.has_password));
+            applySecretMask('garmin-personal-access', 'garmin-personal-access-saved-badge', Boolean(gAcct.status === 'connected' && gAcct.has_personal_access_token));
+            applySecretMask('garmin-personal-refresh', 'garmin-personal-refresh-saved-badge', Boolean(gAcct.status === 'connected' && gAcct.has_personal_refresh_token));
+            const clearPersonalBtn = document.getElementById('btn-garmin-personal-clear');
+            if (clearPersonalBtn) {
+                const hasPersonalSaved = Boolean(gAcct.status === 'connected' && (gAcct.has_personal_api || gAcct.has_personal_access_token || gAcct.has_personal_refresh_token));
+                clearPersonalBtn.classList.toggle('hidden', !hasPersonalSaved);
+            }
+
+            const sBadge = document.getElementById('strava-conn-badge');
+            if (payload.strava_configured) {
+                sBadge.textContent = s.providers.strava.enabled ? 'Configured (Enabled)' : 'Configured (Disabled)';
+                sBadge.className = 'px-2.5 py-1 rounded-full text-xs font-semibold bg-orange-100 dark:bg-orange-900/50 text-orange-800 dark:text-orange-200';
+            } else {
+                sBadge.textContent = 'Not Configured';
+                sBadge.className = 'px-2.5 py-1 rounded-full text-xs font-semibold bg-gray-100 dark:bg-gray-700 text-gray-700 dark:text-gray-300';
+            }
+            updateProviderCardVisualState('garmin');
+            updateProviderCardVisualState('strava');
+            renderSyncOrder(s.sync_order);
+            if (stepOptionsController) {
+                stepOptionsController.applyStepOptions(s.step_options, s.step_enabled);
+                stepOptionsController.setStepCapable('add_weather_info', Boolean(payload.weather_configured));
+                stepOptionsController.setStepCapable('run_agent', Boolean(payload.ai_agents_configured));
+                stepOptionsController.setSyncRunning(Boolean(payload.has_active_sync));
+            }
+        }
+
+        function updateProviderCardVisualState(provider) {
+            const isGarmin = provider === 'garmin';
+            const cb = document.getElementById(isGarmin ? 'garmin-enabled' : 'strava-enabled');
+            const body = document.getElementById(isGarmin ? 'garmin-card-body' : 'strava-card-body');
+            const pill = document.getElementById(isGarmin ? 'garmin-enabled-pill' : 'strava-enabled-pill');
+            if (!cb || !body || !pill) return;
+            const enabled = Boolean(cb.checked);
+            body.classList.toggle('opacity-50', !enabled);
+            pill.textContent = enabled ? 'Sync Enabled' : 'Sync Disabled';
+            pill.className = enabled
+                ? 'px-2 py-0.5 rounded-full text-[11px] font-semibold bg-emerald-100 dark:bg-emerald-900/50 text-emerald-800 dark:text-emerald-200'
+                : 'px-2 py-0.5 rounded-full text-[11px] font-semibold bg-gray-100 dark:bg-gray-700 text-gray-600 dark:text-gray-300';
+        }
+
+        document.getElementById('garmin-enabled')?.addEventListener('change', () => updateProviderCardVisualState('garmin'));
+        document.getElementById('strava-enabled')?.addEventListener('change', () => updateProviderCardVisualState('strava'));
+
+        function renderQueues(reviewItems, failedItems) {
+            const revBox = document.getElementById('match-review-list');
+            if (!reviewItems.length) {
+                revBox.textContent = 'No ambiguous matches waiting for review.';
+            } else {
+                revBox.textContent = '';
+                for (const item of reviewItems) {
+                    const row = document.createElement('div');
+                    row.className = 'flex items-center justify-between gap-2 rounded-lg border border-gray-200 dark:border-gray-700 p-2.5';
+                    const info = document.createElement('span');
+                    info.textContent = `#${item.id} · ${item.incoming_provider}:${item.incoming_external_id} (score ${Number(item.confidence_score || 0).toFixed(2)})`;
+                    const actions = document.createElement('div');
+                    actions.className = 'flex items-center gap-1.5';
+                    const btnKeep = document.createElement('button');
+                    btnKeep.type = 'button';
+                    btnKeep.className = 'px-2 py-1 rounded bg-gray-200 dark:bg-gray-700 text-gray-800 dark:text-gray-200';
+                    btnKeep.textContent = 'Keep Separate';
+                    btnKeep.addEventListener('click', () => resolveReview(item.id, 'reject'));
+                    actions.appendChild(btnKeep);
+                    row.append(info, actions);
+                    revBox.appendChild(row);
+                }
+            }
+
+            const failBox = document.getElementById('failed-uploads-list');
+            if (!failedItems.length) {
+                failBox.textContent = 'No failed outbound Garmin uploads.';
+            } else {
+                failBox.textContent = '';
+                for (const item of failedItems) {
+                    const row = document.createElement('div');
+                    row.className = 'flex items-center justify-between gap-2 rounded-lg border border-gray-200 dark:border-gray-700 p-2.5';
+                    const infoWrap = document.createElement('div');
+                    infoWrap.className = 'min-w-0 flex-1';
+                    const info = document.createElement('div');
+                    info.className = 'font-medium text-gray-800 dark:text-gray-200 truncate';
+                    info.textContent = `Activity #${item.activity_id} · retries=${item.retry_count || 0} · ${item.sync_status || 'failed'}`;
+                    infoWrap.appendChild(info);
+                    if (item.last_error) {
+                        const errLine = document.createElement('div');
+                        errLine.className = 'text-[11px] text-red-600 dark:text-red-400 break-words mt-0.5';
+                        errLine.textContent = item.last_error;
+                        infoWrap.appendChild(errLine);
+                    }
+                    const btnRetry = document.createElement('button');
+                    btnRetry.type = 'button';
+                    btnRetry.className = 'px-2 py-1 rounded bg-orange-600 text-white flex-shrink-0';
+                    btnRetry.textContent = 'Reset Retry';
+                    btnRetry.addEventListener('click', () => retryUpload(item.activity_id));
+                    row.append(infoWrap, btnRetry);
+                    failBox.appendChild(row);
+                }
+            }
+        }
+
+        function updateAthleteSummary(data) {
+            if (!data || typeof data !== 'object') return;
+            const nameEl = document.getElementById('athlete-summary-name');
+            const weightEl = document.getElementById('athlete-summary-weight');
+            if (nameEl) {
+                const fullName = [data.first_name, data.last_name].filter(Boolean).join(' ');
+                nameEl.textContent = fullName || '—';
+            }
+            if (weightEl) {
+                weightEl.textContent = (data.weight && Number(data.weight) > 0) ? `${data.weight} kg` : '—';
+            }
+        }
+
+        const btnSyncProfile = document.getElementById('btn-sync-profile');
+        const statusProfileSync = document.getElementById('status-profile-sync');
+        if (btnSyncProfile) {
+            btnSyncProfile.addEventListener('click', () => withButtonLoading(btnSyncProfile, async () => {
+                if (statusProfileSync) {
+                    statusProfileSync.textContent = '';
+                    statusProfileSync.className = 'text-xs font-medium opacity-0 transition-opacity duration-300';
+                }
+                try {
+                    const res = await apiFetch('/api/profile/sync', { method: 'POST', body: '{}' });
+                    const data = await res.json();
+                    if (!res.ok) {
+                        throw new Error(data.error || 'Failed to sync profile');
+                    }
+                    if (data.profile) {
+                        updateAthleteSummary(data.profile);
+                    }
+                    if (statusProfileSync) {
+                        statusProfileSync.textContent = 'Synced ✓';
+                        statusProfileSync.className = 'text-xs text-green-600 dark:text-green-400 font-medium opacity-100 transition-opacity duration-300';
+                        setTimeout(() => {
+                            statusProfileSync.classList.remove('opacity-100');
+                            statusProfileSync.classList.add('opacity-0');
+                        }, 3000);
+                    }
+                } catch (err) {
+                    if (statusProfileSync) {
+                        statusProfileSync.textContent = err.message || 'Sync failed';
+                        statusProfileSync.className = 'text-xs text-red-500 font-medium opacity-100 transition-opacity duration-300';
+                    }
+                }
+            }));
+        }
+
+        async function loadAll() {
+            const [optRes, revRes, failRes, profRes] = await Promise.all([
+                fetch('/api/sync-options'),
+                fetch('/api/sync/match-review'),
+                fetch('/api/sync/failed-uploads'),
+                fetch('/api/profile'),
+            ]);
+            const optData = await optRes.json();
+            const revData = await revRes.json();
+            const failData = await failRes.json();
+            if (optRes.ok) {
+                renderSettings(optData);
+            }
+            if (profRes.ok) {
+                try { updateAthleteSummary(await profRes.json()); } catch (_) { }
+            }
+            renderQueues(revData.items || [], failData.items || []);
+        }
+
+        async function resolveReview(id, action) {
+            const res = await apiFetch(`/api/sync/match-review/${id}/resolve`, {
+                method: 'POST',
+                body: JSON.stringify({ action }),
+            });
+            const data = await res.json();
+            if (res.ok) {
+                showBanner('Match review item updated.');
+                void loadAll();
+            } else {
+                showBanner(data.error || 'Could not resolve match review item.', 'error');
+            }
+        }
+
+        async function retryUpload(activityId) {
+            const res = await apiFetch(`/api/sync/failed-uploads/${activityId}/retry`, { method: 'POST', body: '{}' });
+            const data = await res.json();
+            if (res.ok) {
+                showBanner(`Cleared retry counter for activity #${activityId}.`);
+                void loadAll();
+            } else {
+                showBanner(data.error || 'Could not reset retry.', 'error');
+            }
+        }
+
+        document.getElementById('btn-save-sync-options').addEventListener('click', (ev) => withButtonLoading(ev.currentTarget, async () => {
+            if (!currentSettings) return;
+            const draft = structuredClone(currentSettings);
+            draft.ai_data_source = document.getElementById('ai-data-source-select').value;
+            draft.garmin_mcp_unlock_all_tools = document.getElementById('garmin-mcp-unlock-all').checked;
+            draft.sync_order = getSelectedSyncOrder();
+            if (stepOptionsController) {
+                draft.step_options = stepOptionsController.readStepOptionsPayload();
+            }
+            draft.providers.garmin.enabled = document.getElementById('garmin-enabled').checked;
+            draft.providers.garmin.official_personal_api_enabled = document.getElementById('garmin-official-enabled').checked;
+            draft.providers.garmin.unofficial_connect_enabled = document.getElementById('garmin-unofficial-enabled').checked;
+            draft.providers.garmin.incremental_schedule = document.getElementById('garmin-cron').value.trim();
+            draft.providers.garmin.full_reconciliation_days = Number.parseInt(document.getElementById('garmin-recon-days').value, 10);
+            draft.providers.garmin.upload_missing_activities = document.getElementById('garmin-upload-missing').checked;
+            draft.providers.garmin.max_uploads_per_run = Number.parseInt(document.getElementById('garmin-max-uploads').value, 10);
+            draft.providers.garmin.upload_delay_seconds = Number.parseFloat(document.getElementById('garmin-upload-delay').value);
+            draft.providers.garmin.retry_limit = Number.parseInt(document.getElementById('garmin-retry-limit').value, 10);
+
+            draft.providers.strava.enabled = document.getElementById('strava-enabled').checked;
+            draft.providers.strava.incremental_schedule = document.getElementById('strava-cron').value.trim();
+            draft.providers.strava.full_reconciliation_days = Number.parseInt(document.getElementById('strava-recon-days').value, 10);
+
+            draft.matching.sport_match_mode = document.getElementById('match-sport-mode').value;
+            draft.matching.confidence_threshold = Number.parseFloat(document.getElementById('match-confidence').value);
+            draft.matching.start_tolerance_seconds = Number.parseInt(document.getElementById('match-start-tol').value, 10);
+            const rangeInt = (id) => Number.parseInt(document.getElementById(id).value, 10);
+            const rangeFloat = (id) => Number.parseFloat(document.getElementById(id).value);
+            draft.matching.end_tolerance_seconds = rangeInt('match-end-tol');
+            draft.matching.max_distance_difference_pct = rangeFloat('match-max-distance');
+            draft.matching.max_duration_difference_pct = rangeFloat('match-max-duration');
+            draft.matching.minimum_candidate_margin = rangeFloat('match-min-margin');
+            draft.matching.outbound_start_tolerance_seconds = rangeInt('outbound-start-tol');
+            draft.matching.outbound_end_tolerance_seconds = rangeInt('outbound-end-tol');
+            draft.matching.outbound_max_distance_difference_pct = rangeFloat('outbound-distance-diff');
+            draft.matching.outbound_max_duration_difference_pct = rangeFloat('outbound-duration-diff');
+            draft.matching.outbound_exact_confidence_threshold = rangeFloat('outbound-exact-confidence');
+            draft.matching.outbound_min_confidence = rangeFloat('outbound-min-confidence');
+            draft.matching.outbound_time_fallback_seconds = rangeInt('outbound-time-fallback');
+            draft.matching.wait_for_ambiguous_matches_before_garmin_uploads = document.getElementById('match-wait-ambiguous').checked;
+
+            applyMetadataRulePreset(draft.directions.garmin_to_kinetiqo.metadata, document.getElementById('g2k-meta-default').value);
+            draft.directions.garmin_to_kinetiqo.deletion = document.getElementById('g2k-deletion').value;
+
+            applyMetadataRulePreset(draft.directions.strava_to_kinetiqo.metadata, document.getElementById('s2k-meta-default').value);
+            const s2kStream = document.getElementById('s2k-streams-default').value;
+            for (const k of Object.keys(draft.directions.strava_to_kinetiqo.streams)) {
+                draft.directions.strava_to_kinetiqo.streams[k] = s2kStream;
+            }
+
+            applyMetadataRulePreset(draft.directions.kinetiqo_to_garmin.metadata, document.getElementById('k2g-meta-default').value);
+            draft.directions.kinetiqo_to_garmin.deletion = document.getElementById('k2g-deletion').value;
+
+            const ack = document.getElementById('strava-ack-checkbox').checked;
+            const res = await apiFetch('/api/sync-options', {
+                method: 'PUT',
+                body: JSON.stringify({ settings: draft, acknowledge_strava_terms: ack }),
+            });
+            const data = await res.json();
+            if (res.ok) {
+                renderSettings(data);
+                showBanner('Sync settings saved.');
+            } else {
+                showBanner(data.error || 'Validation failed.', 'error');
+            }
+        }));
+
+        document.getElementById('btn-reset-sync-options').addEventListener('click', (ev) => withButtonLoading(ev.currentTarget, async () => {
+            const res = await apiFetch('/api/sync-options/reset', { method: 'POST', body: '{}' });
+            const data = await res.json();
+            if (res.ok) {
+                renderSettings(data);
+                showBanner('Sync settings reset to defaults.');
+            } else {
+                showBanner(data.error || 'Failed to reset settings.', 'error');
+            }
+        }));
+
+        function updateRangeOutput(input) {
+            const output = document.getElementById(input.id + '-value');
+            if (!output) return;
+            const unit = input.dataset.rangeOutput || '';
+            const value = Number(input.value);
+            output.textContent = unit === 's' ? value + ' s' : unit === '%' ? value + '%' : value.toFixed(2);
+        }
+
+        document.addEventListener('input', (event) => {
+            if (event.target instanceof HTMLInputElement && event.target.matches('[data-range-output]')) {
+                updateRangeOutput(event.target);
+            }
+        });
+
+        const SECRET_MASK = '••••••••••••';
+
+        function bindSecretReplaceInput(inputId) {
+            const el = document.getElementById(inputId);
+            if (!el || el.dataset.maskBound === '1') return;
+            el.dataset.maskBound = '1';
+            el.dataset.origPlaceholder = el.placeholder || '';
+            el.addEventListener('copy', (ev) => {
+                if (el.dataset.hasStored === '1' && el.dataset.dirty !== '1') {
+                    ev.preventDefault();
+                }
+            });
+            el.addEventListener('focus', () => {
+                if (el.dataset.hasStored === '1' && el.dataset.dirty !== '1') {
+                    el.value = '';
+                    el.placeholder = 'Saved — enter new value to replace (leave empty to keep)';
+                }
+            });
+            el.addEventListener('input', () => {
+                el.dataset.dirty = el.value.length > 0 ? '1' : '0';
+            });
+            el.addEventListener('blur', () => {
+                if (el.value === '' && el.dataset.hasStored === '1') {
+                    el.dataset.dirty = '0';
+                    el.value = SECRET_MASK;
+                    el.placeholder = el.dataset.origPlaceholder || '';
+                }
+            });
+        }
+
+        function applySecretMask(inputId, badgeId, hasStored) {
+            bindSecretReplaceInput(inputId);
+            const el = document.getElementById(inputId);
+            const badge = badgeId ? document.getElementById(badgeId) : null;
+            if (!el) return;
+            el.dataset.hasStored = hasStored ? '1' : '0';
+            el.dataset.dirty = '0';
+            if (hasStored) {
+                el.value = SECRET_MASK;
+                if (badge) badge.classList.remove('hidden');
+            } else {
+                el.value = '';
+                el.placeholder = el.dataset.origPlaceholder || el.placeholder || '';
+                if (badge) badge.classList.add('hidden');
+            }
+        }
+
+        document.getElementById('btn-garmin-connect-login').addEventListener('click', (ev) => withButtonLoading(ev.currentTarget, async () => {
+            const email = document.getElementById('garmin-email').value.trim();
+            const pwEl = document.getElementById('garmin-password');
+            const useStoredPassword = pwEl.dataset.hasStored === '1' && pwEl.dataset.dirty !== '1';
+            const password = useStoredPassword ? '' : pwEl.value;
+            const domain = document.getElementById('garmin-domain').value;
+            const res = await apiFetch('/api/providers/garmin/connect/login', {
+                method: 'POST',
+                body: JSON.stringify({ email, password, use_stored_password: useStoredPassword, domain }),
+            });
+            const data = await res.json();
+            if (res.status === 202 && data.requires_mfa) {
+                pendingMfaState = data.mfa_state;
+                document.getElementById('garmin-mfa-box').classList.remove('hidden');
+                showBanner('Enter the Garmin Connect MFA verification code to complete sign-in.');
+            } else if (res.ok) {
+                document.getElementById('garmin-mfa-box').classList.add('hidden');
+                showBanner('Garmin Connect connected.');
+                void loadAll();
+            } else {
+                showBanner(data.error || 'Garmin Connect login failed.', 'error');
+            }
+        }));
+
+        document.getElementById('btn-garmin-mfa-submit').addEventListener('click', (ev) => withButtonLoading(ev.currentTarget, async () => {
+            const mfaCode = document.getElementById('garmin-mfa-code').value.trim();
+            const res = await apiFetch('/api/providers/garmin/connect/mfa', {
+                method: 'POST',
+                body: JSON.stringify({ mfa_code: mfaCode, mfa_state: pendingMfaState }),
+            });
+            const data = await res.json();
+            if (res.ok) {
+                document.getElementById('garmin-mfa-box').classList.add('hidden');
+                document.getElementById('garmin-mfa-code').value = '';
+                showBanner('Garmin Connect MFA verified and connected.');
+                void loadAll();
+            } else {
+                showBanner(data.error || 'MFA verification failed.', 'error');
+            }
+        }));
+
+        document.getElementById('btn-garmin-personal-save').addEventListener('click', (ev) => withButtonLoading(ev.currentTarget, async () => {
+            const accessEl = document.getElementById('garmin-personal-access');
+            const refreshEl = document.getElementById('garmin-personal-refresh');
+            const keepAccess = accessEl.dataset.hasStored === '1' && accessEl.dataset.dirty !== '1';
+            const keepRefresh = refreshEl.dataset.hasStored === '1' && refreshEl.dataset.dirty !== '1';
+            const accessToken = keepAccess ? '' : accessEl.value.trim();
+            const refreshToken = keepRefresh ? '' : refreshEl.value.trim();
+            const domain = document.getElementById('garmin-domain').value;
+            const res = await apiFetch('/api/providers/garmin/personal-api', {
+                method: 'POST',
+                body: JSON.stringify({
+                    access_token: accessToken,
+                    refresh_token: refreshToken,
+                    keep_existing_access: keepAccess,
+                    keep_existing_refresh: keepRefresh,
+                    domain,
+                }),
+            });
+            const data = await res.json();
+            if (res.ok) {
+                showBanner('Garmin Personal API credentials saved.');
+                void loadAll();
+            } else {
+                showBanner(data.error || 'Could not save Personal API credentials.', 'error');
+            }
+        }));
+
+        document.getElementById('btn-garmin-personal-clear').addEventListener('click', (ev) => withButtonLoading(ev.currentTarget, async () => {
+            const res = await apiFetch('/api/providers/garmin/personal-api', { method: 'DELETE', body: '{}' });
+            const data = await res.json();
+            if (res.ok) {
+                document.getElementById('garmin-personal-access').value = '';
+                document.getElementById('garmin-personal-refresh').value = '';
+                document.getElementById('garmin-personal-access').dataset.dirty = '0';
+                document.getElementById('garmin-personal-refresh').dataset.dirty = '0';
+                showBanner('Garmin Personal API token cleared.');
+                void loadAll();
+            } else {
+                showBanner(data.error || 'Could not clear Personal API token.', 'error');
+            }
+        }));
+
+        document.getElementById('btn-garmin-test').addEventListener('click', (ev) => withButtonLoading(ev.currentTarget, async () => {
+            const res = await apiFetch('/api/providers/garmin/test', { method: 'POST', body: '{}' });
+            const data = await res.json();
+            showBanner(data.connected ? 'Garmin connection verified.' : (data.error || 'Not connected'), data.connected ? 'success' : 'error');
+            if (data.connected) {
+                void loadAll();
+            }
+        }));
+
+        document.getElementById('btn-garmin-disconnect').addEventListener('click', (ev) => withButtonLoading(ev.currentTarget, async () => {
+            const res = await apiFetch('/api/providers/garmin/disconnect', { method: 'POST', body: '{}' });
+            const data = await res.json();
+            if (res.ok) {
+                showBanner('Garmin account disconnected.');
+                void loadAll();
+            } else {
+                showBanner(data.error || 'Disconnect failed.', 'error');
+            }
+        }));
+
+        void loadAll();
+    })();
+</script>
+{% endblock %}

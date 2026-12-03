@@ -57,6 +57,7 @@ class TestSyncMatrix(unittest.TestCase):
                 self.assertEqual(result.exit_code, 0)
                 self.assertEqual(mock_repo.write_activity.call_count, 2)
                 mock_repo.delete_activities.assert_not_called()
+                mock_repo.update_statistics.assert_called_once()
 
     @patch('kinetiqo.sync.StravaClient')
     @patch('kinetiqo.cli.create_repository')
@@ -111,6 +112,7 @@ class TestSyncMatrix(unittest.TestCase):
                 self.assertEqual(result.exit_code, 0)
                 self.assertEqual(mock_repo.write_activity.call_count, 2)
                 mock_repo.delete_activities.assert_called_once_with(['9999'])
+                mock_repo.update_statistics.assert_not_called()
 
     @patch('kinetiqo.sync.StravaClient')
     @patch('kinetiqo.cli.create_repository')
@@ -222,4 +224,63 @@ class TestSyncMatrix(unittest.TestCase):
         self.assertEqual(result.exit_code, 0)
         mock_strava_instance.get_athlete_koms.assert_called_once_with(98765)
         mock_save_koms.assert_called_once_with({"1001": 2, "1002": 1})
+
+    @patch('kinetiqo.sync.StravaClient')
+    @patch('kinetiqo.cli.create_repository')
+    @patch('kinetiqo.sync.create_repository')
+    def test_fast_sync_uses_strava_id_map_without_deleting_unchanged_activities(
+        self, mock_sync_repo, mock_cli_repo, mock_strava_client
+    ):
+        """Fast sync compares Strava external IDs cleanly and never deletes/redownloads unchanged rows."""
+        mock_repo = MagicMock()
+        # Simulate external Strava IDs mapped to internal DB PKs (e.g. 3933, 3934)
+        mock_repo.get_synced_strava_id_map.return_value = {'1001': '3933', '1002': '3934'}
+        mock_repo.get_latest_activity_time.return_value = 1795880537
+        mock_repo.get_profile.return_value = {'id': 1}
+        mock_cli_repo.return_value = mock_sync_repo.return_value = mock_repo
+
+        mock_strava_instance = mock_strava_client.return_value
+        mock_strava_instance.get_activities.return_value = iter([MOCK_ACTIVITIES_PAGE_1])
+        mock_strava_instance.get_streams.return_value = MOCK_STREAMS
+
+        with self.assertLogs('kinetiqo', level='INFO') as cm:
+            result = self.runner.invoke(cli, ['sync', '--fast-sync'], catch_exceptions=False)
+
+        self.assertEqual(result.exit_code, 0)
+        joined = '\n'.join(cm.output)
+        self.assertIn('Identified 0 new and 2 existing activities.', joined)
+        self.assertIn('No stale activities to delete.', joined)
+        mock_strava_instance.get_streams.assert_not_called()
+        mock_repo.delete_activities.assert_not_called()
+
+        # When '1002' is genuinely removed on Strava, deletion uses internal DB PK '3934'
+        mock_repo.reset_mock()
+        mock_strava_instance.get_activities.return_value = iter([[MOCK_ACTIVITIES_PAGE_1[0]]])
+        result2 = self.runner.invoke(cli, ['sync', '--fast-sync'], catch_exceptions=False)
+        self.assertEqual(result2.exit_code, 0)
+        mock_repo.delete_activities.assert_called_once_with(['3934'])
+
+    @patch('kinetiqo.sync.StravaClient')
+    @patch('kinetiqo.cli.create_repository')
+    @patch('kinetiqo.sync.create_repository')
+    def test_sync_skips_strava_when_disabled_in_sync_settings(
+        self, mock_sync_repo, mock_cli_repo, mock_strava_client
+    ):
+        """When providers.strava.enabled is False, Strava fetch and stale cleanup are skipped."""
+        from kinetiqo.sync_settings import default_sync_settings
+
+        settings = default_sync_settings(strava_enabled=False)
+        mock_repo = MagicMock()
+        mock_repo.get_profile.return_value = {'id': 1}
+        mock_repo.get_sync_settings.return_value = settings
+        mock_repo.get_synced_strava_id_map.return_value = {'1001': '3933'}
+        mock_cli_repo.return_value = mock_sync_repo.return_value = mock_repo
+
+        with self.assertLogs('kinetiqo', level='INFO') as cm:
+            result = self.runner.invoke(cli, ['sync', '--fast-sync'], catch_exceptions=False)
+
+        self.assertEqual(result.exit_code, 0)
+        self.assertIn('Strava -> Kinetiqo synchronization is disabled in Sync Options', '\n'.join(cm.output))
+        mock_strava_client.return_value.get_activities.assert_not_called()
+        mock_repo.delete_activities.assert_not_called()
 

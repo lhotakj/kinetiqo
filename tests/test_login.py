@@ -127,6 +127,22 @@ class TestLogin(unittest.TestCase):
         current_year = str(datetime.now().year)
         self.assertIn(f'<span class="current-year">{current_year}</span>', html)
 
+    def test_failed_login_logs_safe_diagnostics_without_password(self):
+        """Failed login attempts log safe diagnostic metadata without leaking any password."""
+        wrong_pw = 'SuperSecretWrongValue123'
+        with self.assertLogs('kinetiqo', level='WARNING') as cm:
+            resp = self.client.post('/login', data={
+                'username': self.username,
+                'password': wrong_pw,
+            }, follow_redirects=True)
+
+        self.assertEqual(resp.status_code, 200)
+        combined = "\n".join(cm.output)
+        self.assertIn('reason=password_mismatch', combined)
+        self.assertIn(f'submitted_pw_len={len(wrong_pw)}', combined)
+        self.assertNotIn(wrong_pw, combined)
+        self.assertNotIn(self.password, combined)
+
 
 if __name__ == '__main__':
     unittest.main()

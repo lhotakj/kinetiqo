@@ -3,11 +3,52 @@ from typing import Any, Dict, Optional
 
 from kinetiqo.config import Config
 from kinetiqo.db.repository import UPDATE_STRAVA_FIELDS
+from kinetiqo.sync_settings import default_sync_settings, serialize_sync_settings
 
 logger = logging.getLogger("kinetiqo")
 
 
-def seed_profile_from_strava(config: Config, repo) -> Optional[Dict[str, Any]]:
+def _profile_id_from(existing: Optional[Dict[str, Any]]) -> Optional[int]:
+    if not existing or not isinstance(existing, dict):
+        return None
+    val = existing.get("id")
+    if val is None:
+        val = existing.get("profile_id")
+    if val is None:
+        val = existing.get("athlete_id")
+    return int(val) if val is not None else None
+
+
+def ensure_default_profile(config: Config, repo) -> Optional[Dict[str, Any]]:
+    """Ensure a default profile row exists even before any external provider is connected."""
+    existing = repo.get_profile()
+    if existing and isinstance(existing, dict):
+        return existing
+
+    strava_configured = bool(
+        getattr(config, "strava_client_id", "")
+        and getattr(config, "strava_client_secret", "")
+        and getattr(config, "strava_refresh_token", "")
+    )
+    settings_json = serialize_sync_settings(default_sync_settings(strava_enabled=strava_configured))
+    weight = float(getattr(config, "athlete_weight", 0.0) or 0.0)
+    gps_simp = int(getattr(config, "gps_simplification", 0) or 0)
+    try:
+        repo.upsert_profile(
+            1,
+            "",
+            "",
+            weight,
+            gps_simplification=gps_simp,
+            sync_settings_json=settings_json,
+        )
+    except Exception as e:
+        logger.debug("Could not auto-seed default profile: %s", e)
+        return None
+    return repo.get_profile()
+
+
+def seed_profile_from_strava(config: Config, repo, force: bool = False) -> Optional[Dict[str, Any]]:
     """Fetch the athlete profile from Strava and persist it in *repo*.
 
     The helper keeps the existing database weight when Strava returns no weight
@@ -15,16 +56,15 @@ def seed_profile_from_strava(config: Config, repo) -> Optional[Dict[str, Any]]:
     not return a valid athlete id.
 
     NOTE: When running under Flask testing mode (app.config['TESTING'] == True)
-    this function will skip the external Strava call and return None to avoid
-    seeding production-like data during unit tests. Tests that require a
-    seeded profile should explicitly mock this function or provide a fake repo.
+    this function will skip the external Strava call and return None unless force=True
+    is explicitly supplied (e.g. for user-initiated manual sync).
     """
     # Avoid seeding during Flask tests — current_app may not exist outside a
     # request context, so guard access with try/except.
     try:
         from flask import current_app
 
-        if getattr(current_app, "config", {}).get("TESTING", False):
+        if getattr(current_app, "config", {}).get("TESTING", False) and not force:
             logger.info("Skipping profile seeding from Strava in TESTING mode.")
             return None
     except Exception:
@@ -39,8 +79,8 @@ def seed_profile_from_strava(config: Config, repo) -> Optional[Dict[str, Any]]:
     strava = StravaClient(config)
     athlete = strava.get_athlete()
 
-    athlete_id = int(athlete.get("id", 0) or 0)
-    if athlete_id <= 0:
+    strava_athlete_id = int(athlete.get("id", 0) or 0)
+    if strava_athlete_id <= 0:
         logger.warning("Strava athlete profile has no valid ID — skipping profile seed.")
         return None
 
@@ -55,23 +95,24 @@ def seed_profile_from_strava(config: Config, repo) -> Optional[Dict[str, Any]]:
     else:
         weight = 0.0
 
-    # Preserve the currently-stored UPDATE_STRAVA_* templates — this call only
-    # touches name/weight, sourced from Strava. Re-fetch latest DB state to preserve
-    # any environment variable updates performed immediately prior to profile seeding.
     latest_existing = repo.get_profile() or existing
     preserved_templates = {field: (latest_existing.get(field, "") if latest_existing else "") for field in UPDATE_STRAVA_FIELDS}
-    # Persist whatever refresh token is currently in-memory (which may have
-    # just been rotated by the get_athlete() call above — see kinetiqo.strava
-    # ._get_access_token). This is what makes the token survive an app
-    # restart instead of only living in the shared in-memory Config object.
     current_refresh_token = config.strava_refresh_token or (latest_existing.get("refresh_token", "") if latest_existing else "")
     existing_gps_simp = latest_existing.get("gps_simplification") if latest_existing else None
     effective_gps_simp = existing_gps_simp if existing_gps_simp is not None else getattr(config, "gps_simplification", 0)
+    target_profile_id = _profile_id_from(latest_existing)
 
-    repo.upsert_profile(athlete_id, first_name, last_name, weight,
-                        refresh_token=current_refresh_token,
-                        gps_simplification=effective_gps_simp,
-                        **preserved_templates)
+    new_profile_id = repo.upsert_profile(
+        target_profile_id,
+        first_name,
+        last_name,
+        weight,
+        refresh_token=current_refresh_token,
+        gps_simplification=effective_gps_simp,
+        strava_athlete_id=strava_athlete_id,
+        **preserved_templates,
+    )
+    resolved_profile_id = new_profile_id if isinstance(new_profile_id, int) else (target_profile_id or 1)
 
     if strava_weight <= 0:
         logger.warning(
@@ -85,7 +126,10 @@ def seed_profile_from_strava(config: Config, repo) -> Optional[Dict[str, Any]]:
         + (" (weight kept from DB — Strava returned 0)" if strava_weight <= 0 and weight > 0 else "")
     )
     return {
-        "athlete_id": athlete_id,
+        "id": resolved_profile_id,
+        "profile_id": resolved_profile_id,
+        "strava_athlete_id": strava_athlete_id,
+        "athlete_id": strava_athlete_id,
         "first_name": first_name,
         "last_name": last_name,
         "weight": weight,
@@ -117,7 +161,7 @@ def sync_gps_simplification_from_env(config: Config, repo) -> None:
         if db_val is None or int(db_val) != env_val:
             preserved_templates = {field: (existing.get(field, "") or "") for field in UPDATE_STRAVA_FIELDS}
             repo.upsert_profile(
-                existing["athlete_id"], existing["first_name"], existing["last_name"], existing["weight"],
+                _profile_id_from(existing), existing.get("first_name", ""), existing.get("last_name", ""), existing.get("weight", 0.0),
                 refresh_token=existing.get("refresh_token", "") or "",
                 gps_simplification=env_val,
                 **preserved_templates
@@ -132,7 +176,7 @@ def sync_gps_simplification_from_env(config: Config, repo) -> None:
         else:
             preserved_templates = {field: (existing.get(field, "") or "") for field in UPDATE_STRAVA_FIELDS}
             repo.upsert_profile(
-                existing["athlete_id"], existing["first_name"], existing["last_name"], existing["weight"],
+                _profile_id_from(existing), existing.get("first_name", ""), existing.get("last_name", ""), existing.get("weight", 0.0),
                 refresh_token=existing.get("refresh_token", "") or "",
                 gps_simplification=0,
                 **preserved_templates
@@ -146,9 +190,9 @@ def sync_update_strava_from_env(config: Config, repo) -> None:
 
     Precedence Rules:
     1. If an env var for a template field IS explicitly set in the environment:
-       - Uses the env var template.
-       - If DB has no stored value yet, or if DB value differs from env var, updates DB to match env var.
-       - Sets `config.<field> = env_value`.
+       - Seeds the env var template only when the DB field is empty.
+       - If the DB already has a value, preserves the Settings-managed value.
+       - Sets `config.<field>` to the persisted DB value.
     2. If an env var is NOT set in the environment:
        - If DB has a stored template, uses the stored DB template (`config.<field> = db_value`).
        - If DB has no stored template yet, leaves it empty.
@@ -167,21 +211,18 @@ def sync_update_strava_from_env(config: Config, repo) -> None:
         env_raw = os.getenv(env_var_name)
         db_val = existing.get(field) or ""
 
-        if env_raw is not None and env_raw.strip() != "":
+        if env_raw is not None and env_raw.strip() != "" and not db_val:
             env_val = env_raw.strip()
-            if db_val != env_val:
-                new_values[field] = env_val
-                updated_fields.append(field)
-            else:
-                new_values[field] = db_val
-            setattr(config, field, new_values[field])
+            new_values[field] = env_val
+            updated_fields.append(field)
+            setattr(config, field, env_val)
         else:
             new_values[field] = db_val
             setattr(config, field, db_val)
 
     if updated_fields:
         repo.upsert_profile(
-            existing["athlete_id"], existing["first_name"], existing["last_name"], existing["weight"],
+            _profile_id_from(existing), existing.get("first_name", ""), existing.get("last_name", ""), existing.get("weight", 0.0),
             refresh_token=existing.get("refresh_token", "") or "",
             gps_simplification=existing.get("gps_simplification"),
             **new_values,
@@ -216,7 +257,7 @@ def sync_athlete_weight_from_env(config: Config, repo) -> None:
             if env_weight > 0 and abs(db_weight - env_weight) > 0.01:
                 preserved_templates = {field: (existing.get(field, "") or "") for field in UPDATE_STRAVA_FIELDS}
                 repo.upsert_profile(
-                    existing["athlete_id"], existing["first_name"], existing["last_name"], env_weight,
+                    _profile_id_from(existing), existing.get("first_name", ""), existing.get("last_name", ""), env_weight,
                     refresh_token=existing.get("refresh_token", "") or "",
                     gps_simplification=existing.get("gps_simplification"),
                     **preserved_templates
@@ -301,7 +342,7 @@ def persist_refresh_token(repo, refresh_token: str) -> bool:
 
     preserved_templates = {field: (existing.get(field, "") or "") for field in UPDATE_STRAVA_FIELDS}
     repo.upsert_profile(
-        existing["athlete_id"], existing["first_name"], existing["last_name"], existing["weight"],
+        _profile_id_from(existing), existing.get("first_name", ""), existing.get("last_name", ""), existing.get("weight", 0.0),
         refresh_token=refresh_token, **preserved_templates,
     )
     logger.info("Persisted rotated Strava refresh token to the database.")

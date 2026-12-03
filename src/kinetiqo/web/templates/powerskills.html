@@ -63,7 +63,7 @@
                     </td>
                     <td class="px-4 py-2 text-gray-900 dark:text-gray-100">
                         {% if d.activity_id %}
-                            <a href="https://www.strava.com/activities/{{ d.activity_id }}" target="_blank" class="text-blue-600 dark:text-blue-400 hover:underline truncate block max-w-[200px]" title="{{ d.activity_name }}">
+                            <a href="{{ url_for('activity_detail', activity_id=d.activity_id) }}" class="text-blue-600 dark:text-blue-400 hover:underline truncate block max-w-[200px]" title="{{ d.activity_name }}">
                                 {{ d.activity_name }}
                             </a>
                         {% else %}
